@@ -1128,6 +1128,18 @@ describe("db info discloses what the archive stores", () => {
     expect(row.raw_stored_bytes).toBeLessThan(rawBytes / 4);
     expect(row.compressed_tool_results).toBe(1);
     expect(row.tool_result_stored_bytes).toBeLessThan(toolResultBytes / 4);
+
+    const textInfo = await runCli(["--db", dbPath, "--no-sync", "db", "info", "--full"]);
+    expect(textInfo.code).toBe(0);
+    const lines = textInfo.stdout.trimEnd().split("\n");
+    expect(lines.length).toBeGreaterThan(10);
+    const valueColumns = new Set<number>();
+    for (const line of lines) {
+      const match = /^([a-z_]+:)( +)(.+)$/.exec(line);
+      expect(match).not.toBeNull();
+      valueColumns.add((match?.[1]?.length ?? 0) + (match?.[2]?.length ?? 0));
+    }
+    expect(valueColumns.size).toBe(1);
   });
 });
 

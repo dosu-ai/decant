@@ -61,8 +61,9 @@ export function registerDbCommands(ctx: CliContext): void {
           if (row.tool_result_stored_bytes != null) {
             fields.push(["tool_result_stored_bytes", row.tool_result_stored_bytes]);
           }
+          const labelWidth = Math.max(16, ...fields.map(([label]) => label.length + 2));
           ctx.output(row, () =>
-            fields.map(([label, value]) => `${`${label}:`.padEnd(16)}${value}\n`).join(""),
+            fields.map(([label, value]) => `${`${label}:`.padEnd(labelWidth)}${value}\n`).join(""),
           );
         }),
       ),

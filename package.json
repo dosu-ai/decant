@@ -22,10 +22,10 @@
     "test": "bun test"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.6.8",
+    "@biomejs/biome": "^2.6.9",
     "@letta-ai/trajectory": "^0.4.4",
     "@types/bun": "^1.4.5",
-    "@types/react": "^19.3.0",
+    "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "ajv": "^8.20.0",
     "fast-check": "^4.11.0",
@@ -41,7 +41,7 @@
     "commander": "^15.1.0",
     "diff": "^9.0.0",
     "echarts": "^6.1.0",
-    "lucide-react": "^1.77.0",
+    "lucide-react": "^1.81.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-markdown": "^10.1.0",

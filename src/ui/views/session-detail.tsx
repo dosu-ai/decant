@@ -732,7 +732,7 @@ export function SessionDetailView({
       <header className="thread-header">
         <div className="thread-header-inner">
           <div className="thread-header-title-row">
-            <h1>{detailTitle}</h1>
+            <h1 title={detailTitle}>{detailTitle}</h1>
             <div className="thread-header-actions">
               <ReportExportButton
                 excluded={SESSION_REPORT_NEVER_INCLUDES}
@@ -803,7 +803,7 @@ export function SessionDetailView({
                 title={detail.summary.project_path}
               >
                 <Icon name="folder" />
-                {basename(detail.summary.project_path)}
+                <span>{basename(detail.summary.project_path)}</span>
               </Link>
             ) : null}
           </div>

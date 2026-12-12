@@ -998,6 +998,7 @@ export function ToolsView({
                         <Link
                           href={`/sessions/${call.session_id}`}
                           onClick={(event) => event.stopPropagation()}
+                          title={call.session_title ?? `Session ${call.session_id}`}
                         >
                           {call.session_title ?? `Session ${call.session_id}`} →
                         </Link>

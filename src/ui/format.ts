@@ -80,6 +80,9 @@ const moneyFormatter = new Intl.NumberFormat(undefined, {
 });
 
 export function money(value: number): string {
+  if (value > 0 && value < 0.005) {
+    return `<$${moneyFormatter.format(0.01)}`;
+  }
   return `$${moneyFormatter.format(value)}`;
 }
 

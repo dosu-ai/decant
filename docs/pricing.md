@@ -1,6 +1,8 @@
 # Pricing estimates
 
 Decant estimates token costs at ingest using published first-party API rates.
+On December 11, 2026, we verified GPT-6.3 Astra rates against OpenAI's
+API pricing table and model page.
 Gemini 4 Neon rates were verified on November 18, 2026, against Google's
 standard Gemini Developer API pricing.
 GPT-6.2 Astra and Sol rates were verified on November 17, 2026, against
@@ -37,6 +39,7 @@ a rate. Kimi K3.1 Pro rates were verified on October 25, 2026.
 - [Anthropic model deprecations](https://platform.claude.com/docs/en/about-claude/model-deprecations)
 - [OpenAI API pricing](https://developers.openai.com/api/docs/pricing)
 - [OpenAI model pages](https://developers.openai.com/api/docs/models)
+- [OpenAI GPT-6.3 Astra pricing](https://developers.openai.com/api/docs/models/gpt-6.3-astra)
 - [OpenAI GPT-6.2 Astra pricing](https://developers.openai.com/api/docs/models/gpt-6.2-astra)
 - [OpenAI GPT-6.2 Sol pricing](https://developers.openai.com/api/docs/models/gpt-6.2-sol)
 - [Introducing GPT-6.2 Astra and Sol](https://openai.com/index/introducing-gpt-6-2-astra-sol/)
@@ -93,6 +96,7 @@ provider does not publish a first-party API token price for that model slug.
 | Claude Haiku 3.5 | $0.80 | $0.08 | $1.00 / $1.60 | $4.00 |
 | Claude Opus 3, Sonnet 3.7, 3.5, 3, Haiku 3 | — | — | — | — |
 | GPT-6 Cyber | $20.00 | $2.00 | $25.00 | $100.00 |
+| GPT-6.3 Astra | $8.00 | $0.40 | $10.00 | $40.00 |
 | GPT-6.2 Astra | $8.00 | $0.40 | $10.00 | $40.00 |
 | GPT-6.2 Sol | $2.00 | $0.10 | $2.50 | $10.00 |
 | GPT-6 Astra | $10.00 | $1.00 | $12.50 | $50.00 |
@@ -179,11 +183,11 @@ provider does not publish a first-party API token price for that model slug.
 The two cache-write figures for Claude, Kimi K3.1 Pro, and Qwen4-Max are the
 5-minute and 1-hour rates. Kimi K3.1 Pro uses flat rates across its full context window.
 OpenAI cache writes before GPT-5.6 have no additional fee. The GPT-5.6, GPT-6,
-GPT-6.1, and GPT-6.2 models above bill cache writes at 1.25 times the
+GPT-6.1, GPT-6.2, and GPT-6.3 models above bill cache writes at 1.25 times the
 uncached-input rate, which OpenAI lists as the 30-minute cache write. OpenAI
-also lists a 12-hour cache write at $20.00 for GPT-6.2 Astra and $5.00 for
-GPT-6.2 Sol. Codex does not report which retention a write used, so Decant
-bills every write at the 30-minute rate. For Gemini models with explicit
+also lists a 12-hour cache write at $20.00 for GPT-6.3 Astra and GPT-6.2 Astra
+and $5.00 for GPT-6.2 Sol. Codex does not report the retention period, so
+Decant estimates every write at the 30-minute rate. For Gemini models with explicit
 caching, Google bills cache storage by the token-hour. Decant approximates
 that charge at the input rate for typical session-length holds. Gemini 4 Neon
 uses implicit caching. If an imported record reports Neon tokens separately as

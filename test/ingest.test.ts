@@ -1899,6 +1899,8 @@ describe("sync", () => {
       ["gpt-6-sol", "codex", "xhigh", 0.00258, 2.5],
       ["gpt-6.1-sol", "codex", "medium", 0.00254, 2.5],
       ["gpt-6.1-sol", "codex", "max", 0.00254, 2.5],
+      ["gpt-6.3-astra", "codex", "medium", 0.01016, 10],
+      ["gpt-6.3-astra", "codex", "max", 0.01016, 10],
       ["gpt-6.2-astra", "codex", "medium", 0.01016, 10],
       ["gpt-6.2-astra", "codex", "max", 0.01016, 10],
       ["gpt-6.2-sol", "codex", "medium", 0.00254, 2.5],

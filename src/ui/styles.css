@@ -6340,10 +6340,6 @@ button.signal-row-summary:hover .signal-row-expand {
   font-weight: var(--font-weight-strong);
 }
 
-.turn.is-subagent {
-  scroll-margin-top: 176px;
-}
-
 .turn.is-subagent .turn-body {
   border-left-color: var(--line);
 }
@@ -6722,6 +6718,10 @@ pre {
 
   .thread-header {
     position: static;
+  }
+
+  .turn {
+    scroll-margin-top: 68px;
   }
 
   .thread-header-actions .overflow-menu-popover {

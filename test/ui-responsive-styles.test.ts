@@ -39,6 +39,15 @@ describe("responsive session controls", () => {
 });
 
 describe("responsive session detail styles", () => {
+  test("turn jumps clear only the top bar when the session header scrolls away", () => {
+    const start = styles.lastIndexOf("@media (max-width: 640px)");
+    const phone = styles.slice(start, styles.indexOf("\n}", start));
+    expect(rule(".turn")).toContain("scroll-margin-top: 176px");
+    expect(phone).toMatch(/\.thread-header \{[^}]*position: static/);
+    expect(phone).toMatch(/\.turn \{[^}]*scroll-margin-top: 68px/);
+    expect(styles).not.toMatch(/\.turn\.is-subagent \{[^}]*scroll-margin-top/);
+  });
+
   test("allows the page, panels, and nested transcript tracks to shrink", () => {
     expect(rule(".session-detail")).toContain("max-width: 100%");
     expect(rule(".session-detail > *")).toContain("min-width: 0");

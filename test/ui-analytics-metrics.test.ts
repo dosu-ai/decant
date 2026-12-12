@@ -73,6 +73,12 @@ describe("analytics metrics", () => {
     ]);
   });
 
+  test("costs that round down to zero still show that the session had a cost", () => {
+    expect(money(0.00254)).toBe(`<${money(0.01)}`);
+    expect(money(0.005)).toBe(money(0.01));
+    expect(money(0)).toBe(`$${(0).toLocaleString(undefined, { minimumFractionDigits: 2 })}`);
+  });
+
   test("money groups thousands and durations roll into days", () => {
     expect(money(2939.384)).toBe(
       `$${(2939.38).toLocaleString(undefined, { minimumFractionDigits: 2 })}`,

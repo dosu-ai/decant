@@ -258,7 +258,27 @@ describe("UI interaction contracts", () => {
     const open = summary.indexOf("menu.open = true;");
     expect(summary).toContain("event.preventDefault();");
     expect(open).toBeGreaterThan(-1);
-    expect(summary.indexOf("setAlign(datePopoverAlign(", open)).toBeGreaterThan(open);
+    expect(summary.indexOf("setAlign(menuAlignment(menu))", open)).toBeGreaterThan(open);
+    expect(control).toContain('menu.closest(".page-heading")?.getBoundingClientRect().left');
+    expect(control).toContain("observer.observe(heading)");
+    expect(control).toContain("observer.disconnect()");
+  });
+
+  test("exposes either custom bound in the disclosure and in the open menu", () => {
+    for (const [from, to, prefix] of [
+      ["2026-12-01", null, "From"],
+      [null, "2026-12-11", "Through"],
+    ] as const) {
+      const markup = renderToStaticMarkup(
+        createElement(DateRangeControl, {
+          bounds: null,
+          onChange: () => {},
+          range: { preset: "custom", from, to },
+        }),
+      );
+      expect(markup).toContain(`aria-label="Time range: Custom range, ${prefix} `);
+      expect(markup).toContain(`<small>${prefix} `);
+    }
   });
 
   test("clicking the From or To label focuses its date input inside the open menu", () => {

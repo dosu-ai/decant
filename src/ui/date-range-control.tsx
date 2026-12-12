@@ -72,7 +72,8 @@ export function DateRangeControl({
   const [align, setAlign] = useState<"start" | "end">("end");
   const [draft, setDraft] = useState<{ from: string | null; to: string | null } | null>(null);
   const errorId = useId();
-  const bounded = range.from != null && range.to != null;
+  const presetLabel = dateRangePresetLabel(range);
+  const rangeLabel = dateRangeLabel(range);
   const fields = draft ?? { from: range.from ?? "", to: range.to ?? "" };
   const check = checkCustomRange(fields.from, fields.to);
   const reversed = check.status === "reversed";
@@ -85,6 +86,20 @@ export function DateRangeControl({
       setDraft(next);
     }
   };
+  useEffect(() => {
+    const menu = menuRef.current;
+    const heading = menu?.closest(".page-heading");
+    if (!menu || !heading) {
+      return;
+    }
+    const observer = new ResizeObserver(() => {
+      if (menu.open) {
+        setAlign(menuAlignment(menu));
+      }
+    });
+    observer.observe(heading);
+    return () => observer.disconnect();
+  }, []);
   useEffect(() => {
     const closeOnOutsidePress = (event: PointerEvent) => {
       const menu = menuRef.current;
@@ -141,7 +156,8 @@ export function DateRangeControl({
         >
           {/* biome-ignore lint/a11y/noStaticElementInteractions: summary is the native disclosure button, so Enter and Space already reach this click. */}
           <summary
-            aria-label={`Time range: ${dateRangePresetLabel(range)}`}
+            aria-label={`Time range: ${presetLabel}${range.preset === "custom" ? `, ${rangeLabel}` : ""}`}
+            title={rangeLabel}
             onClick={(event) => {
               const menu = menuRef.current;
               const popover = menu?.querySelector<HTMLElement>(".date-range-popover");
@@ -153,11 +169,14 @@ export function DateRangeControl({
               // it before that frame.
               event.preventDefault();
               menu.open = true;
-              setAlign(datePopoverAlign(menu.getBoundingClientRect().right, popover.offsetWidth));
+              setAlign(menuAlignment(menu));
+              if (popover.getBoundingClientRect().bottom > window.innerHeight) {
+                popover.scrollIntoView({ block: "nearest" });
+              }
             }}
           >
             <Icon name="clock" />
-            <span>{dateRangePresetLabel(range)}</span>
+            <span>{presetLabel}</span>
             <Icon name="chevronDown" />
           </summary>
           <div className="date-range-popover">
@@ -186,9 +205,7 @@ export function DateRangeControl({
             <div className="custom-date-range">
               <div className="custom-date-range-heading">
                 <span>Custom range</span>
-                {range.preset === "custom" && bounded ? (
-                  <small>{dateRangeLabel(range)}</small>
-                ) : null}
+                {range.preset === "custom" ? <small>{rangeLabel}</small> : null}
               </div>
               <div className="custom-date-fields">
                 <label>
@@ -234,5 +251,13 @@ export function DateRangeControl({
         </details>
       </div>
     </div>
+  );
+}
+
+function menuAlignment(menu: HTMLDetailsElement) {
+  return datePopoverAlign(
+    menu.getBoundingClientRect().right,
+    menu.querySelector<HTMLElement>(".date-range-popover")?.offsetWidth ?? 0,
+    menu.closest(".page-heading")?.getBoundingClientRect().left,
   );
 }

@@ -3,7 +3,11 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { SessionSummary } from "../src/ui/types.ts";
-import { SessionTableRow, SessionTableSkeletonRows } from "../src/ui/views/sessions.tsx";
+import {
+  filterSessions,
+  SessionTableRow,
+  SessionTableSkeletonRows,
+} from "../src/ui/views/sessions.tsx";
 
 const TITLE_FLOOR_PX = 280;
 
@@ -77,6 +81,20 @@ const session: SessionSummary = {
 };
 
 describe("sessions table layout", () => {
+  test("the session filter accepts both the badge text and the logged model ID", () => {
+    const astra = { ...session, model: "openai/gpt-6.3-astra" };
+    for (const query of ["GPT-6.3 Astra", "openai/gpt-6.3-astra", "6.3 Astra"]) {
+      expect(filterSessions([session, astra], query)).toEqual([astra]);
+    }
+  });
+
+  test("the session filter accepts the tool label and source ID", () => {
+    const copilot = { ...session, tool: "vscode_copilot" };
+    for (const query of ["Copilot Chat", "vscode_copilot"]) {
+      expect(filterSessions([session, copilot], query)).toEqual([copilot]);
+    }
+  });
+
   test("title is the only column without a fixed width", () => {
     expect(columns).toContain("col-session-title");
     expect(styles).toMatch(/\.sessions-table \.col-session-title \{\s*width: auto;/);

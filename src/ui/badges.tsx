@@ -135,9 +135,11 @@ export function ModelBadge({ model }: { model: string | null | undefined }) {
 
 export type ModelTheme = "astra" | "sol" | "luna";
 
+const GPT_FAMILY = /(^|[/:])gpt-(5\.6|6(?:\.\d+)?)[ -](astra|sol|luna|terra|cyber)$/i;
+
 export function modelTheme(model: string): ModelTheme | null {
-  const tier = /(?:^|[/:])gpt-(?:5\.6|6(?:\.1)?)-(astra|sol|luna)$/i.exec(model)?.[1];
-  return tier == null ? null : (tier.toLowerCase() as ModelTheme);
+  const tier = GPT_FAMILY.exec(model)?.[3]?.toLowerCase();
+  return tier === "astra" || tier === "sol" || tier === "luna" ? tier : null;
 }
 
 export function EffortBadge({
@@ -217,7 +219,17 @@ export function displayModelLabel(model: string | null | undefined): string | nu
     return capitalize((tagOnly[1] ?? "").replace(/[-_]+/g, " "));
   }
   const stripped = stripMarkupTags(trimmed);
-  return stripped === "" ? null : stripped;
+  if (stripped === "") {
+    return null;
+  }
+  return formatModelId(stripped);
+}
+
+export function formatModelId(id: string): string {
+  return id.replace(
+    GPT_FAMILY,
+    (_, prefix, version, family) => `${prefix}GPT-${version} ${capitalize(family.toLowerCase())}`,
+  );
 }
 
 export function modelBrandIcon(model: string, tone: BadgeTone): BrandIconName | null {

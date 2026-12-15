@@ -873,12 +873,13 @@ export function messageSpecialKind(
 
 export function nearestTranscriptSeq(sequences: readonly number[]): number | null {
   let nearest: { distance: number; seq: number } | null = null;
-  const readingLine = 184;
+  let readingLine: number | undefined;
   for (const seq of sequences) {
     const element = document.getElementById(`message-${seq}`);
     if (element == null) {
       continue;
     }
+    readingLine ??= Number.parseFloat(getComputedStyle(element).scrollMarginTop) + 8;
     const bounds = element.getBoundingClientRect();
     if (bounds.bottom < readingLine) {
       continue;

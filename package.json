@@ -5,7 +5,7 @@
   "description": "See where your coding agents spend tokens, money, and time. A local-first, searchable archive of Claude Code, Codex, Gemini CLI, OpenCode, Cursor CLI, GitHub Copilot CLI, Copilot Chat in VS Code, Hermes Agent, and Pi sessions, with ATIF import and export. Built by Dosu.",
   "license": "Apache-2.0",
   "repository": "https://github.com/dosu-ai/decant",
-  "packageManager": "bun@1.4.4",
+  "packageManager": "bun@1.4.5",
   "type": "module",
   "bin": {
     "decant": "./src/cli.ts"

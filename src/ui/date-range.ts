@@ -115,8 +115,12 @@ export function dateRangePresetLabel(range: DateRangeSelection): string {
   return RANGE_PRESETS.find((preset) => preset.key === range.preset)?.label ?? "All time";
 }
 
-export function datePopoverAlign(triggerRight: number, popoverWidth: number): "start" | "end" {
-  return triggerRight - popoverWidth >= 0 ? "end" : "start";
+export function datePopoverAlign(
+  triggerRight: number,
+  popoverWidth: number,
+  contentLeft = 0,
+): "start" | "end" {
+  return triggerRight - popoverWidth >= contentLeft ? "end" : "start";
 }
 
 export function addDays(isoDate: string, days: number): string {

@@ -35,7 +35,7 @@ Without `--json`, an error is a line on stderr that starts with `error: `.
 
 ```console
 $ decant ls --tool claude
-error: option '--tool <tool>' argument 'claude' is invalid. expected: claude_code | codex | gemini | opencode | cursor | copilot | vscode_copilot | atif | hermes
+error: option '--tool <tool>' argument 'claude' is invalid. expected: claude_code | codex | gemini | opencode | cursor | copilot | vscode_copilot | atif | hermes | pi
 ```
 
 With `--json`, the error is one JSON object on a single line, and it is the last
@@ -43,7 +43,7 @@ line of stderr. stdout stays empty.
 
 ```console
 $ decant ls --json --tool claude
-{"error":{"code":"invalid_argument","message":"option '--tool <tool>' argument 'claude' is invalid. expected: claude_code | codex | gemini | opencode | cursor | copilot | vscode_copilot | atif | hermes","option":"--tool","value":"claude","expected":["claude_code","codex","gemini","opencode","cursor","copilot","vscode_copilot","atif","hermes"]}}
+{"error":{"code":"invalid_argument","message":"option '--tool <tool>' argument 'claude' is invalid. expected: claude_code | codex | gemini | opencode | cursor | copilot | vscode_copilot | atif | hermes | pi","option":"--tool","value":"claude","expected":["claude_code","codex","gemini","opencode","cursor","copilot","vscode_copilot","atif","hermes","pi"]}}
 ```
 
 `code` and `message` are always present. `code` is stable, so branch on it.

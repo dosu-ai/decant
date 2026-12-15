@@ -15,7 +15,39 @@ function rule(selector: string): string {
   return styles.slice(start, end);
 }
 
+describe("responsive session controls", () => {
+  test("the date menu can scroll and the inputs can stack on small screens", () => {
+    expect(rule(".date-range-popover")).toContain("100dvh");
+    expect(rule(".date-range-popover")).toContain("overflow-y: auto");
+    expect(rule(".custom-date-fields")).toContain("repeat(auto-fit, minmax(");
+    expect(rule(".custom-date-range-heading")).toContain("flex-wrap: wrap");
+  });
+
+  test("menus cover the underlying text even without backdrop blur", () => {
+    for (const selector of [".date-range-popover", ".command-palette", ".overflow-menu-popover"]) {
+      expect(rule(selector)).toContain("background: var(--overlay)");
+    }
+  });
+
+  test("phone rows wrap within the panel and keep the column headings available", () => {
+    const mobile = styles.slice(styles.indexOf("@media (max-width: 767px)"));
+    expect(mobile).toMatch(/\.sessions-table tbody \{[^}]*min-width: 0/);
+    expect(mobile).toMatch(/\.sessions-table tbody tr \{[^}]*flex-wrap: wrap/);
+    expect(mobile).toMatch(/\.sessions-table thead \{[^}]*clip-path: inset\(50%\)/);
+    expect(rule(".model-cell")).toContain("min-width:");
+  });
+});
+
 describe("responsive session detail styles", () => {
+  test("turn jumps clear only the top bar when the session header scrolls away", () => {
+    const start = styles.lastIndexOf("@media (max-width: 640px)");
+    const phone = styles.slice(start, styles.indexOf("\n}", start));
+    expect(rule(".turn")).toContain("scroll-margin-top: 176px");
+    expect(phone).toMatch(/\.thread-header \{[^}]*position: static/);
+    expect(phone).toMatch(/\.turn \{[^}]*scroll-margin-top: 68px/);
+    expect(styles).not.toMatch(/\.turn\.is-subagent \{[^}]*scroll-margin-top/);
+  });
+
   test("allows the page, panels, and nested transcript tracks to shrink", () => {
     expect(rule(".session-detail")).toContain("max-width: 100%");
     expect(rule(".session-detail > *")).toContain("min-width: 0");

@@ -107,6 +107,8 @@ describe("dashboard date ranges", () => {
     expect(datePopoverAlign(1181, 304)).toBe("end");
     expect(datePopoverAlign(179, 304)).toBe("start");
     expect(datePopoverAlign(304, 304)).toBe("end");
+    expect(datePopoverAlign(435, 336, 272)).toBe("start");
+    expect(datePopoverAlign(608, 336, 272)).toBe("end");
   });
 
   test("formats ISO calendar dates without shifting them to the local timezone", () => {

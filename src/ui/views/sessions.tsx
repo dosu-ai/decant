@@ -1,7 +1,14 @@
 import { type CSSProperties, memo, type ReactNode, useCallback, useEffect, useState } from "react";
 import { getJson } from "../api.ts";
 import dosuOfficialUrl from "../assets/dosu-official.svg";
-import { Badge, displayModelLabel, ModelBadge, ReasoningBadge, ToolBadge } from "../badges.tsx";
+import {
+  Badge,
+  displayModelLabel,
+  ModelBadge,
+  ReasoningBadge,
+  ToolBadge,
+  toolLabel,
+} from "../badges.tsx";
 import { StatCard, Tooltip } from "../common.tsx";
 import { EMPTY_SESSION_IDS, SESSION_PAGE_SIZE, SESSION_TABLE_SKELETON_KEYS } from "../constants.ts";
 import { dateRangeQuery } from "../date-range.ts";
@@ -346,10 +353,10 @@ export function SessionTableSkeletonRows() {
       <td>
         <span className="skeleton-line table-skeleton-line tool" />
       </td>
-      <td>
+      <td className="session-title-cell">
         <span className="skeleton-line table-skeleton-line title" />
       </td>
-      <td>
+      <td className="session-project-cell">
         <span className="skeleton-line table-skeleton-line project" />
       </td>
       <td>
@@ -392,10 +399,12 @@ export function sessionMatchesQuery(session: SessionSummary, needle: string): bo
   return (
     [
       sessionDisplayTitle(session),
+      session.model,
       displayModelLabel(session.model),
       session.reasoning_effort,
       ...(session.reasoning_effort_levels ?? []),
       session.tool,
+      toolLabel(session.tool),
       session.project_path,
       session.agent_type,
       session.agent_id,
@@ -477,7 +486,7 @@ export const SessionTableRow = memo(function SessionTableRow({
           )}
         </span>
       </td>
-      <td className="truncate-cell">
+      <td className="truncate-cell session-title-cell">
         <span className="session-title-stack" style={indentStyle}>
           <span className="session-title-line">
             <Link href={`/sessions/${session.id}`} title={title}>
@@ -489,7 +498,7 @@ export const SessionTableRow = memo(function SessionTableRow({
           {isSubagent ? <small>{subagentDescriptor(session)}</small> : null}
         </span>
       </td>
-      <td className="truncate-cell" title={session.project_path ?? ""}>
+      <td className="truncate-cell session-project-cell" title={session.project_path ?? ""}>
         {session.project_path == null ? (
           <span className="faint">-</span>
         ) : (
@@ -518,7 +527,12 @@ export const SessionTableRow = memo(function SessionTableRow({
       <td className="numeric col-session-subagents">
         <SubagentRollup session={session} />
       </td>
-      <td className="numeric muted">{formatInt(session.message_count)}</td>
+      <td className="numeric muted">
+        {formatInt(session.message_count)}
+        <span className="session-message-unit">
+          {session.message_count === 1 ? " message" : " messages"}
+        </span>
+      </td>
       <td className="numeric">
         {sessionThreadUsageAvailable(session) ? (
           money(sessionThreadCost(session))

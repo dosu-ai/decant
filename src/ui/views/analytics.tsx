@@ -498,7 +498,7 @@ export function AnalyticsView({
               ) : null}
               {modelRows.map((row, index) => (
                 <tr key={row.key}>
-                  <td>
+                  <td className="model-cell">
                     <ModelBadge model={row.key} />
                   </td>
                   <td>

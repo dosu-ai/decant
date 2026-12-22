@@ -4,6 +4,7 @@ import {
   chmodSync,
   existsSync,
   lstatSync,
+  mkdirSync,
   mkdtempSync,
   rmSync,
   statSync,
@@ -24,6 +25,7 @@ import {
   restrictArchiveFile,
   SchemaDriftError,
 } from "../src/db.ts";
+import { sync } from "../src/ingest.ts";
 import { configureLogging } from "../src/logging.ts";
 import schemaSql from "../src/schema.sql" with { type: "text" };
 import { buildSchemaManifest } from "../src/schema-manifest.ts";
@@ -33,6 +35,7 @@ import {
 } from "../src/session-user-state.ts";
 import { visibleSessionPredicate } from "../src/session-visibility.ts";
 import schemaV8Sql from "./fixtures/schema-v8.sql" with { type: "text" };
+import { isolatedConfig } from "./helpers/ingest-oracle.ts";
 
 const workDir = mkdtempSync(join(tmpdir(), "decant-db-test-"));
 afterAll(() => rmSync(workDir, { recursive: true, force: true }));
@@ -41,6 +44,34 @@ let dbCounter = 0;
 function freshPath(): string {
   dbCounter += 1;
   return join(workDir, `archive-${dbCounter}.db`);
+}
+
+function claudeRecord(
+  session: string,
+  seq: number,
+  role: "user" | "assistant" | "system",
+  isSidechain: boolean,
+  contextTokens?: number,
+  parentSession = session,
+): string {
+  return JSON.stringify({
+    type: role,
+    uuid: `${session}-${seq}`,
+    sessionId: parentSession,
+    timestamp: `2026-11-01T10:00:0${seq}.000Z`,
+    isSidechain,
+    message: {
+      role,
+      content: [{ type: "text", text: `Synthetic ${seq}` }],
+      ...(contextTokens == null
+        ? {}
+        : {
+            id: `msg_${session}_${seq}`,
+            model: "claude-haiku-4-5",
+            usage: { input_tokens: contextTokens, output_tokens: 10 },
+          }),
+    },
+  });
 }
 
 async function waitForFiles(paths: string[], timeoutMs = 5_000): Promise<void> {
@@ -498,6 +529,171 @@ describe("openDb", () => {
       ],
     );
     closeDb(migrated);
+  });
+
+  test("repairs v35 context windows of main sessions marked as subagents after their transcripts are gone", () => {
+    const workspace = mkdtempSync(join(workDir, "context-repair-"));
+    const config = isolatedConfig(workspace);
+    const project = join(config.claudeDir, "-synthetic-app");
+    mkdirSync(project, { recursive: true });
+    const transcripts: Record<string, string[]> = {
+      main: [
+        claudeRecord("main", 0, "user", false),
+        claudeRecord("main", 1, "assistant", false, 700),
+      ],
+      mixed: [
+        claudeRecord("mixed", 0, "user", true),
+        claudeRecord("mixed", 1, "assistant", true, 250_000),
+        claudeRecord("mixed", 2, "user", false),
+        claudeRecord("mixed", 3, "assistant", false, 1_593),
+      ],
+      subagent: [
+        claudeRecord("subagent", 0, "user", true),
+        claudeRecord("subagent", 1, "assistant", true, 900),
+      ],
+    };
+    for (const [name, lines] of Object.entries(transcripts)) {
+      writeFileSync(join(project, `${name}.jsonl`), `${lines.join("\n")}\n`);
+    }
+    const path = freshPath();
+    const legacy = openDb(path);
+    expect(sync(legacy, config).ingested).toBe(3);
+    legacy.exec(`
+      UPDATE session SET context_window_tokens = 1000000, peak_context_tokens = 250000,
+                         turn_count = 2, compaction_count = 1;
+      DELETE FROM schema_migrations WHERE version > 35;
+    `);
+    closeDb(legacy);
+    rmSync(project, { recursive: true });
+
+    const migrated = openDb(path);
+    try {
+      const windows = () =>
+        migrated
+          .query(
+            `SELECT source_session_id AS name, context_window_tokens, peak_context_tokens,
+                    turn_count, compaction_count
+               FROM session ORDER BY name`,
+          )
+          .all();
+      const untouched = {
+        context_window_tokens: 1_000_000,
+        peak_context_tokens: 250_000,
+        turn_count: 2,
+        compaction_count: 1,
+      };
+      expect(windows()).toEqual([
+        { name: "main", ...untouched },
+        { name: "mixed", ...untouched, peak_context_tokens: null },
+        { name: "subagent", ...untouched },
+      ]);
+      expect(sync(migrated, config).ingested).toBe(0);
+      expect(windows()).toEqual([
+        { name: "main", ...untouched },
+        {
+          name: "mixed",
+          context_window_tokens: 200_000,
+          peak_context_tokens: 1_593,
+          turn_count: 1,
+          compaction_count: 0,
+        },
+        { name: "subagent", ...untouched },
+      ]);
+    } finally {
+      closeDb(migrated);
+    }
+  });
+
+  test.each([
+    { transcripts: "kept", reread: 2 },
+    { transcripts: "gone", reread: 0 },
+  ])(
+    "reclassifies v35 subagent files stored beside their parent, transcripts $transcripts",
+    ({ transcripts, reread }) => {
+      const workspace = mkdtempSync(join(workDir, "agent-repair-"));
+      const config = isolatedConfig(workspace);
+      const project = join(config.claudeDir, "-synthetic-app");
+      mkdirSync(project, { recursive: true });
+      writeFileSync(
+        join(project, "parent.jsonl"),
+        `${claudeRecord("parent", 0, "user", false)}\n${claudeRecord("parent", 1, "assistant", false, 700)}\n`,
+      );
+      for (const name of ["agent-alpha", "agent-beta"]) {
+        writeFileSync(
+          join(project, `${name}.jsonl`),
+          `${[
+            claudeRecord(name, 0, "system", false, undefined, "parent"),
+            claudeRecord(name, 1, "user", true, undefined, "parent"),
+            claudeRecord(name, 2, "assistant", true, 5_950, "parent"),
+          ].join("\n")}\n`,
+        );
+      }
+      const path = freshPath();
+      const legacy = openDb(path);
+      expect(sync(legacy, config).ingested).toBe(3);
+      const sessions = (db: Database) =>
+        db
+          .query(
+            `SELECT source_session_id, is_subagent, parent_session_id, raw_meta, context_window_tokens,
+                  peak_context_tokens, turn_count, compaction_count
+             FROM session ORDER BY source_session_id`,
+          )
+          .all();
+      const expected = sessions(legacy);
+      const recommendationScores = (db: Database) =>
+        db.query("SELECT key, score FROM recommendation ORDER BY key").all();
+      const expectedScores = recommendationScores(legacy);
+      expect(expectedScores).not.toEqual([]);
+      const parentId = legacy
+        .query("SELECT id FROM session WHERE source_session_id = 'parent'")
+        .get();
+      expect(
+        legacy
+          .query("SELECT DISTINCT parent_session_id AS id FROM session WHERE is_subagent = 1")
+          .all(),
+      ).toEqual([parentId]);
+      legacy.exec(`
+      UPDATE session SET raw_meta = json_set(raw_meta, '$.isSubagent', json('false')),
+                         is_subagent = 0, parent_session_id = NULL,
+                         context_window_tokens = NULL, peak_context_tokens = 0, turn_count = 0
+       WHERE source_session_id != 'parent';
+      UPDATE recommendation SET score = score + 1;
+      DELETE FROM schema_migrations WHERE version > 35;
+    `);
+      closeDb(legacy);
+      if (transcripts === "gone") {
+        rmSync(join(project, "agent-alpha.jsonl"));
+        rmSync(join(project, "agent-beta.jsonl"));
+      }
+
+      const migrated = openDb(path);
+      try {
+        expect(sync(migrated, config).ingested).toBe(reread);
+        expect(sessions(migrated)).toEqual(expected);
+        expect(recommendationScores(migrated)).toEqual(expectedScores);
+        expect(sync(migrated, config).ingested).toBe(0);
+      } finally {
+        closeDb(migrated);
+      }
+    },
+  );
+
+  test.each([
+    ["session", "id"],
+    ["session", "peak_context_tokens"],
+    ["ingest_source", "path"],
+    ["sync_state", "value"],
+  ])("reports schema drift when a v35 archive lost %s.%s", (table, column) => {
+    const path = freshPath();
+    const legacy = openDb(path);
+    legacy.exec(`
+      INSERT INTO session(tool, source_session_id, source_path, raw_meta)
+      VALUES ('claude_code', 'agent-alpha', '/synthetic/agent-alpha.jsonl', '{"isSubagent":false}');
+      ALTER TABLE ${table} RENAME COLUMN ${column} TO renamed_by_operator;
+      DELETE FROM schema_migrations WHERE version > 35;
+    `);
+    closeDb(legacy);
+    expect(() => openDb(path)).toThrow(SchemaDriftError);
   });
 
   test("adds the repository remote column when upgrading a v29 archive", () => {

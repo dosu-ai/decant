@@ -325,6 +325,18 @@ describe("contextWindowForSession", () => {
     db.close();
   });
 
+  test("ignores an isSubagent key in the metadata of a tool other than Claude Code", () => {
+    const db = freshDb();
+    db.exec(`
+      INSERT INTO session(id, tool, source_session_id, is_subagent, raw_meta)
+      VALUES (1, 'codex', 'subagent', 1, '{"isSubagent":false}');
+      INSERT INTO message(session_id, seq, role, input_tokens, raw)
+      VALUES (1, 0, 'assistant', 456, '{"isSidechain":true}');
+    `);
+    expect(contextWindowForSession(db, 1)?.peak_tokens).toBe(456);
+    db.close();
+  });
+
   test("infers the extended 1M window once usage exceeds the 200k baseline", () => {
     const db = freshDb();
     db.exec(`

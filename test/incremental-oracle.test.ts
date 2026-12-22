@@ -11,6 +11,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { contextWindowForSession } from "../src/context-window.ts";
 import { closeDb, openDb } from "../src/db.ts";
 import { sync } from "../src/ingest.ts";
 import { search } from "../src/query.ts";
@@ -77,6 +78,7 @@ interface AssistantChunk {
   messageId?: string;
   usage?: Rec | null;
   content: unknown[];
+  model?: string;
   stop?: string | null;
   extra?: Rec;
 }
@@ -101,7 +103,7 @@ function cAssistant(
     message: {
       ...(chunk.messageId == null ? {} : { id: chunk.messageId }),
       role: "assistant",
-      model: CLAUDE_MODEL,
+      model: chunk.model ?? CLAUDE_MODEL,
       stop_reason: chunk.stop ?? null,
       ...(chunk.usage === null ? {} : { usage: chunk.usage ?? usage(100, 20) }),
       content: chunk.content,
@@ -687,6 +689,167 @@ describe("incremental ingest matches a fresh ingest: Claude Code", () => {
     expect(sessionRow(snapshot, `claude_code:${S}`).sidechain_message_count).toBeGreaterThan(0);
   });
 
+  describe("a main transcript whose first records are a sidechain", () => {
+    const S = "c1f10000-0000-4000-8000-000000000016";
+    const T = "c1f20000-0000-4000-8000-000000000017";
+    const model = "claude-haiku-4-5";
+    const opening: Rec[] = [
+      cUser(S, "sc-u1", null, at(1), "Inspect auth", { isSidechain: true }),
+      cAssistant(S, "sc-a1", "sc-u1", at(1, 5), {
+        requestId: "req_side",
+        messageId: "msg_side",
+        model,
+        usage: usage(5_950, 40),
+        content: [{ type: "text", text: "Sidechain notes on auth." }],
+        extra: { isSidechain: true },
+      }),
+      {
+        type: "system",
+        subtype: "compact_boundary",
+        uuid: "sc-c1",
+        sessionId: S,
+        timestamp: at(1, 10),
+        isSidechain: true,
+        content: "Conversation compacted",
+        compactMetadata: { trigger: "auto", preTokens: 250_000 },
+      },
+      cUser(S, "u1", null, at(2), "Audit the auth flow"),
+    ];
+    const reply = (session: string, uuid: string, t: string, id: string, tokens: Rec): Rec =>
+      cAssistant(session, uuid, "u1", t, {
+        requestId: `req_${id}`,
+        messageId: `msg_${id}`,
+        model,
+        usage: tokens,
+        content: [{ type: "text", text: `Reply ${uuid}` }],
+      });
+    const expectStoredWindowMatchesTimeline = (db: Database): undefined => {
+      const stored = db
+        .query<{ id: number } & Rec, []>(
+          `SELECT id, context_window_tokens, peak_context_tokens, turn_count, compaction_count
+             FROM session`,
+        )
+        .all();
+      for (const row of stored) {
+        const timeline = contextWindowForSession(db, row.id);
+        expect(row).toEqual({
+          id: row.id,
+          context_window_tokens: timeline?.window_tokens,
+          peak_context_tokens: timeline?.peak_tokens,
+          turn_count: timeline?.turn_count,
+          compaction_count: timeline?.compactions.length,
+        });
+      }
+    };
+
+    test("keeps the sidechain out of the context window when the peak reply is replaced", () => {
+      const path = claudePath(S);
+      const { snapshot } = runDifferentialScenario({
+        name: "claude-leading-sidechain-replaced-peak",
+        steps: [
+          {
+            label: "sidechain records, then a main reply that sets the peak",
+            mutations: [write(path, [...opening, reply(S, "a6", at(2, 5), "6", usage(6_980, 10))])],
+          },
+          {
+            label: "the reply is replaced with a smaller context",
+            mutations: [append(path, [reply(S, "a6b", at(2, 6), "6", usage(1_593, 50))])],
+            afterSync: expectStoredWindowMatchesTimeline,
+          },
+        ],
+        queries: [],
+      });
+      expect(sessionRow(snapshot, `claude_code:${S}`)).toMatchObject({
+        peak_context_tokens: 1_593,
+        context_window_tokens: 200_000,
+        turn_count: 1,
+        compaction_count: 0,
+      });
+    });
+
+    test("keeps the sidechain out of the context window when another session claims a reply", () => {
+      const { snapshot } = runDifferentialScenario({
+        name: "claude-leading-sidechain-claimed-reply",
+        steps: [
+          {
+            label: "sidechain records, then two main replies",
+            mutations: [
+              write(claudePath(S), [
+                ...opening,
+                reply(S, "a6", at(2, 5), "6", usage(6_980, 10)),
+                reply(S, "a7", at(2, 9), "7", usage(1_593, 10)),
+              ]),
+            ],
+          },
+          {
+            label: "an older session holding the first reply arrives",
+            mutations: [
+              write(claudePath(T), [
+                cUser(T, "u1", null, at(0), "Audit the auth flow"),
+                reply(T, "a6", at(0, 5), "6", usage(6_980, 10)),
+              ]),
+            ],
+            afterSync: expectStoredWindowMatchesTimeline,
+          },
+        ],
+        queries: [],
+      });
+      expect(sessionRow(snapshot, `claude_code:${S}`)).toMatchObject({
+        peak_context_tokens: 1_593,
+        context_window_tokens: 200_000,
+        turn_count: 1,
+        compaction_count: 0,
+      });
+    });
+  });
+
+  test("a subagent file beside its parent keeps its context window after an unflagged record", () => {
+    const S = "c1f30000-0000-4000-8000-000000000018";
+    const path = `${CLAUDE_PROJECT}/agent-alpha.jsonl`;
+    const { snapshot } = runDifferentialScenario({
+      name: "claude-sibling-agent-file",
+      steps: [
+        {
+          label: "the subagent replies",
+          mutations: [
+            write(path, [
+              cUser(S, "u1", null, at(1), "Inspect auth", { isSidechain: true }),
+              cAssistant(S, "a1", "u1", at(1, 5), {
+                requestId: "req_1",
+                messageId: "msg_1",
+                usage: usage(5_950, 40),
+                content: [{ type: "text", text: "Auth is sound." }],
+                extra: { isSidechain: true },
+              }),
+            ]),
+          ],
+        },
+        {
+          label: "a system record without the sidechain flag",
+          mutations: [
+            append(path, [
+              {
+                type: "system",
+                subtype: "informational",
+                uuid: "s1",
+                sessionId: S,
+                timestamp: at(1, 10),
+                content: "Synthetic notice",
+              },
+            ]),
+          ],
+        },
+      ],
+      queries: [],
+    });
+    expect(snapshot.session).toHaveLength(1);
+    expect(snapshot.session[0]).toMatchObject({
+      is_subagent: 1,
+      peak_context_tokens: 5_950,
+      turn_count: 1,
+    });
+  });
+
   test("branched sessions that share request ids, arriving in separate syncs", () => {
     const ORIGINAL = "c2000000-0000-4000-8000-000000000001";
     const FORK = "c2000000-0000-4000-8000-000000000002";
@@ -988,6 +1151,130 @@ describe("incremental ingest matches a fresh ingest: Claude Code", () => {
       ["msg_parent_keep", `claude_code:${PARENT}`],
       ["msg_shared_a", `claude_code:${FORK}`],
     ]);
+  });
+
+  describe("a reply billed to a forked session changes after the fork", () => {
+    const PARENT = "c2000000-0000-4000-8000-000000000030";
+    const FORK = "c2000000-0000-4000-8000-000000000031";
+    const LATER_FORK = "c2000000-0000-4000-8000-000000000032";
+    const reply = (session: string, id: string, minute: number, overrides: Rec = {}): Rec => {
+      const { copiedFrom, output = 100, model = CLAUDE_MODEL, ...rest } = overrides;
+      const record = cAssistant(session, `a-${session}-${id}-${minute}`, null, at(minute), {
+        requestId: `req_${id}`,
+        messageId: `msg_${id}`,
+        usage: { input_tokens: 1000, output_tokens: output },
+        content: [
+          { type: "thinking", thinking: "ok" },
+          { type: "text", text: "abcd" },
+        ],
+        ...(copiedFrom === undefined ? {} : { extra: { forkedFrom: { sessionId: copiedFrom } } }),
+        ...rest,
+      });
+      return { ...record, message: { ...(record.message as Rec), model } };
+    };
+    const forkWithOneCopiedReply = [
+      write(claudePath(PARENT), [reply(PARENT, "copied", 1)]),
+      write(claudePath(FORK), [
+        reply(FORK, "copied", 1, { copiedFrom: PARENT }),
+        reply(FORK, "own", 2),
+      ]),
+    ];
+
+    test("the larger copy moves the cost to the session it was copied from", () => {
+      const { snapshot } = runDifferentialScenario({
+        name: "claude-fork-replacement-names-its-origin",
+        steps: [
+          {
+            label: "two sessions hold the same reply and the first one pays",
+            mutations: [
+              ...forkWithOneCopiedReply,
+              write(claudePath(LATER_FORK), [reply(LATER_FORK, "own", 2)]),
+            ],
+          },
+          {
+            label: "the paying session repeats the reply as a copy",
+            mutations: [
+              append(claudePath(FORK), [
+                reply(FORK, "own", 3, { copiedFrom: LATER_FORK, output: 150 }),
+              ]),
+            ],
+          },
+        ],
+        queries: [],
+      });
+      expect(snapshot.billed_request.map((r) => [r.request_id, r.session_key])).toEqual([
+        ["msg_copied", `claude_code:${PARENT}`],
+        ["msg_own", `claude_code:${LATER_FORK}`],
+      ]);
+    });
+
+    test("a reply recorded without a model leaves no usage behind when it is replaced", () => {
+      const opus = "claude-opus-4-6";
+      const { snapshot } = runDifferentialScenario({
+        name: "claude-fork-replacement-without-model",
+        steps: [
+          {
+            label: "the fork's own reply has no model",
+            mutations: [
+              write(claudePath(PARENT), [reply(PARENT, "copied", 1)]),
+              write(claudePath(FORK), [
+                reply(FORK, "copied", 1, { copiedFrom: PARENT }),
+                reply(FORK, "own", 2, { model: null }),
+              ]),
+            ],
+          },
+          {
+            label: "later replies make another model the session's main one",
+            mutations: [
+              append(
+                claudePath(FORK),
+                ["t", "u", "v"].map((id, i) => reply(FORK, id, 3 + i, { model: opus })),
+              ),
+            ],
+          },
+          {
+            label: "the reply is replaced",
+            mutations: [
+              append(claudePath(FORK), [reply(FORK, "own", 6, { model: opus, output: 150 })]),
+            ],
+          },
+        ],
+        queries: [],
+      });
+      expect(
+        snapshot.session_model_usage
+          .filter((r) => r.session_key === `claude_code:${FORK}`)
+          .map((r) => [r.model, r.requests]),
+      ).toEqual([[opus, 4]]);
+    });
+
+    test.each([
+      ["no message id", null],
+      ["another message id", "msg_other"],
+    ])(
+      "a longer copied reply with %s leaves other replies' reasoning alone",
+      (_name, messageId) => {
+        runDifferentialScenario({
+          name: `claude-fork-reasoning-${messageId}`,
+          steps: [
+            { label: "fork", mutations: forkWithOneCopiedReply },
+            {
+              label: "the copied reply gains text",
+              mutations: [
+                append(claudePath(FORK), [
+                  reply(FORK, "copied", 3, {
+                    messageId,
+                    output: 1,
+                    content: [{ type: "text", text: "x".repeat(40) }],
+                  }),
+                ]),
+              ],
+            },
+          ],
+          queries: [],
+        });
+      },
+    );
   });
 
   test("a replaced chunk lowers the context peak when its replacement is smaller or on a sidechain", () => {

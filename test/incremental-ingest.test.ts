@@ -550,6 +550,41 @@ describe("serve watch & cache incremental helpers", () => {
       }
     });
 
+    test.each([
+      ["cannot be read", null],
+      ["is half-written", '{"agentType":'],
+    ])("a changed transcript keeps its archived metadata when the file %s", (_name, torn) => {
+      const { config, db, transcript, sidecar, session } = seedSubagent();
+      const read = fs.readFileSync;
+      let failures = 0;
+      const spy = spyOn(fs, "readFileSync").mockImplementation(((...args: [string]) => {
+        if (args[0] !== sidecar) {
+          return read(...args);
+        }
+        failures += 1;
+        if (torn == null) {
+          throw Object.assign(new Error("busy"), { code: "EBUSY" });
+        }
+        return torn;
+      }) as typeof fs.readFileSync);
+      try {
+        appendFileSync(transcript, claudeTurn("root", 2, "req-2"));
+        expect(sync(db, config)).toMatchObject({ ingested: 1 });
+        expect(failures).toBeGreaterThan(0);
+        expect(session().agent_type).toBe("explorer");
+      } finally {
+        spy.mockRestore();
+      }
+      try {
+        expect(sync(db, config)).toMatchObject({ ingested: 0, skipped: 1 });
+        appendFileSync(transcript, claudeTurn("root", 3, "req-3"));
+        expect(sync(db, config)).toMatchObject({ ingested: 1 });
+        expect(session().agent_type).toBe("explorer");
+      } finally {
+        closeDb(db);
+      }
+    });
+
     test("a full scan recovers metadata written while its transcript was being ingested", () => {
       const { config, db, transcript, sidecar, session } = seedSubagent();
       const read = fs.readFileSync;
@@ -5917,6 +5952,7 @@ describe("bounded full-parse memory and per-row diff writes", () => {
         readSpy.mockRestore();
       }
       expect(shortReads).toBe(2);
+      expect(sync(db, config)).toMatchObject({ ingested: 0, skipped: 1 });
 
       expect(sync(freshDb, config).ingested).toBe(1);
       assertDatabaseIntegrity(db);
@@ -5960,6 +5996,252 @@ describe("bounded full-parse memory and per-row diff writes", () => {
         readSpy.mockRestore();
       }
       expect(rewritten).toBe(true);
+      expect(sync(db, config)).toMatchObject({ ingested: 0, skipped: 1 });
+
+      expect(sync(freshDb, config).ingested).toBe(1);
+      assertDatabaseIntegrity(db);
+      expect(captureCanonicalSnapshot(db)).toEqual(captureCanonicalSnapshot(freshDb));
+    } finally {
+      closeDb(db);
+      closeDb(freshDb);
+    }
+  });
+
+  const raceSecond = 1_800_000_000;
+  const raceArchivedSize = Buffer.byteLength(racePrompt(1));
+
+  const archiveRacePrompt = (db: Database, config: IngestConfig, file: string) => {
+    writeFileSync(file, racePrompt(1));
+    utimesSync(file, raceSecond, raceSecond + 0.1);
+    expect(sync(db, config).ingested).toBe(1);
+  };
+
+  const changeFileDuringEveryAttempt = (db: Database, config: IngestConfig, file: string) => {
+    const appended = [2, 3, 4, 5].map(racePrompt);
+    appendFileSync(file, appended.join(""));
+    const readSync = fs.readSync;
+    let attempts = 0;
+    const readSpy = spyOn(fs, "readSync").mockImplementation(((
+      ...args: Parameters<typeof readSync>
+    ) => {
+      if (positionOf(args) === raceArchivedSize) {
+        attempts += 1;
+        appended.pop();
+        writeFileSync(file, attempts < 4 ? racePrompt(1) + appended.join("") : racePrompt(9));
+        utimesSync(file, raceSecond, raceSecond + 0.1 + attempts / 10);
+      }
+      return readSync(...args);
+    }) as typeof readSync);
+    try {
+      expect(sync(db, config)).toMatchObject({ ingested: 0, skipped: 1, failed: 0 });
+    } finally {
+      readSpy.mockRestore();
+    }
+    expect(attempts).toBe(4);
+    expect(statSync(file).size).toBe(raceArchivedSize);
+    expect(Math.trunc(statSync(file).mtimeMs / 1000)).toBe(raceSecond);
+  };
+
+  test("a file that changed during every attempt is read once by the next sync, then skipped", () => {
+    const { dir, dbPath, config } = freshCase();
+    const file = join(config.claudeDir, "proj", "c-race.jsonl");
+    const db = openDb(dbPath);
+    const freshDb = openDb(join(dir, "fresh.db"));
+    try {
+      archiveRacePrompt(db, config, file);
+      changeFileDuringEveryAttempt(db, config, file);
+
+      expect(sync(db, config)).toMatchObject({ ingested: 1, skipped: 0 });
+      expect(sync(db, config)).toMatchObject({ ingested: 0, skipped: 1 });
+
+      expect(sync(freshDb, config).ingested).toBe(1);
+      assertDatabaseIntegrity(db);
+      expect(captureCanonicalSnapshot(db)).toEqual(captureCanonicalSnapshot(freshDb));
+    } finally {
+      closeDb(db);
+      closeDb(freshDb);
+    }
+  });
+
+  test("a file that grows after changing during every attempt is still read as an append", () => {
+    const { dir, dbPath, config } = freshCase();
+    const file = join(config.claudeDir, "proj", "c-race.jsonl");
+    const db = openDb(dbPath);
+    const freshDb = openDb(join(dir, "fresh.db"));
+    try {
+      archiveRacePrompt(db, config, file);
+      changeFileDuringEveryAttempt(db, config, file);
+      writeFileSync(file, racePrompt(1) + racePrompt(2));
+
+      const readSpy = spyOn(fs, "readSync");
+      try {
+        expect(sync(db, config).ingested).toBe(1);
+        const bytesReadFromStart = readSpy.mock.calls.flatMap((args, call) =>
+          positionOf(args) === 0 ? [Number(readSpy.mock.results[call]?.value)] : [],
+        );
+        expect(Math.max(...bytesReadFromStart)).toBe(raceArchivedSize);
+      } finally {
+        readSpy.mockRestore();
+      }
+      expect(sync(db, config)).toMatchObject({ ingested: 0, skipped: 1 });
+
+      expect(sync(freshDb, config).ingested).toBe(1);
+      assertDatabaseIntegrity(db);
+      expect(captureCanonicalSnapshot(db)).toEqual(captureCanonicalSnapshot(freshDb));
+    } finally {
+      closeDb(db);
+      closeDb(freshDb);
+    }
+  });
+
+  for (const { path, before, after, stale, readAt, syncsUntilCurrent } of [
+    {
+      path: "full read",
+      before: racePrompt(1) + racePrompt(2),
+      after: racePrompt(9),
+      stale: racePrompt(2),
+      readAt: 0,
+      syncsUntilCurrent: 1,
+    },
+    {
+      path: "append",
+      before: racePrompt(1) + racePrompt(2) + racePrompt(3),
+      after: racePrompt(1) + racePrompt(9),
+      stale: racePrompt(2),
+      readAt: raceArchivedSize,
+      syncsUntilCurrent: 2,
+    },
+  ]) {
+    test(`old text another process commits after a file changed is replaced (${path})`, () => {
+      const { dir, dbPath, config } = freshCase();
+      const file = join(config.claudeDir, "proj", "c-race.jsonl");
+      const db = openDb(dbPath);
+      const peerDb = openDb(dbPath);
+      const freshDb = openDb(join(dir, "fresh.db"));
+      try {
+        archiveRacePrompt(db, config, file);
+        writeFileSync(file, before);
+
+        const readSync = fs.readSync;
+        let phase: "changing" | "changed" | "peer" | "done" = "changing";
+        const readSpy = spyOn(fs, "readSync").mockImplementation(((
+          ...args: Parameters<typeof readSync>
+        ) => {
+          if (phase === "changing" && positionOf(args) === raceArchivedSize) {
+            writeFileSync(file, after);
+            utimesSync(file, raceSecond + 1, raceSecond + 1);
+            phase = "changed";
+          } else if (phase === "changed" && positionOf(args) === readAt) {
+            phase = "peer";
+            expect(sync(peerDb, config).ingested).toBe(1);
+            phase = "done";
+          } else if (phase === "peer" && positionOf(args) === readAt) {
+            return (args[1] as Buffer).write(stale, Number(args[2]));
+          }
+          return readSync(...args);
+        }) as typeof readSync);
+        try {
+          for (let run = 1; run <= syncsUntilCurrent; run += 1) {
+            expect(sync(db, config).ingested).toBe(run === syncsUntilCurrent ? 1 : 0);
+          }
+        } finally {
+          readSpy.mockRestore();
+        }
+        expect(phase as string).toBe("done");
+        expect(sync(db, config)).toMatchObject({ ingested: 0, skipped: 1 });
+
+        expect(sync(freshDb, config).ingested).toBe(1);
+        assertDatabaseIntegrity(db);
+        expect(captureCanonicalSnapshot(db)).toEqual(captureCanonicalSnapshot(freshDb));
+      } finally {
+        closeDb(db);
+        closeDb(peerDb);
+        closeDb(freshDb);
+      }
+    });
+  }
+
+  test("a file that disappears while it is being read is read by the next sync once it returns", () => {
+    const { dir, dbPath, config } = freshCase();
+    const file = join(config.claudeDir, "proj", "c-race.jsonl");
+    const db = openDb(dbPath);
+    const freshDb = openDb(join(dir, "fresh.db"));
+    try {
+      archiveRacePrompt(db, config, file);
+      writeFileSync(file, racePrompt(2));
+      utimesSync(file, raceSecond + 1, raceSecond + 1);
+
+      const readSync = fs.readSync;
+      let removed = false;
+      const readSpy = spyOn(fs, "readSync").mockImplementation(((
+        ...args: Parameters<typeof readSync>
+      ) => {
+        const count = readSync(...args);
+        if (!removed && positionOf(args) === 0 && count === raceArchivedSize) {
+          rmSync(file);
+          removed = true;
+        }
+        return count;
+      }) as typeof readSync);
+      try {
+        expect(sync(db, config).ingested).toBe(0);
+      } finally {
+        readSpy.mockRestore();
+      }
+      expect(removed).toBe(true);
+      writeFileSync(file, racePrompt(9));
+      utimesSync(file, raceSecond, raceSecond + 0.2);
+
+      expect(sync(db, config)).toMatchObject({ ingested: 1, skipped: 0 });
+      expect(sync(db, config)).toMatchObject({ ingested: 0, skipped: 1 });
+
+      expect(sync(freshDb, config).ingested).toBe(1);
+      assertDatabaseIntegrity(db);
+      expect(captureCanonicalSnapshot(db)).toEqual(captureCanonicalSnapshot(freshDb));
+    } finally {
+      closeDb(db);
+      closeDb(freshDb);
+    }
+  });
+
+  test("a changed file whose retry cannot open it is read by the next sync", () => {
+    const { dir, dbPath, config } = freshCase();
+    const file = join(config.claudeDir, "proj", "c-race.jsonl");
+    const db = openDb(dbPath);
+    const freshDb = openDb(join(dir, "fresh.db"));
+    try {
+      archiveRacePrompt(db, config, file);
+      appendFileSync(file, racePrompt(2));
+
+      const { openSync: realOpenSync, readSync } = fs;
+      let rewritten = false;
+      const readSpy = spyOn(fs, "readSync").mockImplementation(((
+        ...args: Parameters<typeof readSync>
+      ) => {
+        if (!rewritten && positionOf(args) === raceArchivedSize) {
+          writeFileSync(file, racePrompt(9));
+          utimesSync(file, raceSecond, raceSecond + 0.2);
+          rewritten = true;
+        }
+        return readSync(...args);
+      }) as typeof readSync);
+      const openSpy = spyOn(fs, "openSync").mockImplementation(((
+        ...args: Parameters<typeof realOpenSync>
+      ) => {
+        if (rewritten && args[0] === file) {
+          throw Object.assign(new Error("too many open files"), { code: "EMFILE" });
+        }
+        return realOpenSync(...args);
+      }) as typeof realOpenSync);
+      try {
+        expect(sync(db, config)).toMatchObject({ ingested: 0, failed: 1 });
+      } finally {
+        openSpy.mockRestore();
+        readSpy.mockRestore();
+      }
+
+      expect(sync(db, config)).toMatchObject({ ingested: 1, skipped: 0 });
+      expect(sync(db, config)).toMatchObject({ ingested: 0, skipped: 1 });
 
       expect(sync(freshDb, config).ingested).toBe(1);
       assertDatabaseIntegrity(db);

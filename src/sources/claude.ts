@@ -463,6 +463,14 @@ function turnReasoningTokens(turn: TurnAcc): number {
     : 0;
 }
 
+export function claudeTurnsReasoningSum(turns: Readonly<Record<string, TurnAcc>>): number {
+  let tokens = 0;
+  for (const turn of Object.values(turns)) {
+    tokens += turnReasoningTokens(turn);
+  }
+  return tokens;
+}
+
 function reasoningEstimate(turns: Iterable<TurnAcc>): number {
   let tokens = 0;
   for (const turn of turns) {

@@ -5,6 +5,7 @@ import { zstdCompressSync, zstdDecompressSync } from "bun";
 import {
   type IncrementalBilledEntry,
   reconcileBilledRequestsIncremental,
+  refreshReasoningEstimate,
 } from "./billed-requests.ts";
 import {
   ACTIVITY_BUCKETS,
@@ -75,6 +76,7 @@ import { compareCodePoints } from "./order.ts";
 import {
   type ClaudeStepperState,
   claudeSessionFromState,
+  claudeTurnsReasoningSum,
   claudeUnknownTypeIssues,
   compactClaudeStepper,
   createClaudeStepper,
@@ -686,6 +688,7 @@ export interface IncrementalCheckpointState {
   parser: ClaudeStepperState | CodexStepperState | PiStepperState;
   claudeBilledRuntime?: Record<string, ClaudeBilledRuntime>;
   claudeEvictedRequests?: CompactKeySet;
+  claudeUnbilledFingerprint?: string;
   codexLatestAssistantMessageId?: number | null;
   piToolUses?: Record<string, PiToolUseAnchor>;
   enrich: EnrichFoldState;
@@ -697,6 +700,90 @@ export interface IncrementalCheckpointState {
   contextWindow: ContextWindowFoldState;
   economics: EconomicsFoldState;
   diagnostics: DiagnosticsFoldState;
+}
+
+interface UnbilledRequestRow {
+  message_id: number;
+  request_id: string;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  cache_read_tokens: number | null;
+  cache_creation_tokens: number | null;
+  cache_creation_1h_tokens: number;
+  totals_reduced: number;
+}
+
+function loadUnbilledRequests(db: Database, sessionId: number): UnbilledRequestRow[] {
+  return queryRows<UnbilledRequestRow>(
+    db,
+    `SELECT message_id, request_id, input_tokens, output_tokens,
+            cache_read_tokens, cache_creation_tokens, cache_creation_1h_tokens, totals_reduced
+       FROM unbilled_request
+      WHERE session_id = ?1
+      ORDER BY message_id`,
+    [sessionId],
+  );
+}
+
+function unbilledFingerprint(rows: readonly UnbilledRequestRow[]): string {
+  if (rows.length === 0) {
+    return "";
+  }
+  const hash = createHash("sha256");
+  for (const row of rows) {
+    hash.update(
+      `${row.message_id}\0${row.request_id}\0${row.input_tokens ?? ""}\0${row.output_tokens ?? ""}\0` +
+        `${row.cache_read_tokens ?? ""}\0${row.cache_creation_tokens ?? ""}\0` +
+        `${row.cache_creation_1h_tokens}\0${row.totals_reduced}\n`,
+    );
+  }
+  return hash.digest("hex");
+}
+
+function subtractUnbilledTotals(
+  totals: TokenUsage,
+  rows: readonly UnbilledRequestRow[],
+): TokenUsage | null {
+  if (rows.length === 0) {
+    return totals;
+  }
+  let input = 0;
+  let output = 0;
+  let cacheRead = 0;
+  let cacheCreation = 0;
+  let cacheCreation1h = 0;
+  for (const row of rows) {
+    if (row.totals_reduced === 0) {
+      return null;
+    }
+    input += row.input_tokens ?? 0;
+    output += row.output_tokens ?? 0;
+    cacheRead += row.cache_read_tokens ?? 0;
+    cacheCreation += row.cache_creation_tokens ?? 0;
+    cacheCreation1h += row.cache_creation_1h_tokens;
+  }
+  const nextInput = totals.input - input;
+  const nextOutput = totals.output - output;
+  const nextCacheRead = totals.cacheRead - cacheRead;
+  const nextCacheCreation = totals.cacheCreation - cacheCreation;
+  const nextCacheCreation1h = Math.min(totals.cacheCreation1h - cacheCreation1h, nextCacheCreation);
+  if (
+    nextInput < 0 ||
+    nextOutput < 0 ||
+    nextCacheRead < 0 ||
+    nextCacheCreation < 0 ||
+    nextCacheCreation1h < 0
+  ) {
+    return null;
+  }
+  return {
+    input: nextInput,
+    output: nextOutput,
+    cacheRead: nextCacheRead,
+    cacheCreation: nextCacheCreation,
+    cacheCreation1h: nextCacheCreation1h,
+    reasoning: totals.reasoning,
+  };
 }
 
 function createEmptyEnrich(): EnrichFoldState {
@@ -992,15 +1079,19 @@ function extractMessageUsageMeta(
   return { cacheCreation1h: 0, speed: null, reportedCost: 0 };
 }
 
-function applyModelUsageMessage(
-  state: ModelUsageFoldState,
+function resolveMessageModelUsage(
   tool: IncrementalTool,
   sessionModel: string,
   messageModel: string | null,
   usage: TokenUsage,
   raw: Json,
-  sign: 1 | -1,
-): { model: string; tier: PriceTier; resolvedUsage: TokenUsage; reportedCost: number } {
+): {
+  model: string;
+  recorded: boolean;
+  tier: PriceTier;
+  resolvedUsage: TokenUsage;
+  reportedCost: number;
+} {
   const meta = extractMessageUsageMeta(tool, raw);
   const cacheCreation = usage.cacheCreation;
   const resolvedUsage: TokenUsage = {
@@ -1012,13 +1103,38 @@ function applyModelUsageMessage(
     reasoning: 0,
   };
   const recorded = isRecordedModel(messageModel);
-  if (!recorded) {
-    state.hasUnrecordedModelMessage = true;
-  }
   const model = recorded ? messageModel : sessionModel;
   const tier = requestPriceTier(model, resolvedUsage, meta.speed);
-  applyModelUsageResolved(state, model, tier, resolvedUsage, meta.reportedCost, sign);
-  return { model, tier, resolvedUsage, reportedCost: meta.reportedCost };
+  return { model, recorded, tier, resolvedUsage, reportedCost: meta.reportedCost };
+}
+
+function applyModelUsageMessage(
+  state: ModelUsageFoldState,
+  tool: IncrementalTool,
+  sessionModel: string,
+  messageModel: string | null,
+  usage: TokenUsage,
+  raw: Json,
+  sign: 1 | -1,
+): { model: string; tier: PriceTier; resolvedUsage: TokenUsage; reportedCost: number } {
+  const resolved = resolveMessageModelUsage(tool, sessionModel, messageModel, usage, raw);
+  if (!resolved.recorded) {
+    state.hasUnrecordedModelMessage = true;
+  }
+  applyModelUsageResolved(
+    state,
+    resolved.model,
+    resolved.tier,
+    resolved.resolvedUsage,
+    resolved.reportedCost,
+    sign,
+  );
+  return {
+    model: resolved.model,
+    tier: resolved.tier,
+    resolvedUsage: resolved.resolvedUsage,
+    reportedCost: resolved.reportedCost,
+  };
 }
 
 function applyModelUsageResolved(
@@ -1709,6 +1825,90 @@ function foldEconomicsDelta(
   return true;
 }
 
+function rebuildEconomicsFoldFromDb(
+  db: Database,
+  sessionId: number,
+  tool: IncrementalTool,
+  startedAt: string | null,
+): EconomicsFoldState | null {
+  const blocks = queryRows<{
+    message_id: number;
+    seq: number;
+    role: string | null;
+    output_tokens: number | null;
+    response_id: string | null;
+    type: string | null;
+    tool_name: string | null;
+    tool_input: string | null;
+    text_bytes: number;
+    timestamp: string | null;
+    other_kind: string | null;
+  }>(
+    db,
+    `SELECT b.message_id, m.seq AS seq, m.role, m.output_tokens,
+            CASE WHEN m.role = 'assistant' AND json_valid(${MESSAGE_METADATA_SQL})
+                 THEN json_extract(${MESSAGE_METADATA_SQL}, '$.message.id') END AS response_id,
+            b.type,
+            COALESCE(b.tool_name, tc.tool_name) AS tool_name,
+            m.timestamp AS timestamp,
+            CASE WHEN b.type IN ('tool_use', 'tool_result', 'web_search')
+                 THEN COALESCE(b.tool_input, tc.input) END AS tool_input,
+            CASE WHEN b.type = 'tool_result'
+                 THEN COALESCE(b.tool_result_bytes, length(CAST(b.tool_result AS BLOB)), 0)
+                 WHEN b.type = 'other' AND json_valid(b.text)
+                      AND json_extract(b.text, '$.type') = 'agent_message'
+                 THEN (SELECT COALESCE(SUM(length(CAST(json_extract(c.value, '$.text') AS BLOB))), 0)
+                       FROM json_each(b.text, '$.content') c)
+                 ELSE COALESCE(length(CAST(b.text AS BLOB)), 0)
+            END AS text_bytes,
+            CASE WHEN b.type = 'other' AND json_valid(b.text)
+                 THEN json_extract(b.text, '$.type') END AS other_kind
+       FROM block b INDEXED BY idx_block_session
+       JOIN message m ON m.id = b.message_id
+       LEFT JOIN tool_call tc ON tc.result_block_id = b.id
+      WHERE b.session_id = ?1
+      ORDER BY m.seq, b.ordinal`,
+    [sessionId],
+  );
+  const econBlocks: EconBlockInput[] = blocks.map((row) => ({
+    messageId: row.message_id,
+    seq: row.seq,
+    role: row.role ?? "",
+    outputTokens: row.output_tokens,
+    responseId: row.response_id,
+    type: row.type ?? "",
+    toolName: row.tool_name,
+    toolInput: row.tool_input,
+    textBytes: row.text_bytes,
+    timestamp: row.timestamp,
+    otherKind: row.other_kind,
+  }));
+  const toolCalls = queryRows<{
+    tool_name: string | null;
+    input: string | null;
+    bytes: number;
+    call_seq: number | null;
+  }>(
+    db,
+    `SELECT t.tool_name, t.input,
+            COALESCE(t.output_bytes, rb.tool_result_bytes, length(CAST(rb.tool_result AS BLOB)), 0) AS bytes,
+            cm.seq AS call_seq
+       FROM tool_call t INDEXED BY idx_toolcall_session
+       LEFT JOIN block rb ON rb.id = t.result_block_id
+       LEFT JOIN block cb ON cb.id = t.call_block_id
+       LEFT JOIN message cm ON cm.id = cb.message_id
+      WHERE t.session_id = ?1`,
+    [sessionId],
+  ).map((row) => ({
+    toolName: row.tool_name ?? "",
+    input: row.input,
+    outputBytes: row.bytes,
+    callSeq: row.call_seq ?? 0,
+  }));
+  const rebuilt = createEmptyEconomics(tool);
+  return foldEconomicsDelta(rebuilt, tool, startedAt, econBlocks, toolCalls, []) ? rebuilt : null;
+}
+
 function buildEconomicsVector(
   econ: EconomicsFoldState,
   sessionId: number,
@@ -2254,6 +2454,10 @@ export function buildAndPersistCheckpointAfterFullWrite(
   const orphanToolResultIds = new Set<string>();
   let hasLinkageIssues = false;
 
+  const unbilledRows = tool === "claude_code" ? loadUnbilledRequests(db, artifact.sessionId) : [];
+  const unbilledMsgIds = new Set(unbilledRows.map((row) => row.message_id));
+  const claudeUnbilledFp = unbilledFingerprint(unbilledRows);
+
   const econBlocks: EconBlockInput[] = [];
   let replyCount = 0;
   let toolCallCount = 0;
@@ -2261,22 +2465,22 @@ export function buildAndPersistCheckpointAfterFullWrite(
     const msg = s.messages[i];
     const msgId = artifact.messageIds[i];
     if (msg == null || msgId == null) continue;
+    const isUnbilled = unbilledMsgIds.has(msgId);
     if (isRenderableReply(msg)) replyCount += 1;
     toolCallCount += countToolUseBlocks(msg);
     const refs = fileRefsForMessage(tool, i, msg, s.cwd);
     foldEnrichMessage(enrich, tool, s.isSubagent, s.startedAt, msg, refs.length, refs);
-    foldContextWindowMessage(contextWindow, tool, s.isSubagent, msg);
+    foldContextWindowMessage(
+      contextWindow,
+      tool,
+      s.isSubagent,
+      isUnbilled ? { ...msg, usage: null } : msg,
+    );
 
     if (msg.usage != null) {
-      const applied = applyModelUsageMessage(
-        modelUsage,
-        tool,
-        sessionModel,
-        msg.model,
-        msg.usage,
-        msg.raw,
-        1,
-      );
+      const applied = isUnbilled
+        ? resolveMessageModelUsage(tool, sessionModel, msg.model, msg.usage, msg.raw)
+        : applyModelUsageMessage(modelUsage, tool, sessionModel, msg.model, msg.usage, msg.raw, 1);
       if (tool === "claude_code" && claudeBilledRuntime != null) {
         const reqId = claudeRequestId(msg.raw);
         if (reqId != null) {
@@ -2302,7 +2506,7 @@ export function buildAndPersistCheckpointAfterFullWrite(
         messageId: msgId,
         seq: msg.seq,
         role: msg.role,
-        outputTokens: msg.usage?.output ?? null,
+        outputTokens: isUnbilled ? null : (msg.usage?.output ?? null),
         responseId: respId,
         type: blk.blockType,
         toolName: blk.toolName ?? matchedCall?.toolName ?? null,
@@ -2378,17 +2582,8 @@ export function buildAndPersistCheckpointAfterFullWrite(
   }
   compactPiToolUses(piToolUses, MAX_PI_TOOL_USES_WINDOW);
 
-  const hasUnbilled =
-    tool === "claude_code" &&
-    queryRow(db, "SELECT 1 FROM unbilled_request WHERE session_id = ?1 LIMIT 1", [
-      artifact.sessionId,
-    ]) != null;
-  if (hasUnbilled) {
-    economics.valid = false;
-  } else {
-    const ok = foldEconomicsDelta(economics, tool, s.startedAt, econBlocks, econToolCalls, []);
-    economics.valid = ok;
-  }
+  const ok = foldEconomicsDelta(economics, tool, s.startedAt, econBlocks, econToolCalls, []);
+  economics.valid = ok;
 
   let codexLatestAssistantMessageId: number | null | undefined;
   if (tool === "codex") {
@@ -2428,6 +2623,7 @@ export function buildAndPersistCheckpointAfterFullWrite(
     parser: full.stepper,
     ...(claudeBilledRuntime != null ? { claudeBilledRuntime } : {}),
     ...(claudeEvictedRequests != null ? { claudeEvictedRequests } : {}),
+    ...(claudeUnbilledFp !== "" ? { claudeUnbilledFingerprint: claudeUnbilledFp } : {}),
     ...(codexLatestAssistantMessageId !== undefined ? { codexLatestAssistantMessageId } : {}),
     ...(piToolUses != null ? { piToolUses } : {}),
     enrich,
@@ -2633,14 +2829,6 @@ export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAtt
   if (sessionExists == null) {
     return { kind: "fallback" };
   }
-  if (
-    tool === "claude_code" &&
-    queryRow(db, "SELECT 1 FROM unbilled_request WHERE session_id = ?1 LIMIT 1", [
-      state.sessionId,
-    ]) != null
-  ) {
-    return { kind: "fallback" };
-  }
   if (stats.size <= input.priorSize || stats.size < loaded.parsedOffset) {
     return { kind: "fallback" };
   }
@@ -2713,6 +2901,9 @@ export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAtt
     usage: TokenUsage;
   }[] = [];
   const claudeFinalApiIdByReqId = new Map<string, string | null>();
+  const claudeDeltaTouchedRequestIds = new Set<string>();
+  const claudeDeltaTouchedApiIds = new Set<string>();
+  let claudeDeltaTurnReasoning = 0;
   let codexStampedOld: { seq: number; usage: TokenUsage; previousUsage: TokenUsage | null } | null =
     null;
   const piNestedCalls: { toolCallId: string; inner: NormalizedInnerToolCall[] }[] = [];
@@ -2720,6 +2911,7 @@ export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAtt
   const claudeEvicted = tool === "claude_code" ? openCompactSet(state.claudeEvictedRequests) : null;
   if (tool === "claude_code") {
     const st = state.parser as ClaudeStepperState;
+    const prevRecentTurnsReasoning = claudeTurnsReasoningSum(st.turns);
     for (const { line, lineNo } of scanned.lines) {
       const step = stepClaudeLine(st, line, lineNo, deltaIssues);
       if (
@@ -2741,12 +2933,20 @@ export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAtt
         }
       }
       if (step.message != null) {
+        const apiId = claudeApiMessageId(step.message.raw);
+        if (step.requestId != null) {
+          claudeDeltaTouchedRequestIds.add(step.requestId);
+        }
+        if (apiId != null) {
+          claudeDeltaTouchedApiIds.add(apiId);
+        }
         if (step.message.usage != null && step.requestId != null) {
-          claudeFinalApiIdByReqId.set(step.requestId, claudeApiMessageId(step.message.raw));
+          claudeFinalApiIdByReqId.set(step.requestId, apiId);
         }
         newMessages.push(step.message);
       }
     }
+    claudeDeltaTurnReasoning = claudeTurnsReasoningSum(st.turns) - prevRecentTurnsReasoning;
     for (const unbilled of claudeUnbilledOld) {
       const runtime = ownGet(state.claudeBilledRuntime, unbilled.requestId);
       if (
@@ -2924,7 +3124,7 @@ export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAtt
   let committedLinkageIssues: Issue[] = [];
   const txOutcome = withImmediateTransaction(
     db,
-    (): "committed" | "skipped" | "conflict" | "conflict_live" => {
+    (): "committed" | "skipped" | "conflict" | "conflict_live" | "fallback" => {
       if (isLiveFileStale(sourcePath, stats, input.mtimeNs, input.ctimeNs)) {
         return "conflict_live";
       }
@@ -2966,21 +3166,68 @@ export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAtt
       ) {
         return "conflict";
       }
-      if (
-        tool === "claude_code" &&
-        queryRow(db, "SELECT 1 FROM unbilled_request WHERE session_id = ?1 LIMIT 1", [
-          state.sessionId,
-        ]) != null
-      ) {
-        return "conflict";
-      }
 
       const sessionId = state.sessionId;
+      const unbilledRowsBefore = tool === "claude_code" ? loadUnbilledRequests(db, sessionId) : [];
+      if (
+        tool === "claude_code" &&
+        unbilledRowsBefore.length > 0 &&
+        (state.parser as ClaudeStepperState).resultTotals != null
+      ) {
+        return "fallback";
+      }
+      const unbilledMsgIdsBefore = new Set(unbilledRowsBefore.map((row) => row.message_id));
+      const unbilledReqIdsBefore = new Set(unbilledRowsBefore.map((row) => row.request_id));
+      const unbilledFpBefore = unbilledFingerprint(unbilledRowsBefore);
+      const unbilledChangedExternally =
+        tool === "claude_code" && unbilledFpBefore !== (state.claudeUnbilledFingerprint ?? "");
+
+      const replacedOldPreview = new Set<number>();
+      if (tool === "claude_code" && state.claudeBilledRuntime != null) {
+        for (const unbilled of claudeUnbilledOld) {
+          const runtime = ownGet(state.claudeBilledRuntime, unbilled.requestId);
+          if (runtime != null) {
+            replacedOldPreview.add(runtime.messageId);
+          }
+        }
+      }
+      const remainingUnbilledRows =
+        replacedOldPreview.size === 0
+          ? unbilledRowsBefore
+          : unbilledRowsBefore.filter((row) => !replacedOldPreview.has(row.message_id));
+      const postUnbillTotals =
+        remainingUnbilledRows.length === 0
+          ? nextSummary.totals
+          : subtractUnbilledTotals(nextSummary.totals, remainingUnbilledRows);
+      if (postUnbillTotals == null) {
+        return "fallback";
+      }
+
+      const touchedExistingUnbilled =
+        unbilledRowsBefore.length > 0 &&
+        ([...claudeDeltaTouchedApiIds].some((id) => unbilledReqIdsBefore.has(id)) ||
+          [...claudeDeltaTouchedRequestIds].some((id) => unbilledReqIdsBefore.has(id)) ||
+          [...replacedOldPreview].some((mid) => unbilledMsgIdsBefore.has(mid)));
+      let estReasoningToWrite = nextSummary.estReasoningTokens;
+      if (remainingUnbilledRows.length > 0 && !touchedExistingUnbilled) {
+        const priorEst =
+          queryRow<{ est_reasoning_tokens: number }>(
+            db,
+            "SELECT est_reasoning_tokens FROM session WHERE id = ?1",
+            [sessionId],
+          )?.est_reasoning_tokens ?? 0;
+        estReasoningToWrite = Math.min(
+          Math.max(0, priorEst + claudeDeltaTurnReasoning),
+          postUnbillTotals.output,
+        );
+      }
+
       const modelChanged = (nextSummary.model ?? "") !== (prevSessionSummary.model ?? "");
       let needsModelUsageFallback =
-        modelChanged && (state.modelUsage.hasUnrecordedModelMessage || tool === "codex");
-      let needsContextWindowFallback = false;
-      let needsEconomicsFallback = !state.economics.valid;
+        unbilledChangedExternally ||
+        (modelChanged && (state.modelUsage.hasUnrecordedModelMessage || tool === "codex"));
+      let needsContextWindowFallback = unbilledChangedExternally;
+      let needsEconomicsFallback = unbilledChangedExternally || !state.economics.valid;
 
       const replacedOldMessageIds = new Set<number>();
       if (
@@ -3005,24 +3252,30 @@ export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAtt
             }
             clearUsage.run(runtime.messageId);
             replacedOldMessageIds.add(runtime.messageId);
-            applyModelUsageResolved(
-              state.modelUsage,
-              runtime.model ?? prevSessionSummary.model ?? "",
-              runtime.tier,
-              runtime.usage,
-              runtime.reportedCost,
-              -1,
-            );
-            const oldCtx = contextTokensFromUsage({
-              input_tokens: runtime.usage.input,
-              cache_read_tokens: runtime.usage.cacheRead,
-              cache_creation_tokens: runtime.usage.cacheCreation,
-            });
-            if (oldCtx != null && oldCtx >= state.contextWindow.peakTokens) {
+            if (unbilledMsgIdsBefore.has(runtime.messageId)) {
+              needsModelUsageFallback = true;
               needsContextWindowFallback = true;
+              needsEconomicsFallback = true;
+            } else {
+              applyModelUsageResolved(
+                state.modelUsage,
+                runtime.model ?? prevSessionSummary.model ?? "",
+                runtime.tier,
+                runtime.usage,
+                runtime.reportedCost,
+                -1,
+              );
+              const oldCtx = contextTokensFromUsage({
+                input_tokens: runtime.usage.input,
+                cache_read_tokens: runtime.usage.cacheRead,
+                cache_creation_tokens: runtime.usage.cacheCreation,
+              });
+              if (oldCtx != null && oldCtx >= state.contextWindow.peakTokens) {
+                needsContextWindowFallback = true;
+              }
+              state.contextWindow.pointCount = Math.max(0, state.contextWindow.pointCount - 1);
+              needsEconomicsFallback = true;
             }
-            state.contextWindow.pointCount = Math.max(0, state.contextWindow.pointCount - 1);
-            needsEconomicsFallback = true;
             delete state.claudeBilledRuntime[unbilled.requestId];
           }
         } finally {
@@ -3524,13 +3777,13 @@ export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAtt
           nextSummary.startedAt,
           nextSummary.endedAt,
           state.parser.seq,
-          nextSummary.totals.input,
-          nextSummary.totals.output,
-          nextSummary.totals.cacheRead,
-          nextSummary.totals.cacheCreation,
-          nextSummary.totals.cacheCreation1h,
-          nextSummary.totals.reasoning,
-          nextSummary.estReasoningTokens,
+          postUnbillTotals.input,
+          postUnbillTotals.output,
+          postUnbillTotals.cacheRead,
+          postUnbillTotals.cacheCreation,
+          postUnbillTotals.cacheCreation1h,
+          postUnbillTotals.reasoning,
+          estReasoningToWrite,
           nextSummary.reasoningSource,
           canonicalJson(nextSummary.rawMeta),
           mtime,
@@ -3571,17 +3824,21 @@ export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAtt
           needsModelUsageFallback = true;
           needsContextWindowFallback = true;
           needsEconomicsFallback = true;
+        } else if (touchedExistingUnbilled) {
+          refreshReasoningEstimate(db, sessionId, false);
+        }
+        const finalUnbilledRows =
+          ownBilledModified || replacedOldMessageIds.size > 0
+            ? loadUnbilledRequests(db, sessionId)
+            : unbilledRowsBefore;
+        const finalFp = unbilledFingerprint(finalUnbilledRows);
+        if (finalFp !== "") {
+          state.claudeUnbilledFingerprint = finalFp;
+        } else {
+          delete state.claudeUnbilledFingerprint;
         }
       }
 
-      let usageRows: ModelUsageRow[];
-      if (needsModelUsageFallback) {
-        usageRows = materializeModelUsage(db, sessionId);
-        state.modelUsage = rebuildModelUsageFoldFromDb(db, sessionId, tool, sessionModel);
-      } else {
-        usageRows = computeModelUsageRows(state.modelUsage, sessionModel, nextSummary.totals);
-        writeModelUsageRows(db, sessionId, usageRows);
-      }
       const costSession = ownBilledModified
         ? queryRow<{
             model: string | null;
@@ -3600,7 +3857,7 @@ export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAtt
         : null;
       const costUsage =
         costSession == null
-          ? nextSummary.totals
+          ? postUnbillTotals
           : {
               input: costSession.total_input_tokens,
               output: costSession.total_output_tokens,
@@ -3609,6 +3866,14 @@ export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAtt
               cacheCreation1h: costSession.total_cache_creation_1h_tokens,
               reasoning: 0,
             };
+      let usageRows: ModelUsageRow[];
+      if (needsModelUsageFallback) {
+        usageRows = materializeModelUsage(db, sessionId);
+        state.modelUsage = rebuildModelUsageFoldFromDb(db, sessionId, tool, sessionModel);
+      } else {
+        usageRows = computeModelUsageRows(state.modelUsage, sessionModel, costUsage);
+        writeModelUsageRows(db, sessionId, usageRows);
+      }
       runStatement(db, "UPDATE session SET estimated_cost_usd = ?1 WHERE id = ?2", [
         totalCost(sessionCostParts(usageRows, { model: nextSummary.model, usage: costUsage })),
         sessionId,
@@ -3624,6 +3889,14 @@ export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAtt
         );
       }
 
+      const shouldRecoverEconomicsFold =
+        tool === "claude_code" &&
+        (unbilledChangedExternally ||
+          ownBilledModified ||
+          touchedExistingUnbilled ||
+          (unbilledRowsBefore.length > 0 && !state.economics.valid));
+      const effectiveSummary =
+        costUsage === nextSummary.totals ? nextSummary : { ...nextSummary, totals: costUsage };
       if (!needsEconomicsFallback) {
         const econOk = foldEconomicsDelta(
           state.economics,
@@ -3636,15 +3909,26 @@ export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAtt
         if (econOk) {
           storeEconomicsVector(
             db,
-            buildEconomicsVector(state.economics, sessionId, nextSummary, usageRows),
+            buildEconomicsVector(state.economics, sessionId, effectiveSummary, usageRows),
           );
         } else {
           needsEconomicsFallback = true;
         }
       }
       if (needsEconomicsFallback) {
-        materializeSessionEconomics(db, sessionId);
-        state.economics.valid = false;
+        const rebuilt = shouldRecoverEconomicsFold
+          ? rebuildEconomicsFoldFromDb(db, sessionId, tool, nextSummary.startedAt)
+          : null;
+        if (rebuilt != null) {
+          state.economics = rebuilt;
+          storeEconomicsVector(
+            db,
+            buildEconomicsVector(state.economics, sessionId, effectiveSummary, usageRows),
+          );
+        } else {
+          materializeSessionEconomics(db, sessionId);
+          state.economics.valid = false;
+        }
       }
 
       runStatement(
@@ -3732,6 +4016,9 @@ export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAtt
     },
   );
 
+  if (txOutcome === "fallback") {
+    return { kind: "fallback" };
+  }
   if (txOutcome === "skipped") {
     return { kind: "skipped" };
   }

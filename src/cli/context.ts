@@ -24,6 +24,7 @@ export interface CliResult {
   code: number;
   stdout: string;
   stderr: string;
+  serverStopped?: boolean;
 }
 
 export interface CliRunOptions {
@@ -94,6 +95,7 @@ export interface CliContext {
   run(action: CliAction): Promise<void>;
   fail(error: unknown, json?: boolean): number;
   pendingUpdateNotice: Promise<UpdateStatus> | null;
+  serverStopped: boolean;
   withArchive<T>(fn: (archive: Archive) => T, options?: WithArchiveOptions): T;
 }
 
@@ -198,6 +200,7 @@ export function createContext(
       }
     },
     pendingUpdateNotice: null,
+    serverStopped: false,
     fail: (error, json = ctx.isJson()) => {
       const failure = toCliError(error);
       reportedFailure = true;

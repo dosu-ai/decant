@@ -2833,6 +2833,113 @@ describe("economics totals across appends", () => {
     });
   }
 
+  test("a response with thousands of chunks keeps its checkpoint state small", () => {
+    const { dir, dbPath, config } = freshCase();
+    const claudeFile = join(config.claudeDir, "proj", "c-split.jsonl");
+    const piFile = join(config.piDir ?? "", "--work--", "p-split.jsonl");
+    const chunks = 2_000;
+    const text = { type: "text", text: "More of the same answer." };
+    const claudeChunks = (count: number): string =>
+      Array.from({ length: count }, () => claudeChunk(3, 90, text)).join("");
+    const piChunks = (count: number): string =>
+      Array.from(
+        { length: count },
+        (_, i) =>
+          `${JSON.stringify({
+            type: "message",
+            timestamp: "2026-11-01T11:00:03.000Z",
+            message: {
+              id: "msg-split",
+              role: "assistant",
+              model: "claude-sonnet-4-6",
+              usage: { input: 100, output: 90 + (i % 50) },
+              content: [text],
+            },
+          })}\n`,
+      ).join("");
+    writeFileSync(claudeFile, claudeChunk(1, 90, { type: "thinking", thinking: "Plan." }));
+    writeFileSync(
+      piFile,
+      `${JSON.stringify({ type: "session", version: 3, id: "p-split", timestamp: "2026-11-01T11:00:00.000Z", cwd: "/home/dev/work/app" })}\n${piChunks(1)}`,
+    );
+    const db = openDb(dbPath);
+    const freshDb = openDb(join(dir, "fresh.db"));
+    try {
+      expect(sync(db, config).ingested).toBe(2);
+      for (const count of [chunks, 1]) {
+        appendFileSync(claudeFile, claudeChunks(count));
+        appendFileSync(piFile, piChunks(count));
+        expect(sync(db, config).ingested).toBe(2);
+      }
+      for (const file of [claudeFile, piFile]) {
+        const { economics } = readCheckpoint(db, file);
+        expect((economics as { openResponses: unknown[] }).openResponses).toHaveLength(1);
+        expect(JSON.stringify(economics).length).toBeLessThan(4_096);
+      }
+      expect(sync(freshDb, config).ingested).toBe(2);
+      expect(captureCanonicalSnapshot(db)).toEqual(captureCanonicalSnapshot(freshDb));
+    } finally {
+      closeDb(db);
+      closeDb(freshDb);
+    }
+  });
+
+  test("replacing one of many outputs billed to one response matches a clean read", () => {
+    const { dir, dbPath, config } = freshCase();
+    const file = join(config.claudeDir, "proj", "c-split.jsonl");
+    const text = { type: "text", text: "Part of the answer." };
+    const billedBy = (request: number, output: number): string =>
+      claudeChunk(1, output, text).replace("req-split", `req-${request}`);
+    const lines = [
+      billedBy(0, 900),
+      ...Array.from({ length: 11 }, (_, i) => billedBy(i + 1, 50 + i)),
+      billedBy(0, 901),
+      billedBy(1, 70),
+    ];
+    const economics = (db: Database): unknown => captureCanonicalSnapshot(db).session_economics;
+    const db = openDb(dbPath);
+    try {
+      for (const [i, line] of lines.entries()) {
+        appendFileSync(file, line);
+        expect(sync(db, config).ingested).toBe(1);
+        const freshDb = openDb(join(dir, `fresh-${i}.db`));
+        try {
+          expect(sync(freshDb, config).ingested).toBe(1);
+          expect(economics(db)).toEqual(economics(freshDb));
+        } finally {
+          closeDb(freshDb);
+        }
+      }
+    } finally {
+      closeDb(db);
+    }
+  });
+
+  for (const field of ["openResponses", "weights", "seenResponseKeys", "buckets"]) {
+    test(`a checkpoint whose economics lost ${field} is rebuilt instead of failing the sync`, () => {
+      const { dir, dbPath, config } = freshCase();
+      const file = join(config.claudeDir, "proj", "c-damaged.jsonl");
+      writeFileSync(file, claudeTurn("c-damaged", 1, "req-1"));
+      const db = openDb(dbPath);
+      const freshDb = openDb(join(dir, "fresh.db"));
+      try {
+        expect(sync(db, config).ingested).toBe(1);
+        const state = readCheckpoint(db, file);
+        delete (state.economics as Record<string, unknown>)[field];
+        writeCheckpoint(db, file, state);
+
+        appendFileSync(file, claudeTurn("c-damaged", 2, "req-2"));
+        expect(sync(db, config)).toMatchObject({ ingested: 1, failed: 0 });
+        expect(readCheckpoint(db, file).economics).toHaveProperty(field);
+        expect(sync(freshDb, config).ingested).toBe(1);
+        expect(captureCanonicalSnapshot(db)).toEqual(captureCanonicalSnapshot(freshDb));
+      } finally {
+        closeDb(db);
+        closeDb(freshDb);
+      }
+    });
+  }
+
   test("a checkpoint from format 8 with invalid totals is rebuilt once and stays incremental", () => {
     const { dir, dbPath, config } = freshCase();
     const file = join(config.claudeDir, "proj", "c-format-8.jsonl");

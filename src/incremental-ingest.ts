@@ -112,10 +112,14 @@ import {
   SYNC_STATE_RECOMMENDATIONS_PENDING,
 } from "./sync-state.ts";
 import {
+  addToResponseContent,
   emptyGenerationWeights,
+  emptyResponseContent,
   type GenerationWeights,
   generationByWeight,
   type Phase,
+  type ResponseContent,
+  responseGeneration,
   type SessionEconomicsVector,
   storeEconomicsVector,
 } from "./token-economics.ts";
@@ -134,6 +138,7 @@ const MODEL_INPUT_KINDS = new Set(["agent_message", "compaction"]);
 const CLAUDE_RECENT_REQUEST_WINDOW = 64;
 const MAX_PI_TOOL_USES_WINDOW = 64;
 const OPEN_RESPONSE_WINDOW = CLAUDE_RECENT_REQUEST_WINDOW;
+const MAX_BILLED_OUTPUTS_PER_RESPONSE = 8;
 export const MAX_CHECKPOINT_UNMATCHED_CALLS = 512;
 export const MAX_CHECKPOINT_ORPHAN_RESULT_IDS = 512;
 export const MAX_CHECKPOINT_PENDING_TOOL_BYTES = 256 * 1024;
@@ -649,13 +654,22 @@ interface EconomicsBucketState {
   activeMsOrientation: number;
 }
 
+const ECONOMICS_BUCKET_NUMBERS = [
+  "generation",
+  "contextWindow",
+  "toolCalls",
+  "genOrientation",
+  "windowOrientation",
+  "activeMs",
+  "activeMsOrientation",
+] as const satisfies readonly (keyof EconomicsBucketState)[];
+
 interface OpenResponse {
   key: string;
   firstSeq: number;
   phase: Phase;
-  hasThinking: boolean;
-  visibleBlocks: [bucket: ActivityBucket, size: number][];
-  billedOutputs: { messageId: number; seq: number; tokens: number }[];
+  content: ResponseContent;
+  billedOutputs: { messageId: number | null; seq: number; tokens: number }[];
 }
 
 interface EconomicsFoldState {
@@ -684,6 +698,7 @@ interface ClaudeBilledRuntime {
   usage: TokenUsage;
   reportedCost: number;
   apiMessageId: string | null;
+  countedContextTokens?: number | null;
 }
 
 export interface IncrementalCheckpointState {
@@ -1637,13 +1652,9 @@ function addResponseGeneration(
 ): void {
   if (response.billedOutputs.length === 0) return;
   const outputTokens = Math.max(...response.billedOutputs.map((billed) => billed.tokens));
-  const visible = response.visibleBlocks.reduce((sum, [, size]) => sum + size, 0);
-  const planning = response.hasThinking ? Math.max(0, outputTokens - visible / CHARS_PER_TOKEN) : 0;
-  addEconGen(buckets, "planning", planning, response.phase);
-  const rest = Math.max(0, outputTokens - planning);
-  const totalWeight = response.visibleBlocks.reduce((sum, [, size]) => sum + Math.max(1, size), 0);
-  for (const [bucket, size] of response.visibleBlocks) {
-    addEconGen(buckets, bucket, rest * (Math.max(1, size) / totalWeight), response.phase);
+  const generated = responseGeneration(outputTokens, null, response.content);
+  for (const bucket of ACTIVITY_BUCKETS) {
+    addEconGen(buckets, bucket, generated[bucket], response.phase);
   }
 }
 
@@ -1682,6 +1693,19 @@ function dropBilledOutput(econ: EconomicsFoldState, messageId: number): boolean 
   return false;
 }
 
+function mergeOldestBilledOutputs(response: OpenResponse): void {
+  const [first, second, ...rest] = response.billedOutputs;
+  if (first == null || second == null || rest.length + 2 <= MAX_BILLED_OUTPUTS_PER_RESPONSE) {
+    return;
+  }
+  const merged = {
+    messageId: null,
+    seq: first.seq,
+    tokens: Math.max(first.tokens, second.tokens),
+  };
+  response.billedOutputs = [merged, ...rest];
+}
+
 function foldResponses(econ: EconomicsFoldState, active: readonly EconBlockInput[]): void {
   const open = new Map(econ.openResponses.map((response) => [response.key, response]));
   for (const blk of active) {
@@ -1694,22 +1718,20 @@ function foldResponses(econ: EconomicsFoldState, active: readonly EconBlockInput
         key,
         firstSeq: blk.seq,
         phase: econPhase(econ.firstEditSeq, blk.seq),
-        hasThinking: false,
-        visibleBlocks: [],
+        content: emptyResponseContent(),
         billedOutputs: [],
       };
       open.set(key, response);
     }
-    if (blk.type === "thinking") {
-      response.hasThinking = true;
-    } else {
-      response.visibleBlocks.push([
-        blockBucket(blk.type, blk.toolName, blk.toolInput),
-        econBlockSize(blk),
-      ]);
-    }
+    addToResponseContent(response.content, {
+      type: blk.type,
+      toolName: blk.toolName,
+      toolInput: blk.toolInput,
+      size: econBlockSize(blk),
+    });
     if (tokens > 0 && response.billedOutputs.at(-1)?.messageId !== blk.messageId) {
       response.billedOutputs.push({ messageId: blk.messageId, seq: blk.seq, tokens });
+      mergeOldestBilledOutputs(response);
     }
   }
   const ordered = [...open.values()].sort((a, b) => responseOrder(a) - responseOrder(b));
@@ -2124,6 +2146,70 @@ function lookupPiToolUseAnchor(
   };
 }
 
+function asRecord(value: unknown): Record<string, unknown> {
+  return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
+}
+
+function isCompactKeySet(value: unknown): value is CompactKeySet {
+  const set = asRecord(value);
+  return set.exact === undefined
+    ? typeof set.bloom === "string" && set.bloom !== ""
+    : Array.isArray(set.exact) && set.exact.every((key) => typeof key === "string");
+}
+
+function isNumberOrNull(value: unknown): boolean {
+  return value === null || Number.isFinite(value);
+}
+
+function hasNumbers(value: unknown, keys: readonly string[]): boolean {
+  const record = asRecord(value);
+  return keys.every((key) => Number.isFinite(record[key]));
+}
+
+function isPhase(value: unknown): value is Phase {
+  return value === "orientation" || value === "implementation";
+}
+
+function isOpenResponse(value: unknown): value is OpenResponse {
+  const response = asRecord(value);
+  const content = asRecord(response.content);
+  return (
+    typeof response.key === "string" &&
+    hasNumbers(response, ["firstSeq"]) &&
+    isPhase(response.phase) &&
+    typeof content.hasThinking === "boolean" &&
+    hasNumbers(content, ["visibleBytes"]) &&
+    hasNumbers(content.weights, ACTIVITY_BUCKETS) &&
+    Array.isArray(response.billedOutputs) &&
+    response.billedOutputs.every(
+      (billed) =>
+        hasNumbers(billed, ["seq", "tokens"]) && isNumberOrNull(asRecord(billed).messageId),
+    )
+  );
+}
+
+function isEconomicsFoldState(value: unknown): value is EconomicsFoldState {
+  const econ = asRecord(value);
+  const buckets = asRecord(econ.buckets);
+  const weights = asRecord(econ.weights);
+  return (
+    typeof econ.valid === "boolean" &&
+    isNumberOrNull(econ.firstEditSeq) &&
+    isNumberOrNull(econ.previousLatencyMs) &&
+    hasNumbers(econ, ["waitingOnUserMs"]) &&
+    typeof econ.settledMessageOutput === "boolean" &&
+    isCompactKeySet(econ.seenResponseKeys) &&
+    Array.isArray(econ.openResponses) &&
+    econ.openResponses.every(isOpenResponse) &&
+    ACTIVITY_BUCKETS.every(
+      (bucket) =>
+        hasNumbers(buckets[bucket], ECONOMICS_BUCKET_NUMBERS) &&
+        typeof asRecord(buckets[bucket]).touched === "boolean" &&
+        hasNumbers(weights[bucket], ["orientation", "implementation"]),
+    )
+  );
+}
+
 function loadCheckpoint(
   db: Database,
   path: string,
@@ -2155,6 +2241,9 @@ function loadCheckpoint(
     }
     if (state.version !== CHECKPOINT_VERSION) {
       return null;
+    }
+    if (!isEconomicsFoldState(state.economics)) {
+      state.economics = { ...createEmptyEconomics(), valid: false };
     }
     hydrateCheckpointDictionaries(state);
     return {
@@ -2196,6 +2285,13 @@ function durationBetween(start: string | null, end: string | null): number | nul
 
 function claudeApiMessageId(raw: Json): string | null {
   return asString(get(get(raw, "message"), "id"));
+}
+
+function econResponseId(raw: Json): string | null {
+  const id = get(get(raw, "message"), "id");
+  if (id == null) return null;
+  if (typeof id === "boolean") return id ? "1" : "0";
+  return typeof id === "object" ? JSON.stringify(id) : String(id);
 }
 
 function claudeRequestId(raw: Json): string | null {
@@ -2486,12 +2582,13 @@ export function buildAndPersistCheckpointAfterFullWrite(
             usage: applied.resolvedUsage,
             reportedCost: applied.reportedCost,
             apiMessageId: claudeApiMessageId(msg.raw),
+            countedContextTokens: isUnbilled ? null : countedContextTokens(msg, tool, s.isSubagent),
           };
         }
       }
     }
 
-    const respId = msg.role === "assistant" ? claudeApiMessageId(msg.raw) : null;
+    const respId = msg.role === "assistant" ? econResponseId(msg.raw) : null;
     for (const blk of msg.blocks) {
       const blockId = artifact.blockIdsByMsgAndOrd.get(`${msgId}:${blk.ordinal}`);
       const toolInputStr = blk.toolInput === undefined ? null : canonicalJson(blk.toolInput);
@@ -3259,11 +3356,7 @@ export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAtt
                 runtime.reportedCost,
                 -1,
               );
-              const oldCtx = contextTokensFromUsage({
-                input_tokens: runtime.usage.input,
-                cache_read_tokens: runtime.usage.cacheRead,
-                cache_creation_tokens: runtime.usage.cacheCreation,
-              });
+              const oldCtx = runtime.countedContextTokens;
               const replacement = newMessages.find(
                 (message) =>
                   message.usage != null && claudeRequestId(message.raw) === unbilled.requestId,
@@ -3272,11 +3365,15 @@ export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAtt
                 replacement == null
                   ? null
                   : countedContextTokens(replacement, tool, nextSummary.isSubagent);
-              const peakMayDrop = newCtx == null || (oldCtx != null && newCtx < oldCtx);
-              if (oldCtx != null && oldCtx >= state.contextWindow.peakTokens && peakMayDrop) {
+              if (oldCtx === undefined) {
                 needsContextWindowFallback = true;
+              } else if (oldCtx != null) {
+                const peakMayDrop = newCtx == null || newCtx < oldCtx;
+                if (oldCtx >= state.contextWindow.peakTokens && peakMayDrop) {
+                  needsContextWindowFallback = true;
+                }
+                state.contextWindow.pointCount = Math.max(0, state.contextWindow.pointCount - 1);
               }
-              state.contextWindow.pointCount = Math.max(0, state.contextWindow.pointCount - 1);
               if (
                 runtime.usage.output > 0 &&
                 !dropBilledOutput(state.economics, runtime.messageId)
@@ -3443,6 +3540,7 @@ export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAtt
                   usage: applied.resolvedUsage,
                   reportedCost: applied.reportedCost,
                   apiMessageId: apiId,
+                  countedContextTokens: countedContextTokens(message, tool, nextSummary.isSubagent),
                 };
               }
               if (apiId != null && apiId !== "") {
@@ -3478,7 +3576,7 @@ export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAtt
           state.toolCallCount += countToolUseBlocks(message);
           foldContextWindowMessage(state.contextWindow, tool, nextSummary.isSubagent, message);
 
-          const respId = message.role === "assistant" ? claudeApiMessageId(message.raw) : null;
+          const respId = message.role === "assistant" ? econResponseId(message.raw) : null;
           for (const blk of message.blocks) {
             const toolInputStr = blk.toolInput === undefined ? null : canonicalJson(blk.toolInput);
             const storedToolResult = encodeBlockToolResult(blk.toolResult);
@@ -3897,8 +3995,16 @@ export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAtt
         );
       }
 
-      const effectiveSummary =
-        costUsage === nextSummary.totals ? nextSummary : { ...nextSummary, totals: costUsage };
+      const storedReasoning = queryRow<{ estimate: number }>(
+        db,
+        "SELECT est_reasoning_tokens AS estimate FROM session WHERE id = ?1",
+        [sessionId],
+      );
+      const effectiveSummary = {
+        ...nextSummary,
+        totals: costUsage,
+        estReasoningTokens: storedReasoning?.estimate ?? 0,
+      };
       if (needsEconomicsRebuild || continuesSettledResponse(state.economics, econBlocks)) {
         state.economics = rebuildEconomicsFoldFromDb(db, sessionId, tool, nextSummary.startedAt);
       } else {

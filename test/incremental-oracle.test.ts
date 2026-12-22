@@ -1023,6 +1023,104 @@ describe("incremental ingest matches a fresh ingest: Claude Code", () => {
     }
   });
 
+  test("a response billed to another session leaves later output out of planning", () => {
+    const ORIGIN = "c1f00000-0000-4000-8000-000000000033";
+    const COPY = "c1f00000-0000-4000-8000-000000000034";
+    const shared = (session: string): Rec =>
+      cAssistant(session, "shared", null, at(41, 1), {
+        requestId: "req_shared",
+        messageId: "msg_shared",
+        usage: usage(100, 100),
+        content: [{ type: "thinking", thinking: "Think it through." }],
+      });
+    const { snapshot } = runDifferentialScenario({
+      name: "claude-copied-reasoning",
+      steps: [
+        {
+          label: "both sessions hold the shared response",
+          mutations: [
+            write(claudePath(ORIGIN), [cUser(ORIGIN, "u1", null, at(41), "Go"), shared(ORIGIN)]),
+            write(claudePath(COPY), [cUser(COPY, "u2", null, at(41), "Go"), shared(COPY)]),
+          ],
+        },
+        ...[ORIGIN, COPY].map((session) => ({
+          label: `${session} gets a response without blocks`,
+          mutations: [
+            append(claudePath(session), [
+              cAssistant(session, `empty-${session}`, null, at(42), {
+                requestId: `req_empty_${session}`,
+                messageId: `msg_empty_${session}`,
+                usage: usage(100, 50),
+                content: [],
+              }),
+            ]),
+          ],
+        })),
+      ],
+      queries: [],
+    });
+    const estimates = [ORIGIN, COPY].map(
+      (session) => sessionRow(snapshot, `claude_code:${session}`).est_reasoning_tokens,
+    );
+    expect(estimates).toContain(0);
+  });
+
+  test("replacing a sidechain response that never counted keeps the turn count", () => {
+    const S = "c1f00000-0000-4000-8000-000000000035";
+    const response = (name: string, second: number, tokens: Rec, extra: Rec = {}): Rec =>
+      cAssistant(S, `${name}-${second}`, null, at(43, second), {
+        requestId: `req_${name}`,
+        messageId: `msg_${name}`,
+        usage: tokens,
+        content: [{ type: "text", text: `${name} ${second}` }],
+        extra,
+      });
+    const { snapshot } = runDifferentialScenario({
+      name: "claude-sidechain-turn-count",
+      steps: oneSyncPerRecord(claudePath(S), [
+        response("a", 1, usage(100, 5)),
+        response("b", 2, usage(200, 5), { isSidechain: true }),
+        response("b", 3, usage(200, 9)),
+        response("a", 4, usage(0, 9)),
+      ]),
+      queries: [],
+    });
+    expect(sessionRow(snapshot, `claude_code:${S}`)).toMatchObject({
+      turn_count: 1,
+      peak_context_tokens: 200,
+    });
+  });
+
+  test("a split response keeps its thinking when its message id is not a string", () => {
+    for (const [i, id] of [7, 7.5, true].entries()) {
+      const S = `c1f00000-0000-4000-8000-00000000004${i}`;
+      const chunk = (second: number, output: number, content: unknown): Rec =>
+        cAssistant(S, `n${second}`, null, at(44, second), {
+          requestId: "req_number",
+          usage: usage(100, output),
+          content: [content],
+        });
+      const withId = (record: Rec): Rec => ({
+        ...record,
+        message: { ...(record.message as Rec), id },
+      });
+      const { snapshot } = runDifferentialScenario({
+        name: `claude-message-id-${i}`,
+        steps: oneSyncPerRecord(claudePath(S), [
+          withId(chunk(1, 10, { type: "thinking", thinking: "Hm." })),
+          withId(chunk(2, 50, { type: "text", text: "8 bytes." })),
+        ]),
+        queries: [],
+      });
+      const [economics] = rowsOf(snapshot, "session_economics", `claude_code:${S}`);
+      const vector = economics?.vector as
+        | { buckets: Record<string, { generation: number }> }
+        | undefined;
+      expect(vector?.buckets.planning?.generation).toBe(48);
+      expect(vector?.buckets.communicating?.generation).toBe(2);
+    }
+  });
+
   test("responses split across syncs keep economics totals valid from the first prompt on", () => {
     const S = "c1d00000-0000-4000-8000-000000000031";
     const chunk = (

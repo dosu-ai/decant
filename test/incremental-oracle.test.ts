@@ -1345,6 +1345,56 @@ describe("incremental ingest matches a fresh ingest: Claude Code", () => {
     );
   }, 60_000);
 
+  test("a copied reply that was retried after its stream broke adds no reasoning to the fork", () => {
+    const PARENT = "c2000000-0000-4000-8000-000000000040";
+    const FORK = "c2000000-0000-4000-8000-000000000041";
+    const reply = (
+      session: string,
+      minute: number,
+      requestId: string,
+      messageId: string,
+      output: number,
+      content: Rec,
+      extra: Rec = {},
+    ): Rec =>
+      cAssistant(session, `a-${messageId}`, null, at(minute), {
+        requestId,
+        messageId,
+        usage: usage(1000, output),
+        content: [content],
+        extra,
+      });
+    const thinking = { type: "thinking", thinking: "Weighing the options." };
+    const text = { type: "text", text: "Done." };
+    const retried = (session: string, extra: Rec = {}): Rec[] => [
+      reply(session, 1, "req_retried", "msg_broken_stream", 30, thinking, extra),
+      reply(session, 2, "req_retried", "msg_full_response", 300, thinking, extra),
+    ];
+
+    const { snapshot } = runDifferentialScenario({
+      name: "claude-fork-copies-retried-reply",
+      steps: [
+        {
+          label: "the fork holds only copied replies",
+          mutations: [
+            write(claudePath(PARENT), retried(PARENT)),
+            write(claudePath(FORK), retried(FORK, { forkedFrom: { sessionId: PARENT } })),
+          ],
+        },
+        {
+          label: "the fork adds a reply without thinking",
+          mutations: [append(claudePath(FORK), [reply(FORK, 3, "req_own", "msg_own", 200, text)])],
+        },
+      ],
+      queries: [],
+    });
+    expect(
+      Object.fromEntries(
+        snapshot.session.map((r) => [r.source_session_id, r.est_reasoning_tokens]),
+      ),
+    ).toEqual({ [PARENT]: 300, [FORK]: 0 });
+  });
+
   test("forked session stays incremental after parent drops all shared requests", () => {
     const PARENT = "c2000000-0000-4000-8000-000000000020";
     const FORK = "c2000000-0000-4000-8000-000000000021";

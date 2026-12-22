@@ -4,7 +4,7 @@ import { asInteger, asString, get, isObject } from "./json.ts";
 import { decodeMessageRaw, MESSAGE_METADATA_SQL } from "./message-storage.ts";
 import { emptyUsage, type Json, type TokenUsage } from "./model.ts";
 import { materializeModelUsage, sessionCostParts, totalCost } from "./model-usage.ts";
-import { inferredReasoningTokens } from "./sources/claude.ts";
+import { inferredReasoningTokens, type StoredReply } from "./sources/claude.ts";
 import { queryRow, queryRows, runStatement } from "./sqlite-statements.ts";
 import { materializeSessionEconomics } from "./token-economics.ts";
 
@@ -804,8 +804,9 @@ export function refreshReasoningEstimate(
       [sessionId],
     ).map((row) => row.request_id),
   );
-  const replies = db.prepare<{ raw: string | Uint8Array; request_id: unknown }, [number]>(
-    `SELECT m.raw, json_extract(${MESSAGE_METADATA_SQL}, '$.message.id') AS request_id
+  const replies = db.prepare<StoredReplyRow, [number]>(
+    `SELECT m.raw, json_extract(${MESSAGE_METADATA_SQL}, '$.message.id') AS request_id,
+            ${BILLED} AS billed
        FROM message m
       WHERE m.session_id = ?1 AND m.role = 'assistant'
       ORDER BY m.seq`,
@@ -813,7 +814,7 @@ export function refreshReasoningEstimate(
   let estimate: number;
   try {
     estimate = inferredReasoningTokens(
-      storedRecords(replies.iterate(sessionId), copied),
+      storedReplies(replies.iterate(sessionId), copied),
       session.output,
     );
   } finally {
@@ -825,10 +826,16 @@ export function refreshReasoningEstimate(
   ]);
 }
 
-function* storedRecords(
-  rows: Iterable<{ raw: string | Uint8Array; request_id: unknown }>,
+interface StoredReplyRow {
+  raw: string | Uint8Array;
+  request_id: unknown;
+  billed: number;
+}
+
+function* storedReplies(
+  rows: Iterable<StoredReplyRow>,
   copied: ReadonlySet<string>,
-): Generator<Json> {
+): Generator<StoredReply> {
   for (const row of rows) {
     if (typeof row.request_id === "string" && copied.has(row.request_id)) {
       continue;
@@ -839,7 +846,7 @@ function* storedRecords(
     } catch {
       continue;
     }
-    yield record;
+    yield { record, billed: row.billed !== 0 };
   }
 }
 

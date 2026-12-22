@@ -19,7 +19,7 @@ import { type IngestConfig, sync } from "../src/ingest.ts";
 import { regenerate } from "../src/recommendations.ts";
 import { purgeDeletedSearchText, searchPurgePending } from "../src/search-purge.ts";
 import { handleRequest, serve } from "../src/server.ts";
-import { setSessionUserState } from "../src/session-user-state.ts";
+import { inheritDeletedSessionTombstone, setSessionUserState } from "../src/session-user-state.ts";
 import goldenMeta from "./golden/meta.json";
 import { archiveValues, columnsHolding } from "./helpers/archive-scan.ts";
 import { stageFixtures } from "./helpers/stage-fixtures.ts";
@@ -342,6 +342,135 @@ describe("deleting a session", () => {
     });
   });
 
+  const header: Record<string, { path: (config: Config) => string; lines: unknown[] }> = {
+    codex: {
+      path: ({ codexDir }) =>
+        join(codexDir, "sessions", "rollout-2026-01-01T00-00-00-doomed.jsonl"),
+      lines: [
+        { type: "session_meta", payload: { id: "doomed", cwd: "/work/doomed" } },
+        {
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: DELETED.prompt }],
+          },
+        },
+      ],
+    },
+    gemini: {
+      path: ({ geminiDir }) => join(geminiDir, "project", "chats", "session-doomed.jsonl"),
+      lines: [
+        { sessionId: "doomed", kind: "main" },
+        { id: "user-1", type: "user", content: [{ text: DELETED.prompt }] },
+      ],
+    },
+    copilot: {
+      path: ({ copilotDir }) => join(copilotDir, "folder", "events.jsonl"),
+      lines: [
+        { type: "session.start", data: { sessionId: "doomed" } },
+        { type: "user.message", data: { content: DELETED.prompt } },
+      ],
+    },
+  };
+  for (const [tool, { path: pathIn, lines }] of Object.entries(header)) {
+    test(`stays away when its ${tool} log loses the header that names it`, () => {
+      const config = freshConfig();
+      const path = pathIn(config);
+      const messages = lines.slice(1);
+      mkdirSync(dirname(config.dbPath), { recursive: true });
+      withArchive(config, (db) => {
+        const syncAs = (content: readonly unknown[]): void => {
+          writeSource(path, [...content, `{"broken":"${DELETED.badLine}`]);
+          sync(db, config);
+        };
+        syncAs(lines);
+        expect(Object.keys(leftovers(db))).toEqual(["prompt", "badLine"]);
+        setSessionUserState(db, sessionId(db, "doomed"), "deleted");
+
+        writeFileSync(path, "");
+        sync(db, config);
+        for (const content of [messages, lines, messages]) {
+          syncAs(content);
+          expect(leftovers(db)).toEqual({});
+          expect(db.query("SELECT source_session_id FROM session").all()).toEqual([]);
+        }
+      });
+    });
+  }
+
+  test("comes back after the documented recovery even when its log lost the header", () => {
+    const config = freshConfig();
+    const { path: pathIn, lines } = header.codex as (typeof header)[string];
+    mkdirSync(dirname(config.dbPath), { recursive: true });
+    withArchive(config, (db) => {
+      writeSource(pathIn(config), lines);
+      sync(db, config);
+      setSessionUserState(db, sessionId(db, "doomed"), "deleted");
+      writeSource(pathIn(config), lines.slice(1));
+      sync(db, config);
+      db.exec(`
+        DELETE FROM session_user_state WHERE state = 'deleted';
+        DELETE FROM ingest_source WHERE status = 'skipped_deleted';
+      `);
+      sync(db, config);
+      expect(db.query("SELECT source_session_id FROM session").all()).toHaveLength(1);
+    });
+  });
+
+  test("takes a grandchild that was read before its parent", () => {
+    const config = freshConfig();
+    const chats = join(config.geminiDir, "project", "chats");
+    const chat = (id: string, kind: string, text: string) => [
+      { sessionId: id, kind },
+      { id: "user-1", type: "user", content: [{ text }] },
+    ];
+    mkdirSync(dirname(config.dbPath), { recursive: true });
+    withArchive(config, (db) => {
+      writeSource(join(chats, "session-root.jsonl"), chat("root", "main", DELETED.prompt));
+      sync(db, config);
+      setSessionUserState(db, sessionId(db, "root"), "deleted");
+      writeSource(join(chats, "child", "grand.jsonl"), chat("grand", "subagent", DELETED.reply));
+      sync(db, config);
+      expect(Object.keys(leftovers(db))).toEqual(["reply"]);
+      writeSource(
+        join(chats, "root", "child.jsonl"),
+        chat("child", "subagent", DELETED.childPrompt),
+      );
+      sync(db, config);
+      expect(leftovers(db)).toEqual({});
+      expect(db.query("SELECT id FROM session").all()).toEqual([]);
+    });
+  });
+
+  const parentRecords: Record<string, object> = {
+    atif: { parentSessionId: "child" },
+    codex: { parent_thread_id: "child" },
+    cursor: { store: { subagentInfo: { parentAgentId: "child" } } },
+    gemini: { parentSessionId: "child" },
+    hermes: { parentSessionId: "child" },
+    opencode: { parentSessionId: "child" },
+  };
+  test.each(Object.entries(parentRecords))(
+    "takes a %s grandchild when its parent turns out to be deleted",
+    (tool, rawMeta) => {
+      const config = freshConfig();
+      mkdirSync(dirname(config.dbPath), { recursive: true });
+      withArchive(config, (db) => {
+        db.query(
+          `INSERT INTO session(tool, source_session_id, is_subagent, raw_meta)
+           VALUES (?1, 'grand', 1, ?2)`,
+        ).run(tool, JSON.stringify(rawMeta));
+        db.query(
+          `INSERT INTO session_user_state(tool, source_session_id, state, updated_at)
+           VALUES (?1, 'root', 'deleted', datetime('now'))`,
+        ).run(tool);
+        inheritDeletedSessionTombstone(db, tool, "child", "root");
+        expect(db.query("SELECT id FROM session").all()).toEqual([]);
+      });
+    },
+  );
+
   test("skips an unchanged deleted file without reading it", () => {
     const { config, deletedPath } = writeClaudeSources();
     withArchive(config, (db) => {
@@ -430,6 +559,79 @@ describe("a file two sessions were read from", () => {
 });
 
 describe("recommendations about a deleted session", () => {
+  function markedToolCard(
+    calls: { kept?: [name: string, server?: string]; deleted: [name: string, server?: string] },
+    failing: "kept" | "deleted",
+    change: (db: Database) => void,
+  ): { marked: string[]; left: string[]; holding: string[] } {
+    const config = freshConfig();
+    mkdirSync(dirname(config.dbPath), { recursive: true });
+    return withArchive(config, (db) => {
+      const call = db.prepare(
+        `INSERT INTO tool_call(session_id, tool_kind, tool_name, mcp_server, is_error)
+         VALUES (?1, 'mcp', ?2, ?3, 1)`,
+      );
+      for (const [id, name] of [
+        [1, "kept"],
+        [2, "deleted"],
+      ] as const) {
+        db.query(
+          `INSERT INTO session(id, tool, source_session_id, started_at)
+           VALUES (?1, 'claude_code', ?2, datetime('now'))`,
+        ).run(id, name);
+        const [tool, server] = calls[name] ?? [];
+        for (let n = 0; tool != null && n < (failing === name ? 25 : 1); n += 1) {
+          call.run(id, tool, server ?? null);
+        }
+      }
+      call.finalize();
+      regenerate(db);
+      db.exec(
+        `UPDATE recommendation SET status = 'implemented', status_source = 'user', note = 'mine'
+          WHERE kind = 'signal'`,
+      );
+      const cards = () =>
+        (
+          db.query("SELECT key FROM recommendation WHERE note = 'mine'").all() as { key: string }[]
+        ).map(({ key }) => key);
+      const marked = cards();
+      change(db);
+      setSessionUserState(db, 2, "deleted");
+      return { marked, left: cards(), holding: columnsHolding(db, tail(DELETED.toolName)) };
+    });
+  }
+
+  test("go when the transcript lost the name before the delete", () => {
+    const { marked, left, holding } = markedToolCard(
+      { deleted: [DELETED.toolName] },
+      "deleted",
+      (db) => db.exec("DELETE FROM tool_call WHERE session_id = 2"),
+    );
+    expect(marked).toHaveLength(1);
+    expect({ left, holding }).toEqual({ left: [], holding: [] });
+  });
+
+  test("go when only the end of a long name tells it from a remaining one", () => {
+    const long = `long${"+".repeat(120)}`;
+    const { marked, left, holding } = markedToolCard(
+      { kept: [`${long}kept`], deleted: [`${long}${DELETED.toolName}`] },
+      "deleted",
+      () => {},
+    );
+    expect(marked).toHaveLength(1);
+    expect({ left, holding }).toEqual({ left: [], holding: [] });
+  });
+
+  test("stay when a remaining tool prints the same short name", () => {
+    const { marked, left } = markedToolCard(
+      { kept: ["mcp__example__search", "example"], deleted: ["search"] },
+      "kept",
+      () => {},
+    );
+    expect(marked).toHaveLength(1);
+    expect(left).toEqual(marked);
+  });
+
   test("go once nothing left in the archive has the names they quote", () => {
     const { config } = writeClaudeSources();
     withArchive(config, (db) => {
@@ -454,7 +656,7 @@ describe("recommendations about a deleted session", () => {
       add("marked", `Agents re-read "${file}"`, "implemented", "user", "done");
       add("tool", `"${DELETED.toolName}" on "${DELETED.server}" fails`);
       add("project", `Work in the "${DELETED.folder}" repository`);
-      add("shared", 'Agents call "mcp__other__tool" in "kept"');
+      add("shared", 'Agents work in "kept"');
       add("model", '40% of spend is on "claude-opus-4-7"', "implemented", "user", "done");
       add("session-model", '40% of spend is on "deleted-only-model"');
       add("shared-session-model", '40% of spend is on "session-row-model"');
@@ -630,6 +832,44 @@ describe("text an earlier release left behind", () => {
     expect(withArchive(config, marks)).toEqual(before);
   });
 
+  test("goes from archives an earlier commit of this migration opened", () => {
+    const { config, deletedPath } = writeClaudeSources();
+    const long = `long${"+".repeat(120)}`;
+    withArchive(config, (db) => {
+      sync(db, config);
+      const moved = join(config.claudeDir, "other-project", "doomed.jsonl");
+      mkdirSync(dirname(moved), { recursive: true });
+      renameSync(deletedPath, moved);
+      sync(db, config);
+      db.query("UPDATE tool_call SET tool_name = ?1 WHERE session_id = ?2").run(
+        `${long}kept`,
+        sessionId(db, "kept"),
+      );
+      const mark = db.prepare(
+        `INSERT INTO recommendation(key, kind, title, prompt, status, status_source, note)
+         VALUES (?1, 'signal', 'title', 'prompt', 'implemented', 'user', 'done')`,
+      );
+      mark.run(`signal:error:long-${DELETED.toolName}.h0123456789abcdef.h0123456789abcdef`);
+      mark.run("signal:heavy-tool:Read");
+      mark.finalize();
+      deleteAsVersion36Did(db, "doomed");
+      db.exec("DELETE FROM ingest_checkpoint WHERE path NOT LIKE '%kept%'");
+      db.exec(
+        "WITH RECURSIVE v(n) AS (VALUES (37) UNION SELECT n + 1 FROM v WHERE n < 39) INSERT INTO schema_migrations(version, applied_at) SELECT n, datetime('now') FROM v",
+      );
+      expect(columnsHolding(db, tail(DELETED.badLine))).toEqual(["ingest_issue.raw_line"]);
+      db.query("INSERT INTO tool_call(session_id, tool_name) VALUES (?1, 'Read')").run(
+        sessionId(db, "kept"),
+      );
+    });
+    withArchive(config, (db) => {
+      expect(columnsHolding(db, tail(DELETED.badLine))).toEqual([]);
+      expect(db.query("SELECT key FROM recommendation WHERE note = 'done'").all()).toEqual([
+        { key: "signal:heavy-tool:Read" },
+      ]);
+    });
+  });
+
   test("goes when a server starts without syncing", async () => {
     const { config } = upgradedArchive();
     const server = serve({ config, port: 0 });
@@ -709,6 +949,32 @@ describe("purging the search index", () => {
 
       expect(steps).toBeGreaterThan(2);
       expect(leftovers(db)).toEqual({});
+    });
+  });
+});
+
+test("the purge ends while another process keeps adding text", () => {
+  const { config } = writeClaudeSources();
+  withArchive(config, (db) => {
+    sync(db, config);
+    const kept = sessionId(db, "kept");
+    setSessionUserState(db, sessionId(db, "doomed"), "deleted");
+    withArchive(config, (writer) => {
+      const add = writer.prepare(
+        `INSERT INTO block(message_id, session_id, ordinal, type, text)
+         SELECT MIN(id), session_id, ?1, 'text', ?2 FROM message WHERE session_id = ${kept}`,
+      );
+      let steps = 0;
+      const purged = purgeDeletedSearchText(db, {
+        get aborted(): boolean {
+          steps += 1;
+          add.run(1000 + steps * 2, `more${steps}`);
+          add.run(1001 + steps * 2, `text${steps}`);
+          return steps > 100;
+        },
+      });
+      add.finalize();
+      expect({ purged, left: leftovers(db) }).toEqual({ purged: true, left: {} });
     });
   });
 });

@@ -26,7 +26,8 @@ export function searchPurgePending(db: Database): boolean {
  * returns false if cancelled first. Each merge commits on its own, so other
  * writers can run in between and a stopped purge resumes on the next call.
  *
- * FTS5 keeps a deleted row's words until its segments merge:
+ * FTS5 keeps a deleted row's words until its segments merge. A merge command
+ * writes at least its page limit unless it runs out of segments first:
  * https://sqlite.org/fts5.html#the_merge_command
  */
 export function purgeDeletedSearchText(db: Database, cancel?: { aborted: boolean }): boolean {
@@ -34,12 +35,14 @@ export function purgeDeletedSearchText(db: Database, cancel?: { aborted: boolean
     const generation = readSyncStateGeneration(db, SYNC_STATE_SEARCH_PURGE_PENDING);
     // FTS5 otherwise stops an unfinished merge once new rows outnumber its segments.
     command(db, "usermerge", SEGMENTS_NEEDED_TO_MERGE);
-    let changed = merge(db, -MERGE_PAGES);
-    while (changed > 1) {
+    let pages = -MERGE_PAGES;
+    let stoppedAtPageLimit = true;
+    while (stoppedAtPageLimit) {
       if (cancel?.aborted === true) {
         return false;
       }
-      changed = merge(db, MERGE_PAGES);
+      stoppedAtPageLimit = merge(db, pages) >= MERGE_PAGES;
+      pages = MERGE_PAGES;
     }
     markSyncStateCleared(db, SYNC_STATE_SEARCH_PURGE_CLEARED, generation);
   }

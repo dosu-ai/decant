@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import { releaseBilledRequests } from "./billed-requests.ts";
 import { withImmediateTransaction } from "./db.ts";
 import { requestSearchPurge } from "./search-purge.ts";
-import { deleteSignalsWithoutSource, namesInSignals } from "./signal-names.ts";
+import { deleteSignalsWithoutSource } from "./signal-names.ts";
 import {
   bumpEconomicsSeq,
   bumpSyncStateGeneration,
@@ -106,6 +106,28 @@ function isDeletedSessionIdentity(db: Database, tool: string, sourceSessionId: s
       )
       .get(tool, sourceSessionId) != null
   );
+}
+
+/**
+ * A log that lost its header is read under an identity made from its path. When
+ * the session last read from that path was deleted, that identity is deleted too.
+ */
+export function extendTombstoneToPathIdentity(
+  db: Database,
+  path: string,
+  identity: { tool: string; source_session_id: string },
+): void {
+  const isDeletedSource =
+    db
+      .query(
+        `SELECT 1 FROM ingest_source
+          WHERE path = ?1 AND session_id IS NULL AND status = 'skipped_deleted'
+            AND NOT EXISTS (SELECT 1 FROM session WHERE tool = ?2 AND source_session_id = ?3)`,
+      )
+      .get(path, identity.tool, identity.source_session_id) != null;
+  if (isDeletedSource) {
+    upsertSessionStateIdentities(db, [identity], "deleted");
+  }
 }
 
 export function inheritDeletedSessionTombstone(
@@ -255,7 +277,6 @@ function deleteSessionIdentities(db: Database, identities: readonly SessionIdent
     .query("SELECT path FROM ingest_source WHERE session_id IN (SELECT value FROM json_each(?1))")
     .all(ids) as { path: string }[];
   const recordedPaths = identities.flatMap(({ source_path }) => source_path ?? []);
-  const signalNames = namesInSignals(db, sessionIds);
   db.query(
     `UPDATE session
      SET parent_session_id = NULL
@@ -265,7 +286,7 @@ function deleteSessionIdentities(db: Database, identities: readonly SessionIdent
   db.query("DELETE FROM session WHERE id IN (SELECT value FROM json_each(?1))").run(ids);
   clearUnownedSources(db, [...ownedPaths.map(({ path }) => path), ...recordedPaths]);
   deleteEmptyProjects(db);
-  deleteSignalsWithoutSource(db, signalNames);
+  deleteSignalsWithoutSource(db);
   bumpSyncStateGeneration(db, SYNC_STATE_RECOMMENDATIONS_PENDING);
   requestSearchPurge(db);
 }
@@ -415,13 +436,17 @@ function providerParentSourceSessionId(row: ProviderLineageSessionIdentity): str
   if (row.tool === "claude_code") {
     return claudeRootSourceSessionId(meta);
   }
-  if (row.tool === "atif") {
-    return stringValue(meta.parentSessionId);
-  }
   const source = recordValue(meta.source);
   const subagent = recordValue(source?.subagent);
   const threadSpawn = recordValue(subagent?.thread_spawn);
-  return stringValue(meta.parent_thread_id) ?? stringValue(threadSpawn?.parent_thread_id);
+  const cursorSubagent = recordValue(recordValue(meta.store)?.subagentInfo);
+  return (
+    stringValue(meta.parent_thread_id) ??
+    stringValue(threadSpawn?.parent_thread_id) ??
+    stringValue(meta.parentSessionId) ??
+    stringValue(cursorSubagent?.rootParentAgentId) ??
+    stringValue(cursorSubagent?.parentAgentId)
+  );
 }
 
 function claudeSpawnTombstonesForSessions(

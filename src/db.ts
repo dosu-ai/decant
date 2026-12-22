@@ -1,4 +1,5 @@
 import { Database, type SQLQueryBindings } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import {
   closeSync,
   constants,
@@ -26,7 +27,7 @@ import {
   SYNC_STATE_RECOMMENDATIONS_PENDING,
 } from "./sync-state.ts";
 
-export const LATEST_SCHEMA_VERSION = 39;
+export const LATEST_SCHEMA_VERSION = 40;
 
 const logger = getDecantLogger("db");
 let expectedSchemaManifest: SchemaManifest | null = null;
@@ -1043,6 +1044,26 @@ function migrate(db: Database, current: number): void {
         "INSERT INTO schema_migrations (version, applied_at) VALUES (39, datetime('now'))",
       ).run();
     }
+    if (current < 40) {
+      const clearedColumns: Record<string, string[]> = {
+        session_user_state: ["state"],
+        ingest_source: ["path", "session_id"],
+        ingest_checkpoint: ["path"],
+        ingest_issue: ["source_path"],
+        recommendation: ["key", "kind"],
+        file_ref: ["rel_path"],
+        tool_call: ["tool_name", "mcp_server"],
+      };
+      const canClearDeletedSessions = Object.entries(clearedColumns).every(([table, columns]) =>
+        columns.every((column) => hasColumn(db, table, column)),
+      );
+      if (canClearDeletedSessions) {
+        clearMovedSourcesAndKeysOfDeletedSessions(db);
+      }
+      db.query(
+        "INSERT INTO schema_migrations (version, applied_at) VALUES (40, datetime('now'))",
+      ).run();
+    }
     assertSchemaMatchesBaseline(db);
     assertContiguousMigrationHistory(db, LATEST_SCHEMA_VERSION);
     db.exec("COMMIT;");
@@ -1205,6 +1226,49 @@ function namesPrintedForArchivedSessions(db: Database): Set<string> {
     add(`${serverName} (${mcpServerOrigin(server)})`);
   }
   return printed;
+}
+
+function clearMovedSourcesAndKeysOfDeletedSessions(db: Database): void {
+  if (db.query("SELECT 1 FROM session_user_state WHERE state = 'deleted' LIMIT 1").get() == null) {
+    return;
+  }
+  const sourcesWithoutSession = "SELECT path FROM ingest_source WHERE session_id IS NULL";
+  db.exec(`
+    DELETE FROM ingest_checkpoint WHERE path IN (${sourcesWithoutSession});
+    DELETE FROM ingest_issue WHERE source_path IN (${sourcesWithoutSession});
+  `);
+  const named = readSignals(db).flatMap((signal) => {
+    const key = String(signal.key);
+    const name = /^signal:(?:error|heavy-server|heavy-tool|hot-context|churn):(.+)$/s.exec(
+      key,
+    )?.[1];
+    return name == null ? [] : [{ key, name }];
+  });
+  if (named.length === 0) {
+    return;
+  }
+  const archived = new Set<string>();
+  const names = db.query<{ name: string }, []>(
+    `SELECT rel_path AS name FROM file_ref WHERE rel_path IS NOT NULL
+     UNION SELECT tool_name FROM tool_call WHERE tool_name IS NOT NULL
+     UNION SELECT mcp_server FROM tool_call WHERE mcp_server IS NOT NULL`,
+  );
+  for (const { name } of names.iterate()) {
+    const cleaned = name
+      .replace(/[^A-Za-z0-9._:/-]+/g, "-")
+      .slice(0, 120)
+      .replace(/^-+|-+$/g, "");
+    archived.add(
+      cleaned === name && !/\.h[0-9a-f]{16}$/.test(name)
+        ? name
+        : `${cleaned}.h${createHash("sha256").update(name, "utf16le").digest("hex").slice(0, 16)}`,
+    );
+  }
+  for (const { key, name } of named) {
+    if (!archived.has(name) && !archived.has(name.replace(/\.[hp][0-9a-f]{16}$/, ""))) {
+      db.query("DELETE FROM recommendation WHERE key = ?1").run(key);
+    }
+  }
 }
 
 function repairClaudeSubagentContextWindows(db: Database): void {

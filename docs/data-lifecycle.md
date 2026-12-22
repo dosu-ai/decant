@@ -638,8 +638,8 @@ Deleting from the CLI or the web UI removes:
 - the saved parser state and the diagnostics of the source files they were read
   from, unless another archived session now owns the file
 - projects that have no session left
-- recommendations that quote a file, tool, MCP server, model, or project name
-  no remaining session has, including ones you marked as done
+- recommendations that name a file, tool, MCP server, model, or project no
+  remaining session has, including ones you marked as done
 - the deleted words in the full-text index
 
 SQLite marks a deleted row in the full-text index and drops its words only when
@@ -652,7 +652,9 @@ sync, server start, or `db vacuum` continues it.
 
 These stay, so that a later sync can recognize and skip the session: its source
 log path, its session ID, the IDs of the tool calls that started its subagents,
-and the time you deleted it.
+and the time you deleted it. If the log later loses the header that holds its
+session ID, Decant would read it under an ID taken from its path, so it treats
+that ID as deleted too.
 
 SQLite can leave deleted transcript text recoverable in freed pages until
 `decant db vacuum` rewrites the archive. The command finishes any pending merge,
@@ -887,8 +889,10 @@ its file would remove all OpenCode history. Remove an individual session from
 within OpenCode instead. Hermes Agent also keeps every session of a profile in
 one `state.db`; remove a session with Hermes's own session commands.
 
-Deleting removes the text from every table and from the full-text index, but
-SQLite may keep it recoverable in freed pages. For a session
+Deleting removes the text from every table and from the full-text index, apart
+from the identifiers listed in
+[Inspecting and removing it](#inspecting-and-removing-it). SQLite may still keep
+it recoverable in freed pages. For a session
 that was sensitive enough to delete, run both commands:
 
 ```sh
@@ -933,7 +937,7 @@ belong to a session. It also deletes projects with no sessions and resets the
 recommendations you have not marked or annotated. The next sync, server start,
 or `db vacuum` then clears the index. This needs no source files and only runs
 on archives that have deleted sessions. A recommendation you marked or
-annotated is removed only if it quotes a name that no remaining session has.
+annotated is removed only if it has a name that no remaining session has.
 Run `db vacuum` once after upgrading to clear the freed pages too.
 
 Subagent parent links are resolved at the end of any sync that wrote or

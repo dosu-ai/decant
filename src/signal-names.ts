@@ -1,5 +1,7 @@
 import type { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import { formatMcpServer, mcpServerOrigin } from "./mcp-names.ts";
+import { RECOMMENDATION_KEY_CHARS } from "./recommendation-key.ts";
 import { basename } from "./worktree.ts";
 
 const LABEL_MAX = 120;
@@ -26,80 +28,90 @@ export function projectLabels(root: string): [name: string, longerName: string] 
   return [basename(root), root.split("/").filter(Boolean).slice(-2).join("/")];
 }
 
-function serverLabels(server: string): string[] {
-  const name = formatMcpServer(server);
-  return [server, name, `${name} (${mcpServerOrigin(server)})`];
+const KEY_MAX = 120;
+const KEY_UNSAFE = new RegExp(`[^${RECOMMENDATION_KEY_CHARS}]+`, "g");
+const KEY_EDGE_DASHES = /^-+|-+$/g;
+const KEY_DIGEST_SUFFIX = /\.h[0-9a-f]{16}$/;
+const NAME_IN_KEY = /^signal:(?:error|heavy-server|heavy-tool|hot-context|churn):(.+)$/s;
+const KEY_SCOPE_SUFFIX = /\.[hp][0-9a-f]{16}$/;
+
+export function keySegment(value: string): string {
+  const cleaned = value.replace(KEY_UNSAFE, "-").slice(0, KEY_MAX).replace(KEY_EDGE_DASHES, "");
+  return cleaned === value && !KEY_DIGEST_SUFFIX.test(value)
+    ? cleaned
+    : `${cleaned}.h${digest(value)}`;
 }
 
-/** Every name a recommendation can quote, as the recommendation prints it. */
-export function quotableNames(db: Database, sessionIds: readonly number[] | null): Set<string> {
-  const names = new Set<string>();
-  const ids = JSON.stringify(sessionIds ?? []);
-  const scope = (column: string): string =>
-    sessionIds == null ? "" : `AND ${column} IN (SELECT value FROM json_each(?1))`;
-  const read = <T>(sql: string): T[] =>
-    db.query(sql).all(...(sessionIds == null ? [] : [ids])) as T[];
+export function digest(value: string): string {
+  return createHash("sha256").update(value, "utf16le").digest("hex").slice(0, 16);
+}
+
+interface ArchivedNames {
+  printed: Set<string>;
+  inKeys: Set<string>;
+}
+
+/** Every name a recommendation can print or key on, for the archived sessions. */
+function archivedNames(db: Database): ArchivedNames {
+  const printed = new Set(["(unknown)"]);
+  const inKeys = new Set<string>();
+  const read = <T>(sql: string): T[] => db.query(sql).all() as T[];
 
   for (const { name } of read<{ name: string }>(
-    `SELECT DISTINCT rel_path AS name FROM file_ref
-      WHERE rel_path IS NOT NULL ${scope("session_id")}`,
+    "SELECT DISTINCT rel_path AS name FROM file_ref WHERE rel_path IS NOT NULL",
   )) {
-    names.add(quoted(name));
+    printed.add(label(name));
+    inKeys.add(keySegment(name));
   }
-  for (const { tool, server } of read<{ tool: string | null; server: string | null }>(
-    `SELECT DISTINCT tool_name AS tool, mcp_server AS server FROM tool_call
-      WHERE 1 ${scope("session_id")}`,
+  for (const { tool, server } of read<{ tool: string; server: string }>(
+    `SELECT DISTINCT COALESCE(tool_name, '') AS tool, COALESCE(mcp_server, '') AS server
+       FROM tool_call`,
   )) {
-    const servers = server == null || server === "" ? [] : serverLabels(server);
-    if (tool != null) {
-      names.add(quoted(tool));
-      for (const name of servers) {
-        names.add(`${quoted(bareToolName(tool, server ?? ""))} on ${quoted(name)}`);
-      }
+    const serverName = formatMcpServer(server);
+    for (const name of [
+      tool,
+      bareToolName(tool, server),
+      server,
+      serverName,
+      `${serverName} (${mcpServerOrigin(server)})`,
+    ]) {
+      printed.add(label(name));
     }
-    for (const name of servers) {
-      names.add(quoted(name));
-    }
+    inKeys.add(keySegment(tool)).add(keySegment(server));
   }
   for (const { name } of read<{ name: string }>(
-    `SELECT model AS name FROM session_model_usage WHERE 1 ${scope("session_id")}
-     UNION SELECT model FROM session WHERE model IS NOT NULL ${scope("id")}`,
+    `SELECT model AS name FROM session_model_usage
+     UNION SELECT model FROM session WHERE model IS NOT NULL`,
   )) {
-    names.add(quoted(name));
+    printed.add(label(name));
   }
   for (const { path, root } of read<{ path: string; root: string }>(
     `SELECT DISTINCT p.path AS path, COALESCE(p.root_path, p.path) AS root
-       FROM project p JOIN session s ON s.project_id = p.id
-      WHERE 1 ${scope("s.id")}`,
+       FROM project p JOIN session s ON s.project_id = p.id`,
   )) {
     for (const name of [path, root, ...projectLabels(root)]) {
-      names.add(quoted(name));
+      printed.add(label(name));
     }
   }
-  return names;
+  return { printed, inKeys };
 }
 
-export function namesInSignals(db: Database, sessionIds: readonly number[]): Set<string> {
-  const text = signalTexts(db)
-    .map((signal) => signal.text)
-    .join("\n");
-  if (text === "") {
-    return new Set();
-  }
-  return new Set([...quotableNames(db, sessionIds)].filter((name) => text.includes(name)));
-}
-
-/** Removes signals quoting one of `names` once no archived session has that name. */
-export function deleteSignalsWithoutSource(db: Database, names: ReadonlySet<string>): void {
-  if (names.size === 0) {
+/** Removes signals with a name that no archived session has. */
+export function deleteSignalsWithoutSource(db: Database): void {
+  const signals = db
+    .query(
+      `SELECT key, concat_ws(char(10), title, detail, suggestion, prompt) AS text
+         FROM recommendation WHERE kind = 'signal'`,
+    )
+    .all() as { key: string; text: string }[];
+  if (signals.length === 0) {
     return;
   }
-  const remaining = quotableNames(db, null);
-  const gone = [...names].filter((name) => !remaining.has(name));
+  const names = archivedNames(db);
   const remove = db.prepare("DELETE FROM recommendation WHERE key = ?1");
   try {
-    for (const { key, text } of signalTexts(db)) {
-      if (gone.some((name) => text.includes(name))) {
+    for (const { key, text } of signals) {
+      if (!hasSource(key, text, names)) {
         remove.run(key);
       }
     }
@@ -108,11 +120,10 @@ export function deleteSignalsWithoutSource(db: Database, names: ReadonlySet<stri
   }
 }
 
-function signalTexts(db: Database): { key: string; text: string }[] {
-  return db
-    .query(
-      `SELECT key, concat_ws(char(10), title, detail, suggestion, prompt) AS text
-         FROM recommendation WHERE kind = 'signal'`,
-    )
-    .all() as { key: string; text: string }[];
+function hasSource(key: string, text: string, { printed, inKeys }: ArchivedNames): boolean {
+  const name = NAME_IN_KEY.exec(key)?.[1];
+  return (
+    (name == null || inKeys.has(name) || inKeys.has(name.replace(KEY_SCOPE_SUFFIX, ""))) &&
+    [...text.matchAll(/"([^"]*)"/g)].every(([, quotedName = ""]) => printed.has(quotedName))
+  );
 }

@@ -78,7 +78,10 @@ import { compareCodePoints } from "./order.ts";
 import { regenerate as regenerateRecommendations } from "./recommendations.ts";
 import { resolveProjectRemotes } from "./repo-remote.ts";
 import { purgeDeletedSearchText } from "./search-purge.ts";
-import { inheritDeletedSessionTombstone } from "./session-user-state.ts";
+import {
+  extendTombstoneToPathIdentity,
+  inheritDeletedSessionTombstone,
+} from "./session-user-state.ts";
 import { parseAtifDocument } from "./sources/atif.ts";
 import {
   claudeSidecarFromSession,
@@ -950,13 +953,12 @@ export function sync(
                 }
               }
               if (fileAction === "parse") {
-                const stem = fileStem(file.path);
                 const fullRes = parseFullForCheckpointFromFd({
                   tool: file.tool,
                   fd,
                   size: stats.size,
                   sourcePath: file.path,
-                  stem: file.tool === "pi" ? piSessionIdFromStem(stem) : stem,
+                  stem: sessionIdFromPath(file.tool, file.path),
                   archived: file.archived,
                   sidecarMeta,
                   codexTitles: titles,
@@ -1067,13 +1069,13 @@ export function sync(
               });
             } else if (file.tool === "copilot") {
               // Every Copilot log is named events.jsonl; its directory names the session.
-              parsed = parseCopilotSession(pathBasename(dirname(file.path)), textContent);
+              parsed = parseCopilotSession(sessionIdFromPath(file.tool, file.path), textContent);
             } else if (file.tool === "vscode_copilot") {
               parsed = parseVscodeCopilotSession(stem, textContent, {
                 workspace: readVscodeWorkspace(file.path),
               });
             } else if (file.tool === "pi") {
-              parsed = parsePiSession(piSessionIdFromStem(stem), textContent);
+              parsed = parsePiSession(sessionIdFromPath(file.tool, file.path), textContent);
             } else if (file.tool === "gemini") {
               const layout = geminiSessionLayout(file.path);
               parsed = parseGeminiSession(stem, textContent, geminiProjectPath(layout), {
@@ -1703,7 +1705,7 @@ function syncCursorStore(db: Database, file: SourceFile): SessionSyncOutcome {
   if (source.fileMeta == null && get(source.storeMeta, "subagentInfo") == null) {
     return { kind: "skipped" };
   }
-  const parsed = parseCursorSession(pathBasename(dirname(file.path)), source);
+  const parsed = parseCursorSession(sessionIdFromPath(file.tool, file.path), source);
   parsed.session.isArchived = file.archived;
   const prepared: Prepared = {
     file,
@@ -1779,7 +1781,7 @@ function syncAtifFile(db: Database, file: SourceFile): SessionSyncOutcome {
     } catch {}
   }
 
-  const document = parseAtifDocument(atifFallbackId(file.path), content, {
+  const document = parseAtifDocument(sessionIdFromPath(file.tool, file.path), content, {
     sourcePath: file.path,
     projectPath: harborJobDir(file.path),
   });
@@ -1929,6 +1931,20 @@ export function harborJobDir(path: string): string | null {
 /** Identity for a document that names neither a `trajectory_id` nor a
  * `session_id`. Harbor names every trial's file `trajectory.json`, so the
  * file name alone would collide; a digest of the path keeps it stable. */
+function sessionIdFromPath(tool: Tool, path: string): string {
+  switch (tool) {
+    case "atif":
+      return atifFallbackId(path);
+    case "copilot":
+    case "cursor":
+      return pathBasename(dirname(path));
+    case "pi":
+      return piSessionIdFromStem(fileStem(path));
+    default:
+      return fileStem(path);
+  }
+}
+
 function atifFallbackId(path: string): string {
   const digest = createHash("sha256").update(path).digest("hex").slice(0, 12);
   return `${fileStem(path)}-${digest}`;
@@ -2689,6 +2705,13 @@ function writeIngestedFileInTx(
     const databases = sources.sourceDatabases();
     releaseSupersededSources(db, prepared.file.tool, prepared.file.path, ref.sessionId, databases);
     databases.add(ref.dbPath);
+  }
+  const { tool, sourceSessionId } = parsed.session;
+  if (sourceSessionId === sessionIdFromPath(tool, prepared.file.path)) {
+    extendTombstoneToPathIdentity(db, prepared.file.path, {
+      tool,
+      source_session_id: sourceSessionId,
+    });
   }
   runStatement(db, "UPDATE ingest_source SET session_id = NULL WHERE path = ?1", [
     prepared.file.path,

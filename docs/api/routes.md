@@ -120,6 +120,10 @@ changing `Host` or `Origin` never makes an untrusted peer trusted.
 The sync report counts oversized source files in `failed`. These files leave
 archived rows and source metadata unchanged and are retried on every sync.
 
+If a full read of a source that supports incremental ingestion ends before the
+recorded file size, sync retries the read rather than archiving the partial
+result. The report counts the file in `skipped` if those retries are exhausted.
+
 ## Response and archive semantics
 
 JSON errors use the stable envelope `{ "error": string, "code": string, ... }`.

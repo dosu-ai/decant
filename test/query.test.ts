@@ -71,7 +71,11 @@ describe("query reads", () => {
         (2, 'opencode', 'router', 'openrouter/openai/gpt-5.6-sol', '2026-05-03T09:00:00.000Z', 0),
         (3, 'opencode', 'local', 'gpt-5.6-sol:q4_K_M', '2026-05-03T08:00:00.000Z', 0),
         (4, 'opencode', 'mini', 'gpt-5.4-mini', '2026-05-03T07:00:00.000Z', 0),
-        (5, 'cursor', 'none', NULL, '2026-05-03T06:00:00.000Z', 0);
+        (5, 'cursor', 'none', NULL, '2026-05-03T06:00:00.000Z', 0),
+        (6, 'opencode', 'local-lower', 'gpt-5.6-sol:q4_k_m', '2026-05-03T05:00:00.000Z', 0),
+        (7, 'opencode', 'named', 'GPT-5.4 mini', '2026-05-03T04:00:00.000Z', 0),
+        (8, 'opencode', 'lab', 'MyLab/Atlas', '2026-05-03T03:00:00.000Z', 0),
+        (9, 'opencode', 'lab-lower', 'mylab/atlas', '2026-05-03T02:00:00.000Z', 0);
       INSERT INTO message(session_id, seq, role, raw)
       SELECT id, 0, 'user', '{}' FROM session;
     `);
@@ -85,7 +89,9 @@ describe("query reads", () => {
       expect(found(spelling), spelling).toEqual([1, 2]);
     }
     expect(found("gpt-5.6-sol:q4_K_M")).toEqual([3]);
-    expect(found("gpt-5.4 MINI")).toEqual([4]);
+    expect(found("gpt-5.6-sol:q4_k_m")).toEqual([6]);
+    expect(found("MyLab/Atlas")).toEqual([8]);
+    expect(found("gpt-5.4 MINI")).toEqual([4, 7]);
     expect(found("gpt-5.4")).toEqual([]);
     expect(found("")).toEqual([5]);
     expect(listSessions(db, { model: "gpt-5.6-sol" })[1]?.model).toBe(

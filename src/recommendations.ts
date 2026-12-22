@@ -4,7 +4,7 @@ import { isAbsolute } from "node:path";
 import { countSearches, SEARCH_CANDIDATE_TOOLS } from "./buckets.ts";
 import { withImmediateTransaction, withReadSnapshot } from "./db.ts";
 import { mcpServerLabel, mcpServerLabels, mcpServerOrigin } from "./mcp-names.ts";
-import { modelLabel } from "./model-identity.ts";
+import { modelRowLabel } from "./model-identity.ts";
 import { compareCodePoints } from "./order.ts";
 import { RECOMMENDATION_KEY_CHARS } from "./recommendation-key.ts";
 import { sessionUserStatePredicateForDatabase } from "./session-user-state.ts";
@@ -1062,7 +1062,7 @@ function costConcentration(models: ReturnType<typeof byDimension>): Recommendati
     return [];
   }
   const pct = Math.round((top.estimated_cost_usd / total) * 100);
-  const model = quoted(modelLabel(top.key));
+  const model = quoted(modelRowLabel(top));
   return [
     {
       key: "signal:cost-concentration",

@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { buildDaySeries } from "../day-series.ts";
 import { mcpServerLabel, mcpServerLabels } from "../mcp-names.ts";
-import { modelLabel } from "../model-identity.ts";
+import { modelLabel, modelRowLabel } from "../model-identity.ts";
 import { sharePercentLabel } from "../share-percent.ts";
 import { sessionSourceLabel } from "../source-filter.ts";
 import type { TokenEconomics, TokenEconomicsBucket } from "../token-economics.ts";
@@ -416,7 +416,7 @@ function DimensionTable({
             return (
               <tr key={row.key}>
                 <td className={path ? "path" : undefined}>
-                  {(path ? row.key : modelLabel(row.key)) || "(unknown)"}
+                  {(path ? row.key : modelRowLabel(row)) || "(unknown)"}
                 </td>
                 <td className="number">{formatInteger(row.sessions)}</td>
                 <td className="number">{unavailable ? "-" : formatCompact(row.input_tokens)}</td>

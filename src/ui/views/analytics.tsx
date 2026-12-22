@@ -499,7 +499,10 @@ export function AnalyticsView({
               {modelRows.map((row, index) => (
                 <tr key={row.key}>
                   <td className="model-cell">
-                    <ModelBadge model={row.key} recorded={row.recorded_models} />
+                    <ModelBadge
+                      model={row.recorded_models?.[0] ?? row.key}
+                      recorded={row.recorded_models}
+                    />
                   </td>
                   <td>
                     <Sparkline

@@ -311,11 +311,22 @@ function withoutRoute(id: string): string {
 }
 
 /** The model's name as people write it, such as "GPT-5.6 Sol". An ID with a
- * part Decant has no spelling for is shown as `canonicalModelId` gives it, and
- * two different models never share a label. */
+ * part Decant has no spelling for is shown as recorded, without its route.
+ * `canonicalModelId` reads every label back as the same model. */
 export function modelLabel(recorded: string): string {
   const id = canonicalModelId(recorded);
-  return claudeLabel(id) ?? gptLabel(id) ?? familyLabel(id) ?? id;
+  return claudeLabel(id) ?? gptLabel(id) ?? familyLabel(id) ?? asRecorded(recorded, id);
+}
+
+/** The name of a breakdown row's model. */
+export function modelRowLabel(row: { key: string; recorded_models?: readonly string[] }): string {
+  return modelLabel(row.recorded_models?.[0] ?? row.key);
+}
+
+function asRecorded(recorded: string, id: string): string {
+  const unrouted = withoutSettings(recorded.trim());
+  const name = unrouted.slice(unrouted.lastIndexOf("/") + 1);
+  return name.toLowerCase() === id ? name : id;
 }
 
 const NAME_WORDS: ReadonlyMap<string, string> = new Map(

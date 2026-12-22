@@ -1,4 +1,5 @@
 import { type CSSProperties, memo, type ReactNode, useCallback, useEffect, useState } from "react";
+import { canonicalModelId } from "../../model-identity.ts";
 import { getJson } from "../api.ts";
 import dosuOfficialUrl from "../assets/dosu-official.svg";
 import {
@@ -392,11 +393,17 @@ export function filterSessions(sessions: SessionSummary[], query: string): Sessi
   if (needle === "") {
     return sessions;
   }
-  return sessions.filter((session) => sessionMatchesQuery(session, needle));
+  const model = canonicalModelId(query);
+  return sessions.filter((session) => sessionMatchesQuery(session, needle, model));
 }
 
-export function sessionMatchesQuery(session: SessionSummary, needle: string): boolean {
+export function sessionMatchesQuery(
+  session: SessionSummary,
+  needle: string,
+  model = canonicalModelId(needle),
+): boolean {
   return (
+    (session.model != null && canonicalModelId(session.model) === model) ||
     [
       sessionDisplayTitle(session),
       session.model,
@@ -411,7 +418,7 @@ export function sessionMatchesQuery(session: SessionSummary, needle: string): bo
     ]
       .filter((value): value is string => value != null)
       .some((value) => value.toLowerCase().includes(needle)) ||
-    (session.subagents ?? []).some((subagent) => sessionMatchesQuery(subagent, needle))
+    (session.subagents ?? []).some((subagent) => sessionMatchesQuery(subagent, needle, model))
   );
 }
 

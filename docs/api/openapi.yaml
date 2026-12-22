@@ -2741,8 +2741,8 @@ components:
             type: string
           description: >-
             The model IDs in this row as the sources recorded them, routes and
-            all. Present only on rows of the `model` dimension, and empty for
-            `(unknown)`.
+            all. Present only on rows of the `model` dimension. Sessions with no
+            recorded model add nothing to it.
       additionalProperties: false
     Activity:
       type: object

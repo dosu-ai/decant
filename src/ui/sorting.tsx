@@ -1,4 +1,4 @@
-import { modelLabel } from "../model-identity.ts";
+import { modelRowLabel } from "../model-identity.ts";
 import { Icon } from "./icons.tsx";
 import { formatMcpServer } from "./mcp-server.ts";
 import type { DimensionRow, FileRow, McpRow, ToolRow } from "./types.ts";
@@ -73,7 +73,7 @@ export function modelSortValue(row: DimensionRow, key: ModelSortKey): SortValue 
     case "input_tokens":
       return row.input_tokens;
     case "key":
-      return modelLabel(row.key);
+      return modelRowLabel(row);
     case "output_tokens":
       return row.output_tokens;
     case "reasoning_tokens":

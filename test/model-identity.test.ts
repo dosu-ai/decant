@@ -4,6 +4,7 @@ import {
   canonicalModelId,
   isFastModeId,
   modelLabel,
+  modelRowLabel,
   mostUsedModel,
 } from "../src/model-identity.ts";
 
@@ -338,8 +339,19 @@ describe("modelLabel", () => {
     }
   });
 
-  test("never gives two models one label", () => {
-    const ids = new Set([...defaultPricing().keys()].map(canonicalModelId));
-    expect(new Set([...ids].map(modelLabel)).size).toBe(ids.size);
+  test("keeps the capitals of a name it does not know", () => {
+    expect(modelLabel("custom/gpt-5.6-myThing")).toBe("gpt-5.6-myThing");
+    expect(modelLabel("openai/gpt-5.6-latest:nitro")).toBe("gpt-5.6-latest");
+    expect(modelLabel("openai/o3-2025-04-16")).toBe("o3");
+    expect(
+      modelRowLabel({ key: "gpt-5.6-mything", recorded_models: ["custom/gpt-5.6-myThing"] }),
+    ).toBe("gpt-5.6-myThing");
+    expect(modelRowLabel({ key: "(unknown)", recorded_models: [] })).toBe("(unknown)");
+  });
+
+  test("gives every priced model a label that names only that model", () => {
+    for (const id of new Set([...defaultPricing().keys()].map(canonicalModelId))) {
+      expect(canonicalModelId(modelLabel(id)), modelLabel(id)).toBe(id);
+    }
   });
 });

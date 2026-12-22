@@ -527,8 +527,13 @@ describe("requests copied into a branched Claude Code session", () => {
     ["the reasoning of a copied retry", replyWithoutUsage, 30],
     ["none of its own reasoning", thinkingReply, 0],
   ] as const) {
-    for (const sources of ["kept", "gone"]) {
-      test(`a fork stored with ${name} matches a clean read after an upgrade, sources ${sources}`, () => {
+    for (const [format, sources] of [
+      [4, "kept"],
+      [4, "gone"],
+      [5, "kept"],
+      [5, "gone"],
+    ] as const) {
+      test(`a fork stored with ${name} matches a clean read after an upgrade from format ${format}, sources ${sources}`, () => {
         const { db, config, dir } = freshCase();
         const copied = { ...FIRST, thinking: true };
         const [prompt, reply] = turn(BRANCH, copied, ORIGINAL) as [object, { message: object }];
@@ -567,7 +572,7 @@ describe("requests copied into a branched Claude Code session", () => {
           storedEstimate,
         );
         materializeSessionEconomics(db, id);
-        db.exec("UPDATE session_model_usage SET format_version = 4");
+        db.query("UPDATE session_model_usage SET format_version = ?1").run(format);
         expect(derived()).not.toEqual(clean);
         if (sources === "gone") {
           rmSync(join(dir, "claude"), { recursive: true });

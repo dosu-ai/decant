@@ -167,7 +167,7 @@ export interface IngestConfig {
   sourcePaths?: string[];
 }
 
-export const INGEST_PIPELINE_REVISION = 24;
+export const INGEST_PIPELINE_REVISION = 25;
 
 export interface SyncReport {
   repriced?: number;
@@ -715,6 +715,7 @@ export function sync(
       refreshForkReasoningEstimate(db, id);
     });
     if (reconciledBackfill) {
+      bumpSyncStateGeneration(db, SYNC_STATE_RECOMMENDATIONS_PENDING);
       options?.onEconomicsBulkChanged?.();
     }
     repriced = refreshSessionCosts(db);

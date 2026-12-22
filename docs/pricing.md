@@ -48,6 +48,7 @@ a rate. Kimi K3.1 Pro rates were verified on October 25, 2026.
 - [Anthropic model deprecations](https://platform.claude.com/docs/en/about-claude/model-deprecations)
 - [OpenAI API pricing](https://developers.openai.com/api/docs/pricing)
 - [OpenAI model pages](https://developers.openai.com/api/docs/models)
+- OpenAI pages for [GPT-5.3 Chat](https://developers.openai.com/api/docs/models/gpt-5.3-chat-latest), [GPT-5.2 Chat](https://developers.openai.com/api/docs/models/gpt-5.2-chat-latest), [GPT-5.1 Chat](https://developers.openai.com/api/docs/models/gpt-5.1-chat-latest), [GPT-5 Chat](https://developers.openai.com/api/docs/models/gpt-5-chat-latest), [GPT-4o Search Preview](https://developers.openai.com/api/docs/models/gpt-4o-search-preview), [GPT-4o mini Search Preview](https://developers.openai.com/api/docs/models/gpt-4o-mini-search-preview), [o1-preview](https://developers.openai.com/api/docs/models/o1-preview), [o3-deep-research](https://developers.openai.com/api/docs/models/o3-deep-research), and [o4-mini-deep-research](https://developers.openai.com/api/docs/models/o4-mini-deep-research) (checked December 22, 2026)
 - [OpenAI GPT-6.3 Astra pricing](https://developers.openai.com/api/docs/models/gpt-6.3-astra)
 - [OpenAI GPT-6.2 Astra pricing](https://developers.openai.com/api/docs/models/gpt-6.2-astra)
 - [OpenAI GPT-6.2 Sol pricing](https://developers.openai.com/api/docs/models/gpt-6.2-sol)
@@ -130,6 +131,13 @@ provider does not publish a first-party API token price for that model slug.
 | GPT-5.1-Codex, GPT-5.1-Codex-Max, GPT-5-Codex | $1.25 | $0.125 | no additional fee | $10.00 |
 | GPT-5.1-Codex-mini | $0.25 | $0.025 | no additional fee | $2.00 |
 | codex-mini-latest | $1.50 | $0.375 | no additional fee | $6.00 |
+| GPT-5.3 Chat, GPT-5.2 Chat (`-chat-latest` IDs) | $1.75 | $0.175 | no additional fee | $14.00 |
+| GPT-5.1 Chat, GPT-5 Chat (`-chat-latest` IDs), `gpt-5-search-api` | $1.25 | $0.125 | no additional fee | $10.00 |
+| GPT-4o Search Preview | $2.50 | $2.50 | no additional fee | $10.00 |
+| GPT-4o mini Search Preview | $0.15 | $0.15 | no additional fee | $0.60 |
+| o1-preview | $15.00 | $7.50 | no additional fee | $60.00 |
+| o3-deep-research | $10.00 | $2.50 | no additional fee | $40.00 |
+| o4-mini-deep-research | $2.00 | $0.50 | no additional fee | $8.00 |
 | codex-auto-review, GPT-5.3-Codex-Spark, GPT-5-Codex-mini, GPT-5.4-cyber | — | — | — | — |
 | Gemini 4 Argon, Gemini 4 Carbon | $4.00 | $0.20 | $4.00-equiv | $20.00 |
 | Gemini 4 Neon | $3.00 | $0.15 | $3.00-equiv | $15.00 |
@@ -230,14 +238,8 @@ pricing page, so they stay unpriced. Muse Wonder Full is only available
 through a Muse Code subscription, and Muse Glimmer only through third-party
 routers, so neither has a first-party API rate. OpenRouter's unversioned
 `meta/muse-wonder` bills at Muse Wonder 1.0's rates, so Decant maps it there.
-Router prefixes such as `z-ai/` and `meta/`, hosted routing suffixes such as
-OpenRouter's `:free` and Ollama's `:cloud`, and promotional `-free` copies are
-priced at the model's list rate. Other tags, such as an Ollama or LM Studio
-quantization like `:q4_K_M`, name a local build with no API spend, so Decant
-leaves them unpriced. The same rules apply to the DeepSeek, Kimi, MiniMax,
-MiMo, Qwen, StepFun, Hy, Grok, and Beam IDs, so `moonshotai/kimi-k2.6`,
-`x-ai/grok-4.7`, and `deepseek-v4-pro:cloud` reach the list rate and
-`qwen3.8:27b` stays unpriced. Meta lists Muse Ember 1.0's rate above for
+Promotional `-free` copies of the open-weight models are priced at the model's
+list rate. Meta lists Muse Ember 1.0's rate above for
 prompts up to 200,000 tokens and three times it for longer prompts. Decant
 applies the shorter-prompt rate only, so estimates for longer requests are low.
 Muse Ember 1.1 has one rate at any length. Meta removed the Contributor variants
@@ -372,6 +374,53 @@ For `gpt-3.5-turbo-0301`, Decant uses the final published GPT-3.5 Turbo rate
 of $1.50 input and $2.00 output. OpenAI's current deprecations table displays
 $15.00 and $20.00, but those figures conflict with the contemporaneous launch
 and June 2023 pricing announcements linked above.
+
+## How a recorded ID finds its rate
+
+Decant first works out which model a recorded ID names, then looks up that
+model's rate by exact match. The route does not change either answer, so
+`gpt-5.6-sol`, `openai/gpt-5.6-sol`, `openrouter/openai/gpt-5.6-sol`, and
+`gpt-5.6-sol:nitro` are all GPT-5.6 Sol at GPT-5.6 Sol's rate. These parts of an
+ID name a route or a setting, not a model:
+
+- Spaces and capital letters, so `Claude Opus 5.6` is `claude-opus-5-6`.
+- Path prefixes such as `openrouter/`, `openai/`, `azure/`, and `z-ai/`, and
+  the Amazon Bedrock, Databricks, Google Vertex AI, Oracle Cloud, and GitLab
+  Duo forms of an ID. A provider's name joined with a dash counts too, as in
+  `anthropic-claude-opus-4.8` or `anthropic--claude-4.6-opus`.
+- A dash in place of the version's dot, so `gpt-5-6-sol` is `gpt-5.6-sol`.
+- Hosted routing suffixes, such as OpenRouter's `:nitro`, `:free`, and `:batch`,
+  Requesty's `:flex`, Infer's `:low-cost`, Ollama's `:cloud`, and a region such
+  as `@eu` or `@eastus2`.
+- Vercel AI Gateway's `-batch`, and `-fast` on an OpenAI or Claude ID. A `-fast`
+  Claude ID bills at the fast-mode rate where the model has one. Decant applies
+  no Batch, Flex, Priority, or OpenAI Fast rates, and no gateway discounts or
+  markups, so the others use the standard rate.
+- Claude Code's `[1m]` context marker, and Cursor's settings in brackets, such
+  as `[thinking=true,context=200k,fast=false]`. `fast=true` counts as fast mode.
+- A reasoning level on a GPT-5 or later, o-series, Gemini, or Claude ID, such as
+  `gpt-5.4-high`, or `-thinking` in its place, and OpenRouter's `-pro` on a GPT-5.6 ID, which turns on that
+  model's pro mode.
+- A dated snapshot, such as `gpt-5.4-2026-03-05`. A date that is not on the
+  calendar names no snapshot, so the ID stays unpriced. OpenAI publishes no dated
+  GPT-6 snapshots, so Decant does not recognize one. `gpt-4o-2024-05-13` and
+  `gpt-4-turbo-2024-04-09` have their own rates, so they count as separate
+  models.
+
+Any other difference names another model. `-mini`, `-flash`, `-highspeed`, and
+`-cyber` never share the base model's rate unless the provider publishes the
+same rate for them. An ID that no provider documents stays unpriced rather than
+taking a neighbor's rate. OpenAI documents `gpt-5.6` as an alias of GPT-5.6 Sol
+but does not document `gpt-5.6-latest`, so only the first has a price.
+OpenRouter's `~anthropic/claude-opus-latest` names a different model over time,
+so it has no rate either. A Claude version newer than this release knows stays
+unpriced until its rate is added.
+
+A tag that is not a hosted route, such as `:q4_K_M` or `:27b`, names a local
+Ollama or LM Studio build with no API spend. So does a local runtime prefix such
+as `ollama/` or `hosted_vllm/`, or the `hf.co/` that Ollama puts on a build from
+Hugging Face. Local builds stay unpriced and never count as
+the hosted model.
 
 ## Request tiers
 

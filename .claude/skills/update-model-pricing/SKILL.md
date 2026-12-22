@@ -5,20 +5,24 @@ description: Add or change model token rates in Decant. Use when a provider publ
 
 # Update model pricing
 
-Rates live in `src/cost.ts` and are documented in `docs/pricing.md`. AGENTS.md
+Rates live in `src/cost.ts`, `src/model-identity.ts` decides which model a
+recorded ID names, and `docs/pricing.md` documents both. AGENTS.md
 invariant 4 explains why stored costs follow current rates.
 
 ## Steps
 
 1. Verify every rate against the provider's first-party pricing page. Do not
    use third-party aggregators or memory.
-2. Edit the pricing table and model-ID patterns in `src/cost.ts`. Retired
-   models without a published rate stay unpriced rather than falling through to
-   a newer tier.
+2. Add the rate in `src/cost.ts` under the model's canonical ID, or a
+   `RATE_KEYS` entry when it bills at another entry's rates. Change
+   `src/model-identity.ts` only when an ID spelling fails to resolve to its
+   model. An unknown or retired model stays unpriced rather than falling
+   through to another tier.
 3. Update `docs/pricing.md`: the table row, the source link list, and the dated
    "verified on" sentence at the top.
 4. Add cases to `test/cost.test.ts` for each new or changed pattern, including
-   dated-suffix variants of the model ID.
+   dated-suffix variants of the model ID, and new spellings to
+   `test/model-identity.test.ts`.
 5. If context-window sizes changed too, update the model window tests in
    `test/context-window.test.ts`.
 
@@ -27,7 +31,8 @@ invariant 4 explains why stored costs follow current rates.
 Every sync reprices stored session and activity costs with current rates, so a
 rate change needs no migration. Bump `INGEST_PIPELINE_REVISION` only when
 unchanged sources must be re-derived, for example when session model selection
-changes which model a session is attributed to.
+changes which model a session is attributed to. When an ID loses its rate or
+changes price tier, bump `MODEL_USAGE_FORMAT_VERSION` in `src/model-usage.ts`.
 
 ## Goldens
 

@@ -788,8 +788,8 @@ export function refreshForkReasoningEstimate(db: Database, sessionId: number): v
   const copy = queryRow(db, "SELECT 1 FROM unbilled_request WHERE session_id = ?1 LIMIT 1", [
     sessionId,
   ]);
-  if (copy != null) {
-    refreshReasoningEstimate(db, sessionId, true);
+  if (copy != null && refreshReasoningEstimate(db, sessionId, false)) {
+    refreshDerivedUsage(db, sessionId);
   }
 }
 
@@ -797,14 +797,14 @@ export function refreshReasoningEstimate(
   db: Database,
   sessionId: number,
   lostTurns: boolean,
-): void {
+): boolean {
   const session = queryRow<{ output: number; estimate: number }>(
     db,
     "SELECT total_output_tokens AS output, est_reasoning_tokens AS estimate FROM session WHERE id = ?1",
     [sessionId],
   );
   if (session == null || (lostTurns && session.estimate === 0)) {
-    return;
+    return false;
   }
   const copied = new Set(
     queryRows<{ request_id: string }>(
@@ -829,10 +829,14 @@ export function refreshReasoningEstimate(
   } finally {
     replies.finalize();
   }
+  if (estimate === session.estimate) {
+    return false;
+  }
   runStatement(db, "UPDATE session SET est_reasoning_tokens = ?2 WHERE id = ?1", [
     sessionId,
     estimate,
   ]);
+  return true;
 }
 
 interface StoredReplyRow {

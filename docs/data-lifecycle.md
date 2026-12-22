@@ -929,8 +929,9 @@ from stored rows, so the copy matches an archive that never held the removed
 message, even when the copy's source file is gone. The first sync after an
 upgrade applies the same rule to every stored Claude Code session from its
 archived rows, so it also corrects sessions whose source files are gone, and
-no source is re-read for it. It also recomputes the reasoning estimate of each
-session that holds a copy.
+no source is re-read for it. Upgrading from v0.19.0 or earlier also recomputes
+the reasoning estimate, and the planning totals built on it, of each session
+that holds a copy.
 
 Costs are materialized at ingest and reconciled with current pricing on every
 CLI sync and on each server's startup and manual syncs. Background watch and

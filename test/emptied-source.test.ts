@@ -1041,6 +1041,48 @@ describe("other sessions", () => {
     }
   });
 
+  test("a fork that repeats a reply bills the same whether a file is emptied or deleted", () => {
+    const repeated = (session: string, copiedFrom?: string): object[] => {
+      const [question, reply] = claudeTurn(session, 1, copiedFrom);
+      return [
+        question,
+        reply,
+        { ...reply, uuid: "a1-again", requestId: "req_1_again" },
+      ] as object[];
+    };
+    for (const removed of [ORIGINAL, FORK]) {
+      const other = removed === ORIGINAL ? FORK : ORIGINAL;
+      const [emptied, deleted] = [
+        (path: string) => writeFileSync(path, ""),
+        (path: string) => rmSync(path),
+      ].map((remove) => {
+        let result: unknown[] = [];
+        withArchive((db, roots) => {
+          write(claudePath(roots, ORIGINAL), jsonl(repeated(ORIGINAL)));
+          write(
+            claudePath(roots, FORK),
+            jsonl([...repeated(FORK, ORIGINAL), ...claudeTurn(FORK, 2)]),
+          );
+          sync(db, roots);
+          expect(count(db, "unbilled_request")).toBe(2);
+          const before = costs(db);
+          remove(claudePath(roots, removed));
+          sync(db, roots);
+          expect(costs(db)).toEqual(before);
+          appendFileSync(claudePath(roots, other), jsonl(claudeTurn(other, 3)));
+          sync(db, roots);
+          const appended = costs(db);
+          write(claudePath(roots, removed), jsonl(claudeTurn(removed, 4)));
+          sync(db, roots);
+          result = [appended, costs(db)];
+          expect(count(db, "unbilled_request")).toBe(0);
+        });
+        return result;
+      });
+      expect(emptied).toEqual(deleted);
+    }
+  });
+
   test("an empty file elsewhere with the same session ID leaves the session alone", () => {
     withArchive((db, roots) => {
       write(claudePath(roots, ORIGINAL), jsonl(claudeTurn(ORIGINAL, 1)));

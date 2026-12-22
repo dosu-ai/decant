@@ -2865,9 +2865,9 @@ function returnSessionToOrigin(
   runStatement(
     db,
     `INSERT OR IGNORE INTO ingest_source(
-       path, tool, size, mtime, ingest_revision, session_id, line_count, status, last_ingested_at
+       path, tool, size, ingest_revision, session_id, line_count, status, last_ingested_at
      )
-     SELECT ?2, tool, size, mtime, ingest_revision, session_id, line_count, 'ok', last_ingested_at
+     SELECT ?2, tool, size, ingest_revision, session_id, line_count, 'ok', last_ingested_at
        FROM ingest_source WHERE path = ?1`,
     [file.path, origin],
   );

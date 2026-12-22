@@ -277,6 +277,11 @@ function claudeTurn(session: string, n: number, copiedFrom?: string): object[] {
 const ORIGINAL = "aaaaaaaa-0000-4000-8000-000000000001";
 const FORK = "bbbbbbbb-0000-4000-8000-000000000002";
 
+function sessionSizes(db: Database): Record<string, number> {
+  const rows = db.query("SELECT source_session_id AS id, message_count AS n FROM session").all();
+  return Object.fromEntries((rows as { id: string; n: number }[]).map((r) => [r.id, r.n]));
+}
+
 function codexPrompt(text: string): object {
   return {
     type: "response_item",
@@ -881,6 +886,24 @@ describe("a file whose session ID changes", () => {
       });
     });
 
+    test("keeps its session when it returns empty to its first path after another took over", () => {
+      withArchive((db, roots) => {
+        const target = emptyThenMove(db, roots);
+        write(
+          target,
+          jsonl([
+            { type: "session_meta", payload: { id: "sess-codex-2" } },
+            codexPrompt("Second session"),
+          ]),
+        );
+        sync(db, roots);
+        write(join(roots.codexDir, "sessions", "rollout-sample.jsonl"), content(original));
+        sync(db, roots);
+        expect(sessionSizes(db)).toEqual({ "sess-codex-1": 4, "sess-codex-2": 1 });
+        expect(sync(db, roots)).toMatchObject({ ingested: 0, skipped: 2, issues: 0 });
+      });
+    });
+
     test("stays deleted when it moves to the archive", () => {
       withArchive((db, roots) => {
         const target = emptyThenMove(db, roots, () => {
@@ -893,6 +916,58 @@ describe("a file whose session ID changes", () => {
         sync(db, roots);
         expect(count(db, "session")).toBe(0);
       });
+    });
+  });
+
+  test("a Codex rollout is read again when it returns with the size and time of the empty file", () => {
+    withArchive((db, roots) => {
+      const original = fixture("codex", "sample.jsonl");
+      const path = join(roots.codexDir, "sessions", "rollout-sample.jsonl");
+      const returned = original + jsonl([codexPrompt("Written after the move")]);
+      write(path, original);
+      sync(db, roots);
+      write(path, " ".repeat(Buffer.byteLength(returned)));
+      utimesSync(path, 1_800_000_000.1, 1_800_000_000.1);
+      const target = join(roots.codexDir, "archived_sessions", "rollout-sample.jsonl");
+      mkdirSync(dirname(target), { recursive: true });
+      renameSync(path, target);
+      sync(db, roots);
+      write(
+        target,
+        jsonl([
+          { type: "session_meta", payload: { id: "sess-codex-2" } },
+          codexPrompt("Second session"),
+        ]),
+      );
+      sync(db, roots);
+      write(path, returned);
+      utimesSync(path, 1_800_000_000.3, 1_800_000_000.3);
+      sync(db, roots);
+      expect(sessionSizes(db)).toEqual({ "sess-codex-1": 5, "sess-codex-2": 1 });
+    });
+  });
+
+  test("two sessions that take over both paths of a moved Codex rollout are read once", () => {
+    withArchive((db, roots) => {
+      const path = join(roots.codexDir, "sessions", "rollout-sample.jsonl");
+      const target = join(roots.codexDir, "archived_sessions", "rollout-sample.jsonl");
+      const session = (id: string): string =>
+        jsonl([{ type: "session_meta", payload: { id } }, codexPrompt(id)]);
+      write(path, fixture("codex", "sample.jsonl"));
+      sync(db, roots);
+      write(path, "");
+      mkdirSync(dirname(target), { recursive: true });
+      renameSync(path, target);
+      sync(db, roots);
+      write(path, session("sess-codex-2"));
+      write(target, session("sess-codex-3"));
+      sync(db, roots);
+      expect(sessionSizes(db)).toEqual({
+        "sess-codex-1": 4,
+        "sess-codex-2": 1,
+        "sess-codex-3": 1,
+      });
+      expect(sync(db, roots)).toMatchObject({ ingested: 0, skipped: 2, issues: 0 });
     });
   });
 

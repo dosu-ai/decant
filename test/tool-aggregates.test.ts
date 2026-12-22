@@ -3,7 +3,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { closeDb, openDb } from "../src/db.ts";
 import { listToolCalls } from "../src/query.ts";
 import {
@@ -228,7 +228,7 @@ describe("tool aggregates", () => {
     closeDb(db);
   });
 
-  test("mcp usage matches the window-function SQL on random calls", () => {
+  test("mcp usage matches the window-function SQL on random calls", async () => {
     const db = openDb(freshPath());
     db.exec(`
       INSERT INTO session(id, tool, source_session_id, model, started_at) VALUES
@@ -280,7 +280,7 @@ describe("tool aggregates", () => {
         { nil: null },
       ),
     });
-    fc.assert(
+    await fc.assert(
       fc.property(
         fc.array(call, { maxLength: 50 }),
         fc.integer({ min: 1, max: 8 }),

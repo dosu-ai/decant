@@ -72,11 +72,7 @@ export interface WatchStoppedEvent {
 }
 
 export type WatchEvent =
-  | SyncEvent
-  | SyncProgressEvent
-  | SyncErrorEvent
-  | WatchReadyEvent
-  | WatchStoppedEvent;
+  SyncEvent | SyncProgressEvent | SyncErrorEvent | WatchReadyEvent | WatchStoppedEvent;
 
 export type SyncRunner = (
   config: Config,

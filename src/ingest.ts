@@ -1923,8 +1923,7 @@ function isCursorConversationStore(path: string): boolean {
 }
 
 type OpenCodeLoaded =
-  | ({ format: "v2" } & OpenCodeLoadedSession)
-  | ({ format: "v1" } & OpenCodeLegacyLoadedSession);
+  ({ format: "v2" } & OpenCodeLoadedSession) | ({ format: "v1" } & OpenCodeLegacyLoadedSession);
 
 function readOpenCodeSession(
   store: OpenCodeStore,

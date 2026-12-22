@@ -29,8 +29,7 @@ export interface AtifMirrorReport {
 }
 
 export type AtifMirrorResult =
-  | { ok: true; report: AtifMirrorReport }
-  | { ok: false; reason: "unsafe_path"; path: string };
+  { ok: true; report: AtifMirrorReport } | { ok: false; reason: "unsafe_path"; path: string };
 
 const DOCUMENT_FILE_MODE = 0o600;
 

@@ -4387,8 +4387,9 @@ describe("bounded full-parse memory and per-row diff writes", () => {
         }),
       );
     }
-    writeFileSync(file, `${lines.join("\n")}\n`);
-    const fileSize = statSync(file).size;
+    const content = Buffer.from(`${lines.join("\n")}\n`);
+    writeFileSync(file, content);
+    const fileSize = content.byteLength;
     expect(fileSize).toBeGreaterThan(2_500_000);
 
     const fd = openSync(file, "r");
@@ -4423,7 +4424,7 @@ describe("bounded full-parse memory and per-row diff writes", () => {
       tool: "claude_code",
       sourcePath: file,
       stem: "c-stream-large",
-      rawBuffer: readFileSync(file),
+      rawBuffer: content,
       archived: false,
       sidecarMeta: null,
       codexTitles: new Map(),

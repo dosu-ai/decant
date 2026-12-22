@@ -456,17 +456,27 @@ describe("recommendations about a deleted session", () => {
       add("project", `Work in the "${DELETED.folder}" repository`);
       add("shared", 'Agents call "mcp__other__tool" in "kept"');
       add("model", '40% of spend is on "claude-opus-4-7"', "implemented", "user", "done");
+      add("session-model", '40% of spend is on "deleted-only-model"');
+      add("shared-session-model", '40% of spend is on "session-row-model"');
       add("tip", `Try "${DELETED.folder}"`, "open", null, null, "practice");
       insert.finalize();
+      const doomed = sessionId(db, "doomed");
+      db.query("UPDATE session SET model = 'deleted-only-model' WHERE id = ?1").run(doomed);
+      db.query(
+        "UPDATE session_model_usage SET model = 'session-row-model' WHERE session_id = ?1",
+      ).run(doomed);
+      db.query(
+        "UPDATE session SET model = 'session-row-model' WHERE source_session_id = 'kept'",
+      ).run();
 
-      setSessionUserState(db, sessionId(db, "doomed"), "deleted");
+      setSessionUserState(db, doomed, "deleted");
 
       const left = db
         .query(
           "SELECT key FROM recommendation WHERE kind = 'signal' AND key NOT LIKE 'signal:%' ORDER BY key",
         )
         .all() as { key: string }[];
-      expect(left.map(({ key }) => key)).toEqual(["model", "shared"]);
+      expect(left.map(({ key }) => key)).toEqual(["model", "shared", "shared-session-model"]);
     });
   });
 });
@@ -552,6 +562,72 @@ describe("text an earlier release left behind", () => {
         .all() as { key: string }[];
       expect(left.map(({ key }) => key)).toEqual(["kept-model", "kept-project", "unnamed"]);
     });
+  });
+
+  test("leaves every recommendation about a remaining session as the user marked it", () => {
+    const { config } = writeClaudeSources();
+    const longFile = `src/${"nested/".repeat(20)}hot.ts`;
+    const marks = (db: Database) =>
+      db.query("SELECT * FROM recommendation WHERE note = 'mine' ORDER BY key").all() as {
+        key: string;
+      }[];
+    const settings: { project: string; hotFile: string }[] = [
+      { project: '/work/my  "odd"\tproject', hotFile: "AGENTS  notes.md" },
+      { project: `/work/${"long-folder-".repeat(12)}`, hotFile: longFile },
+    ];
+    const before = withArchive(config, (db) => {
+      sync(db, config);
+      db.transaction(() => {
+        for (const [index, { project, hotFile }] of settings.entries()) {
+          const projectId = 100 + index;
+          db.query("INSERT INTO project(id, path) VALUES (?1, ?2)").run(projectId, project);
+          for (let n = 0; n < 20; n += 1) {
+            const id = 1000 * (index + 1) + n;
+            db.query(
+              `INSERT INTO session(id, tool, source_session_id, project_id, started_at, outcome,
+                                   search_count, estimated_cost_usd)
+               VALUES (?1, 'claude_code', 'busy-' || ?1, ?2, datetime('now'), 'abandoned', 90, 5)`,
+            ).run(id, projectId);
+            db.query(
+              `INSERT INTO file_ref(session_id, path, rel_path, operation)
+               VALUES (?1, ?2, ?2, 'read'), (?1, ?3, ?3, 'edit')`,
+            ).run(id, hotFile, index === 0 ? "src/churn.ts" : `src/${n}.ts`);
+          }
+        }
+        const call = db.prepare(
+          `INSERT INTO tool_call(session_id, tool_kind, tool_name, mcp_server, is_error)
+           VALUES (1000, 'mcp', ?1, ?2, ?3)`,
+        );
+        const servers = ["claude_ai_Linear", "linear", "plugin_docs_search", "local_db", "other"];
+        for (const [index, server] of servers.entries()) {
+          for (let n = 0; n < 60; n += 1) {
+            call.run(`mcp__${server}__run_query`, server, n < 30 - index ? 1 : 0);
+          }
+        }
+        call.finalize();
+      })();
+      regenerate(db);
+      db.exec(
+        `UPDATE recommendation SET status = 'implemented', status_source = 'user', note = 'mine'
+          WHERE kind = 'signal'`,
+      );
+      deleteAsVersion36Did(db, "doomed");
+      return marks(db);
+    });
+
+    expect(before.map(({ key }) => key.split(":")[1]?.split(".")[0])).toEqual(
+      expect.arrayContaining([
+        "abandoned-rate",
+        "churn",
+        "cost-concentration",
+        "error",
+        "error-tail",
+        "heavy-server",
+        "hot-context",
+        "search-heavy",
+      ]),
+    );
+    expect(withArchive(config, marks)).toEqual(before);
   });
 
   test("goes when a server starts without syncing", async () => {

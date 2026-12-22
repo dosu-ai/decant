@@ -1,4 +1,4 @@
-import { Database } from "bun:sqlite";
+import { Database, type SQLQueryBindings } from "bun:sqlite";
 import {
   closeSync,
   constants,
@@ -9,6 +9,7 @@ import {
   type Stats,
 } from "node:fs";
 import { getDecantLogger } from "./logging.ts";
+import { formatMcpServer, mcpServerOrigin } from "./mcp-names.ts";
 import schemaSql from "./schema.sql" with { type: "text" };
 import {
   buildSchemaManifest,
@@ -25,7 +26,7 @@ import {
   SYNC_STATE_RECOMMENDATIONS_PENDING,
 } from "./sync-state.ts";
 
-export const LATEST_SCHEMA_VERSION = 38;
+export const LATEST_SCHEMA_VERSION = 39;
 
 const logger = getDecantLogger("db");
 let expectedSchemaManifest: SchemaManifest | null = null;
@@ -1016,6 +1017,7 @@ function migrate(db: Database, current: number): void {
         "INSERT INTO schema_migrations (version, applied_at) VALUES (37, datetime('now'))",
       ).run();
     }
+    const signalsBefore38 = current < 38 ? readSignals(db) : [];
     if (current < 38) {
       const comparedColumns: Record<string, string[]> = {
         session_user_state: ["state"],
@@ -1033,6 +1035,12 @@ function migrate(db: Database, current: number): void {
       }
       db.query(
         "INSERT INTO schema_migrations (version, applied_at) VALUES (38, datetime('now'))",
+      ).run();
+    }
+    if (current < 39) {
+      restoreSignalsOfArchivedSessions(db, signalsBefore38);
+      db.query(
+        "INSERT INTO schema_migrations (version, applied_at) VALUES (39, datetime('now'))",
       ).run();
     }
     assertSchemaMatchesBaseline(db);
@@ -1122,6 +1130,81 @@ function clearMarkedSignalsOfDeletedSessions(db: Database): void {
     startsArchivedName.finalize();
     isArchived.finalize();
   }
+}
+
+type StoredSignal = Record<string, SQLQueryBindings>;
+
+function readSignals(db: Database): StoredSignal[] {
+  return hasColumn(db, "recommendation", "kind")
+    ? (db.query("SELECT * FROM recommendation WHERE kind = 'signal'").all() as StoredSignal[])
+    : [];
+}
+
+/**
+ * Migration 38 compared the names a recommendation prints with the names the
+ * archive stores, and so also removed ones about sessions that still exist.
+ */
+function restoreSignalsOfArchivedSessions(db: Database, before: readonly StoredSignal[]): void {
+  const left = new Set(readSignals(db).map(({ key }) => key));
+  const removed = before.filter(({ key }) => !left.has(key));
+  if (removed.length === 0) {
+    return;
+  }
+  const printed = namesPrintedForArchivedSessions(db);
+  for (const signal of removed) {
+    const text = [signal.title, signal.detail, signal.suggestion, signal.prompt].join("\n");
+    if ([...text.matchAll(/"([^"]*)"/g)].every(([, name = ""]) => printed.has(name))) {
+      const columns = Object.keys(signal);
+      db.query(
+        `INSERT INTO recommendation(${columns.join(", ")})
+         VALUES (${columns.map(() => "?").join(", ")})`,
+      ).run(...Object.values(signal));
+    }
+  }
+}
+
+function namesPrintedForArchivedSessions(db: Database): Set<string> {
+  const printed = new Set(["(unknown)"]);
+  const add = (name: string): void => {
+    const flat = name
+      .replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}"`]/gu, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    const characters = [...flat];
+    printed.add(characters.length > 120 ? `${characters.slice(0, 119).join("")}…` : flat);
+  };
+  const names = db.query<{ name: string }, []>(
+    `SELECT rel_path AS name FROM file_ref WHERE rel_path IS NOT NULL
+     UNION SELECT model FROM session_model_usage
+     UNION SELECT model FROM session WHERE model IS NOT NULL
+     UNION SELECT path FROM project
+     UNION SELECT root_path FROM project WHERE root_path IS NOT NULL`,
+  );
+  for (const { name } of names.iterate()) {
+    add(name);
+  }
+  const roots = db.query<{ root: string }, []>(
+    "SELECT DISTINCT COALESCE(root_path, path) AS root FROM project",
+  );
+  for (const { root } of roots.iterate()) {
+    const folders = root.split("/").filter(Boolean);
+    add(folders.slice(-1).join("/"));
+    add(folders.slice(-2).join("/"));
+  }
+  const tools = db.query<{ tool: string; server: string }, []>(
+    `SELECT DISTINCT COALESCE(tool_name, '') AS tool, COALESCE(mcp_server, '') AS server
+       FROM tool_call`,
+  );
+  for (const { tool, server } of tools.iterate()) {
+    const prefix = `mcp__${server}__`;
+    const serverName = formatMcpServer(server);
+    add(tool);
+    add(tool.startsWith(prefix) ? tool.slice(prefix.length) : tool);
+    add(server);
+    add(serverName);
+    add(`${serverName} (${mcpServerOrigin(server)})`);
+  }
+  return printed;
 }
 
 function repairClaudeSubagentContextWindows(db: Database): void {

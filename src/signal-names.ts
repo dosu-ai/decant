@@ -62,7 +62,8 @@ export function quotableNames(db: Database, sessionIds: readonly number[] | null
     }
   }
   for (const { name } of read<{ name: string }>(
-    `SELECT DISTINCT model AS name FROM session_model_usage WHERE 1 ${scope("session_id")}`,
+    `SELECT model AS name FROM session_model_usage WHERE 1 ${scope("session_id")}
+     UNION SELECT model FROM session WHERE model IS NOT NULL ${scope("id")}`,
   )) {
     names.add(quoted(name));
   }

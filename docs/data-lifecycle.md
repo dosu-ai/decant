@@ -930,9 +930,8 @@ belong to a session. It also deletes projects with no sessions and resets the
 recommendations you have not marked or annotated. The next sync, server start,
 or `db vacuum` then clears the index. This needs no source files and only runs
 on archives that have deleted sessions. A recommendation you marked or
-annotated is removed only if its prompt quotes a name that no remaining session
-has, or if it is the card that lists several failing tools. Run `db vacuum`
-once after upgrading to clear the freed pages too.
+annotated is removed only if it quotes a name that no remaining session has.
+Run `db vacuum` once after upgrading to clear the freed pages too.
 
 Subagent parent links are resolved at the end of any sync that wrote or
 tombstoned a session. A sync that finds every source unchanged leaves the

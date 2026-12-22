@@ -150,7 +150,12 @@ sampled hash of the already-ingested prefix (its first 32 KiB and its last
 32 KiB). When a file grows past its previously ingested byte size and its
 sampled prefix hash still matches, Decant reads and writes only the newly
 appended lines, matching open tool calls, usage totals, context windows, and
-economics vectors in place. The new checkpoint's hash comes from the verified
+economics vectors in place. The checkpoint keeps the 64 most recent Claude Code
+and Pi responses apart from the settled economics totals, because later lines can
+still add to them. Decant rebuilds a session's totals from the archive each time
+a Pi line continues an older response, and once when a checkpoint holds totals it
+cannot use, such as one written by an earlier release. A Claude Code line that
+continues a request that old makes Decant read the whole file again. The new checkpoint's hash comes from the verified
 head and tail samples plus the appended bytes it just parsed, never from a
 second read of the file, so bytes Decant has not ingested never enter it. Truncation, same-size rewrites that change the
 file's size or whole-second modification time, prefix rewrites within the

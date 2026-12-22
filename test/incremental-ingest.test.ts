@@ -4578,3 +4578,418 @@ describe("Codex parent thread on append", () => {
     }
   });
 });
+
+describe("forked Claude sessions with unbilled_request stay incremental", () => {
+  const attemptClaudeIncremental = (db: Database, file: string) => {
+    const prior = db
+      .query("SELECT size, mtime, session_id, ingest_revision FROM ingest_source WHERE path = ?1")
+      .get(file) as {
+      size: number;
+      mtime: number;
+      session_id: number;
+      ingest_revision: number;
+    };
+    const fd = openSync(file, "r");
+    try {
+      const statsBig = fstatSync(fd, { bigint: true });
+      return tryIncrementalIngest({
+        db,
+        fd,
+        stats: sourceFileStats(statsBig),
+        mtimeNs: statsBig.mtimeNs,
+        ctimeNs: statsBig.ctimeNs,
+        sourcePath: file,
+        tool: "claude_code",
+        archived: false,
+        priorSize: prior.size,
+        priorMtime: prior.mtime,
+        priorSessionId: prior.session_id,
+        ingestRevision: prior.ingest_revision,
+        expectedRevision: INGEST_PIPELINE_REVISION,
+        sidecarMeta: null,
+        codexTitles: new Map(),
+      });
+    } finally {
+      closeSync(fd);
+    }
+  };
+
+  test("appends to a forked session with unbilled_request read only anchors plus delta and preserve row IDs", () => {
+    const { dir, dbPath, config } = freshCase();
+    const parentFile = join(config.claudeDir, "proj", "c-parent-inc.jsonl");
+    const forkFile = join(config.claudeDir, "proj", "c-fork-inc.jsonl");
+    const pad = "x".repeat(4_000);
+    const makeRecord = (
+      sessionId: string,
+      turn: number,
+      msgId: string,
+      reqId: string,
+      ts: string,
+      forkedFrom?: string,
+    ) =>
+      `${JSON.stringify({
+        type: "user",
+        uuid: `u-${sessionId}-${turn}`,
+        sessionId,
+        cwd: "/home/dev/work/app",
+        timestamp: ts,
+        ...(forkedFrom != null ? { forkedFrom: { sessionId: forkedFrom } } : {}),
+        message: { role: "user", content: `Prompt ${turn} ${pad}` },
+      })}\n${JSON.stringify({
+        type: "assistant",
+        uuid: `a-${sessionId}-${turn}`,
+        parentUuid: `u-${sessionId}-${turn}`,
+        requestId: reqId,
+        sessionId,
+        cwd: "/home/dev/work/app",
+        timestamp: ts,
+        ...(forkedFrom != null ? { forkedFrom: { sessionId: forkedFrom } } : {}),
+        message: {
+          id: msgId,
+          role: "assistant",
+          model: "claude-sonnet-4-6",
+          stop_reason: "end_turn",
+          usage: {
+            input_tokens: 1_000 + turn,
+            output_tokens: 200,
+            cache_read_input_tokens: 5_000,
+            cache_creation_input_tokens: 100,
+          },
+          content: [
+            { type: "thinking", thinking: `Reason ${turn}` },
+            { type: "text", text: `Answer ${turn} ${pad}` },
+          ],
+        },
+      })}\n`;
+
+    writeFileSync(
+      parentFile,
+      makeRecord(
+        "c-parent-inc",
+        1,
+        "msg_shared_inc_1",
+        "req_shared_inc_1",
+        "2026-11-01T10:00:00.000Z",
+      ) +
+        makeRecord(
+          "c-parent-inc",
+          2,
+          "msg_shared_inc_2",
+          "req_shared_inc_2",
+          "2026-11-01T10:01:00.000Z",
+        ),
+    );
+
+    let forkContent =
+      makeRecord(
+        "c-fork-inc",
+        1,
+        "msg_shared_inc_1",
+        "req_shared_inc_1",
+        "2026-11-01T10:00:00.000Z",
+        "c-parent-inc",
+      ) +
+      makeRecord(
+        "c-fork-inc",
+        2,
+        "msg_shared_inc_2",
+        "req_shared_inc_2",
+        "2026-11-01T10:01:00.000Z",
+        "c-parent-inc",
+      );
+    for (let t = 3; t <= 35; t += 1) {
+      const min = String(t).padStart(2, "0");
+      forkContent += makeRecord(
+        "c-fork-inc",
+        t,
+        `msg_fork_own_${t}`,
+        `req_fork_own_${t}`,
+        `2026-11-01T10:${min}:00.000Z`,
+      );
+    }
+    writeFileSync(forkFile, forkContent);
+    const initialForkBytes = Buffer.byteLength(forkContent);
+    expect(initialForkBytes).toBeGreaterThan(250_000);
+
+    const db = openDb(dbPath);
+    const freshDb = openDb(join(dir, "fresh.db"));
+    try {
+      expect(sync(db, config).ingested).toBe(2);
+      const forkSession = db
+        .query("SELECT id FROM session WHERE source_session_id = 'c-fork-inc'")
+        .get() as { id: number };
+      expect(
+        (
+          db
+            .query("SELECT COUNT(*) AS n FROM unbilled_request WHERE session_id = ?1")
+            .get(forkSession.id) as { n: number }
+        ).n,
+      ).toBe(2);
+      const msgIdsBefore = (
+        db
+          .query("SELECT id FROM message WHERE session_id = ?1 ORDER BY seq")
+          .all(forkSession.id) as { id: number }[]
+      ).map((r) => r.id);
+
+      const appended = makeRecord(
+        "c-fork-inc",
+        36,
+        "msg_fork_own_36",
+        "req_fork_own_36",
+        "2026-11-01T10:36:00.000Z",
+      );
+      appendFileSync(forkFile, appended);
+
+      const incResult = attemptClaudeIncremental(db, forkFile);
+      expect(incResult.kind).toBe("ingested");
+
+      appendFileSync(
+        forkFile,
+        makeRecord(
+          "c-fork-inc",
+          37,
+          "msg_fork_own_37",
+          "req_fork_own_37",
+          "2026-11-01T10:37:00.000Z",
+        ),
+      );
+      const readSpy = spyOn(fs, "readSync");
+      try {
+        expect(
+          sync(db, config, undefined, undefined, {
+            candidatePaths: [forkFile],
+            deferDerivedRefresh: true,
+          }).ingested,
+        ).toBe(1);
+        const bytesRead = readSpy.mock.results.reduce(
+          (sum, result) => sum + (typeof result.value === "number" ? result.value : 0),
+          0,
+        );
+        expect(bytesRead).toBeGreaterThan(0);
+        expect(bytesRead).toBeLessThan(initialForkBytes / 4);
+      } finally {
+        readSpy.mockRestore();
+      }
+
+      const msgIdsAfter = (
+        db
+          .query("SELECT id FROM message WHERE session_id = ?1 ORDER BY seq")
+          .all(forkSession.id) as { id: number }[]
+      ).map((r) => r.id);
+      expect(msgIdsAfter.slice(0, msgIdsBefore.length)).toEqual(msgIdsBefore);
+
+      const cpRow = db
+        .query("SELECT state_blob FROM ingest_checkpoint WHERE path = ?1")
+        .get(forkFile) as { state_blob: Uint8Array } | null;
+      expect(cpRow).not.toBeNull();
+      if (cpRow == null) throw new Error("expected checkpoint row");
+      const cp = JSON.parse(new TextDecoder().decode(Bun.zstdDecompressSync(cpRow.state_blob))) as {
+        economics: { valid: boolean };
+        claudeUnbilledFingerprint?: string;
+      };
+      expect(cp.economics.valid).toBe(true);
+      expect(cp.claudeUnbilledFingerprint).toBeDefined();
+
+      expect(sync(freshDb, config).ingested).toBe(2);
+      assertDatabaseIntegrity(db);
+      expect(captureCanonicalSnapshot(db)).toEqual(captureCanonicalSnapshot(freshDb));
+    } finally {
+      closeDb(db);
+      closeDb(freshDb);
+    }
+  });
+
+  test("forked session stays incremental after a late parent arrives and claims copied requests", () => {
+    const { dir, dbPath, config } = freshCase();
+    const parentFile = join(config.claudeDir, "proj", "c-late-parent.jsonl");
+    const forkFile = join(config.claudeDir, "proj", "c-late-fork.jsonl");
+    const line = (
+      sessionId: string,
+      turn: number,
+      msgId: string,
+      reqId: string,
+      ts: string,
+      forkedFrom?: string,
+    ) =>
+      `${JSON.stringify({
+        type: "user",
+        uuid: `u-${sessionId}-${turn}`,
+        sessionId,
+        cwd: "/home/dev/work/app",
+        timestamp: ts,
+        ...(forkedFrom != null ? { forkedFrom: { sessionId: forkedFrom } } : {}),
+        message: { role: "user", content: `Turn ${turn}` },
+      })}\n${JSON.stringify({
+        type: "assistant",
+        uuid: `a-${sessionId}-${turn}`,
+        parentUuid: `u-${sessionId}-${turn}`,
+        requestId: reqId,
+        sessionId,
+        cwd: "/home/dev/work/app",
+        timestamp: ts,
+        ...(forkedFrom != null ? { forkedFrom: { sessionId: forkedFrom } } : {}),
+        message: {
+          id: msgId,
+          role: "assistant",
+          model: "claude-sonnet-4-6",
+          stop_reason: "end_turn",
+          usage: {
+            input_tokens: 800,
+            output_tokens: 150,
+            cache_read_input_tokens: 2000,
+            cache_creation_input_tokens: 0,
+          },
+          content: [
+            { type: "thinking", thinking: `Plan ${turn}` },
+            { type: "text", text: `Done ${turn}` },
+          ],
+        },
+      })}\n`;
+
+    writeFileSync(
+      forkFile,
+      line(
+        "c-late-fork",
+        1,
+        "msg_late_1",
+        "req_late_1",
+        "2026-11-01T10:00:00.000Z",
+        "c-late-parent",
+      ) + line("c-late-fork", 2, "msg_late_own_2", "req_late_own_2", "2026-11-01T10:05:00.000Z"),
+    );
+
+    const db = openDb(dbPath);
+    const freshDb = openDb(join(dir, "fresh.db"));
+    try {
+      expect(sync(db, config).ingested).toBe(1);
+
+      writeFileSync(
+        parentFile,
+        line("c-late-parent", 1, "msg_late_1", "req_late_1", "2026-11-01T10:00:00.000Z"),
+      );
+      expect(sync(db, config).ingested).toBe(1);
+
+      const forkSession = db
+        .query("SELECT id FROM session WHERE source_session_id = 'c-late-fork'")
+        .get() as { id: number };
+      const msgIdsBefore = (
+        db
+          .query("SELECT id FROM message WHERE session_id = ?1 ORDER BY seq")
+          .all(forkSession.id) as { id: number }[]
+      ).map((r) => r.id);
+
+      appendFileSync(
+        forkFile,
+        line("c-late-fork", 3, "msg_late_own_3", "req_late_own_3", "2026-11-01T10:10:00.000Z"),
+      );
+      expect(attemptClaudeIncremental(db, forkFile).kind).toBe("ingested");
+
+      appendFileSync(
+        forkFile,
+        line("c-late-fork", 4, "msg_late_own_4", "req_late_own_4", "2026-11-01T10:15:00.000Z"),
+      );
+      expect(attemptClaudeIncremental(db, forkFile).kind).toBe("ingested");
+
+      const msgIdsAfter = (
+        db
+          .query("SELECT id FROM message WHERE session_id = ?1 ORDER BY seq")
+          .all(forkSession.id) as { id: number }[]
+      ).map((r) => r.id);
+      expect(msgIdsAfter.slice(0, msgIdsBefore.length)).toEqual(msgIdsBefore);
+
+      expect(sync(freshDb, config).ingested).toBe(2);
+      assertDatabaseIntegrity(db);
+      expect(captureCanonicalSnapshot(db)).toEqual(captureCanonicalSnapshot(freshDb));
+    } finally {
+      closeDb(db);
+      closeDb(freshDb);
+    }
+  });
+
+  test("forked session with an SDK result record falls back cleanly and matches fresh ingest", () => {
+    const { dir, dbPath, config } = freshCase();
+    const parentFile = join(config.claudeDir, "proj", "c-sdk-parent.jsonl");
+    const forkFile = join(config.claudeDir, "proj", "c-sdk-fork.jsonl");
+    const turn = (
+      sessionId: string,
+      msgId: string,
+      reqId: string,
+      ts: string,
+      forkedFrom?: string,
+    ) =>
+      `${JSON.stringify({
+        type: "user",
+        uuid: `u-${sessionId}-${msgId}`,
+        sessionId,
+        cwd: "/home/dev/work/app",
+        timestamp: ts,
+        ...(forkedFrom != null ? { forkedFrom: { sessionId: forkedFrom } } : {}),
+        message: { role: "user", content: `Prompt ${msgId}` },
+      })}\n${JSON.stringify({
+        type: "assistant",
+        uuid: `a-${sessionId}-${msgId}`,
+        parentUuid: `u-${sessionId}-${msgId}`,
+        requestId: reqId,
+        sessionId,
+        cwd: "/home/dev/work/app",
+        timestamp: ts,
+        ...(forkedFrom != null ? { forkedFrom: { sessionId: forkedFrom } } : {}),
+        message: {
+          id: msgId,
+          role: "assistant",
+          model: "claude-sonnet-4-6",
+          stop_reason: "end_turn",
+          usage: {
+            input_tokens: 500,
+            output_tokens: 100,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+          },
+          content: [{ type: "text", text: `Reply ${msgId}` }],
+        },
+      })}\n`;
+
+    writeFileSync(
+      parentFile,
+      turn("c-sdk-parent", "msg_sdk_shared", "req_sdk_shared", "2026-11-01T10:00:00.000Z"),
+    );
+    writeFileSync(
+      forkFile,
+      turn(
+        "c-sdk-fork",
+        "msg_sdk_shared",
+        "req_sdk_shared",
+        "2026-11-01T10:00:00.000Z",
+        "c-sdk-parent",
+      ) + turn("c-sdk-fork", "msg_sdk_own", "req_sdk_own", "2026-11-01T10:02:00.000Z"),
+    );
+
+    const db = openDb(dbPath);
+    const freshDb = openDb(join(dir, "fresh.db"));
+    try {
+      expect(sync(db, config).ingested).toBe(2);
+      appendFileSync(
+        forkFile,
+        `${JSON.stringify({
+          type: "result",
+          sessionId: "c-sdk-fork",
+          timestamp: "2026-11-01T10:03:00.000Z",
+          usage: {
+            input_tokens: 500,
+            output_tokens: 100,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+          },
+        })}\n`,
+      );
+      expect(attemptClaudeIncremental(db, forkFile).kind).toBe("fallback");
+      expect(sync(db, config).ingested).toBe(1);
+      expect(sync(freshDb, config).ingested).toBe(2);
+      assertDatabaseIntegrity(db);
+      expect(captureCanonicalSnapshot(db)).toEqual(captureCanonicalSnapshot(freshDb));
+    } finally {
+      closeDb(db);
+      closeDb(freshDb);
+    }
+  });
+});

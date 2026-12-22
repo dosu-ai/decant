@@ -642,7 +642,11 @@ function subtractFromTotals(db: Database, sessionId: number, removed: TokenUsage
   return row.cache_creation_1h - cacheCreation1h;
 }
 
-function refreshReasoningEstimate(db: Database, sessionId: number, lostTurns: boolean): void {
+export function refreshReasoningEstimate(
+  db: Database,
+  sessionId: number,
+  lostTurns: boolean,
+): void {
   const session = queryRow<{ output: number; estimate: number }>(
     db,
     "SELECT total_output_tokens AS output, est_reasoning_tokens AS estimate FROM session WHERE id = ?1",

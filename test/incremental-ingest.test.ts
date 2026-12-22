@@ -2938,6 +2938,35 @@ describe("economics totals across appends", () => {
     }
   });
 
+  for (const id of ["a\\udfff", "\\ud83d\\ud83dx", "\\ud83d\\ude00", "a\\u0000b"]) {
+    test(`the message id ${id} still matches after the totals are rebuilt`, () => {
+      const { dir, dbPath, config } = freshCase();
+      const file = join(config.claudeDir, "proj", "c-split.jsonl");
+      const withId = (line: string): string => line.replace('"msg-split"', `"${id}"`);
+      writeFileSync(file, withId(claudeChunk(1, 10, { type: "thinking", thinking: "Hm." })));
+      const db = openDb(dbPath);
+      const freshDb = openDb(join(dir, "fresh.db"));
+      try {
+        expect(sync(db, config).ingested).toBe(1);
+        const state = readCheckpoint(db, file);
+        (state.economics as { valid: boolean }).valid = false;
+        writeCheckpoint(db, file, state);
+        appendFileSync(file, claudeTurn("c-split", 2, "req-2"));
+        expect(sync(db, config).ingested).toBe(1);
+        expect((readCheckpoint(db, file).economics as { valid: boolean }).valid).toBe(true);
+        appendFileSync(file, withId(claudeChunk(3, 50, { type: "text", text: "8 bytes." })));
+        expect(sync(db, config).ingested).toBe(1);
+        expect(sync(freshDb, config).ingested).toBe(1);
+        expect(captureCanonicalSnapshot(db).session_economics).toEqual(
+          captureCanonicalSnapshot(freshDb).session_economics,
+        );
+      } finally {
+        closeDb(db);
+        closeDb(freshDb);
+      }
+    });
+  }
+
   test("replacing a chunk without content does not rebuild the totals", () => {
     const { dir, dbPath, config } = freshCase();
     const file = join(config.claudeDir, "proj", "c-split.jsonl");

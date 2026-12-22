@@ -2306,7 +2306,12 @@ function econResponseId(raw: Json): string | null {
   const id = get(get(raw, "message"), "id");
   if (id == null) return null;
   if (typeof id === "boolean") return id ? "1" : "0";
-  return typeof id === "object" ? canonicalJson(id) : String(id);
+  return typeof id === "object" ? canonicalJson(id) : asReadFromSqlite(String(id));
+}
+
+// SQLite stores an unpaired surrogate as three invalid UTF-8 bytes, each read back as U+FFFD.
+function asReadFromSqlite(text: string): string {
+  return text.replace(/\p{Surrogate}/gu, "\ufffd\ufffd\ufffd");
 }
 
 function claudeRequestId(raw: Json): string | null {

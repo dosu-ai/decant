@@ -13,12 +13,7 @@ export type SortValue = number | string | null | undefined;
 export type SortState<Key extends string> = { direction: SortDirection; key: Key };
 
 export type ModelSortKey =
-  | "cost"
-  | "input_tokens"
-  | "key"
-  | "output_tokens"
-  | "reasoning_tokens"
-  | "sessions";
+  "cost" | "input_tokens" | "key" | "output_tokens" | "reasoning_tokens" | "sessions";
 
 export type ProjectSortKey = "cost" | "key" | "sessions";
 

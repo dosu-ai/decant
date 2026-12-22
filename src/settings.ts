@@ -12,13 +12,7 @@ import { dirname, join, resolve } from "node:path";
 
 export type AgentKey = "claude" | "codex";
 export type TerminalKey =
-  | "terminal"
-  | "iterm"
-  | "ghostty"
-  | "warp"
-  | "wezterm"
-  | "kitty"
-  | "alacritty";
+  "terminal" | "iterm" | "ghostty" | "warp" | "wezterm" | "kitty" | "alacritty";
 export type IdeKey = "vscode" | "cursor" | "zed" | "sublime" | "intellij";
 
 export interface UserSettings {

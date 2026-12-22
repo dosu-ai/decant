@@ -46,8 +46,7 @@ interface HtmlReadOp<A> {
 type ReadOp<A> = JsonReadOp<A> | HtmlReadOp<A>;
 
 export type ReadOpOutput =
-  | { type: "json"; body: string }
-  | { type: "html"; body: string; filename: string };
+  { type: "json"; body: string } | { type: "html"; body: string; filename: string };
 
 const json = <A>(run: (db: Database, args: A) => unknown): JsonReadOp<A> => ({ kind: "json", run });
 

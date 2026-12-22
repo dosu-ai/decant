@@ -739,6 +739,235 @@ describe("incremental ingest matches a fresh ingest: Claude Code", () => {
     ]);
     expect(snapshot.unbilled_request.length).toBeGreaterThan(0);
   });
+
+  test("forked session appends incrementally across new turns, repeated unbilled requests, and a late parent", () => {
+    const PARENT = "c2000000-0000-4000-8000-000000000010";
+    const FORK = "c2000000-0000-4000-8000-000000000011";
+    const turn = (
+      session: string,
+      id: string,
+      minute: number,
+      input: number,
+      output: number,
+      extra: Rec = {},
+    ): Rec[] => [
+      cUser(session, `u-${session}-${id}`, null, at(minute), `Prompt ${id} in ${session}`, extra),
+      cAssistant(session, `a-${session}-${id}`, `u-${session}-${id}`, at(minute, 5), {
+        requestId: `req_${id}`,
+        messageId: `msg_${id}`,
+        stop: "end_turn",
+        usage: {
+          input_tokens: input,
+          output_tokens: output,
+          cache_read_input_tokens: 500,
+          cache_creation_input_tokens: 200,
+          cache_creation: { ephemeral_5m_input_tokens: 150, ephemeral_1h_input_tokens: 50 },
+        },
+        content: [
+          { type: "thinking", thinking: `Thinking about ${id}.` },
+          { type: "text", text: `Answer ${id} for billing parity.` },
+        ],
+        extra,
+      }),
+    ];
+
+    const forkedMarker = { forkedFrom: { sessionId: PARENT, messageUuid: "u-shared" } };
+    const { snapshot } = runDifferentialScenario({
+      name: "claude-fork-incremental-billing",
+      steps: [
+        {
+          label: "fork arrives first with copied turns and its own turn",
+          mutations: [
+            write(claudePath(FORK), [
+              ...turn(FORK, "shared_1", 1, 1000, 400, forkedMarker),
+              ...turn(FORK, "shared_2", 2, 950, 320, forkedMarker),
+              ...turn(FORK, "fork_own_1", 5, 1200, 300),
+            ]),
+          ],
+        },
+        {
+          label: "parent arrives later and claims the first copied request",
+          mutations: [
+            write(claudePath(PARENT), [
+              ...turn(PARENT, "shared_1", 1, 1000, 400),
+              ...turn(PARENT, "parent_own_1", 3, 900, 250),
+            ]),
+          ],
+        },
+        {
+          label: "fork appends a new turn after parent claimed the copied request",
+          mutations: [append(claudePath(FORK), turn(FORK, "fork_own_2", 10, 1400, 350))],
+        },
+        {
+          label: "fork appends another new turn (steady-state incremental with unbilled_request)",
+          mutations: [append(claudePath(FORK), turn(FORK, "fork_own_3", 12, 1600, 420))],
+        },
+        {
+          label:
+            "fork appends a streaming update with higher output for an already-unbilled request",
+          mutations: [
+            append(claudePath(FORK), [
+              cAssistant(FORK, "a-fork-shared-grow", "a-fork-shared_1", at(14, 1), {
+                requestId: "req_shared_1",
+                messageId: "msg_shared_1",
+                stop: "end_turn",
+                usage: {
+                  input_tokens: 1000,
+                  output_tokens: 550,
+                  cache_read_input_tokens: 500,
+                  cache_creation_input_tokens: 200,
+                  cache_creation: { ephemeral_5m_input_tokens: 150, ephemeral_1h_input_tokens: 50 },
+                },
+                content: [
+                  { type: "thinking", thinking: "More copied thinking." },
+                  { type: "text", text: "Updated copied answer." },
+                ],
+                extra: forkedMarker,
+              }),
+            ]),
+          ],
+        },
+        {
+          label:
+            "fork appends a lower-output trailing chunk and a distinct requestId repeating the same unbilled message.id",
+          mutations: [
+            append(claudePath(FORK), [
+              cAssistant(FORK, "a-fork-shared-low", "a-fork-shared-grow", at(15, 1), {
+                requestId: "req_shared_1",
+                messageId: "msg_shared_1",
+                stop: null,
+                usage: { input_tokens: 1000, output_tokens: 100 },
+                content: [{ type: "text", text: "Lower output chunk." }],
+                extra: forkedMarker,
+              }),
+              cAssistant(FORK, "a-fork-shared-dup", "a-fork-shared-low", at(15, 2), {
+                requestId: "req_shared_1_dup",
+                messageId: "msg_shared_1",
+                stop: "end_turn",
+                usage: { input_tokens: 1000, output_tokens: 200 },
+                content: [{ type: "text", text: "Repeated unbilled message id." }],
+                extra: forkedMarker,
+              }),
+            ]),
+          ],
+        },
+        {
+          label: "parent grows to claim the second copied request and fork appends afterward",
+          mutations: [
+            append(claudePath(PARENT), [
+              ...turn(PARENT, "shared_2", 18, 950, 320),
+              ...turn(PARENT, "parent_own_2", 19, 1100, 280),
+            ]),
+            append(claudePath(FORK), turn(FORK, "fork_own_4", 20, 1800, 500)),
+          ],
+        },
+        {
+          label: "parent is rewritten without shared_2 restoring that turn to fork",
+          mutations: [
+            {
+              op: "rewrite",
+              path: claudePath(PARENT),
+              content: jsonl([
+                ...turn(PARENT, "shared_1", 1, 1000, 400),
+                ...turn(PARENT, "parent_own_1", 3, 900, 250),
+                ...turn(PARENT, "parent_own_2", 19, 1100, 280),
+              ]),
+            },
+          ],
+        },
+        {
+          label: "fork appends incrementally after partial restoration",
+          mutations: [append(claudePath(FORK), turn(FORK, "fork_own_5", 22, 1300, 360))],
+        },
+      ],
+      queries: ["billing parity", "Updated copied answer"],
+    });
+
+    expect(snapshot.billed_request.map((r) => [r.request_id, r.session_key])).toEqual([
+      ["msg_fork_own_1", `claude_code:${FORK}`],
+      ["msg_fork_own_2", `claude_code:${FORK}`],
+      ["msg_fork_own_3", `claude_code:${FORK}`],
+      ["msg_fork_own_4", `claude_code:${FORK}`],
+      ["msg_fork_own_5", `claude_code:${FORK}`],
+      ["msg_parent_own_1", `claude_code:${PARENT}`],
+      ["msg_parent_own_2", `claude_code:${PARENT}`],
+      ["msg_shared_1", `claude_code:${PARENT}`],
+      ["msg_shared_2", `claude_code:${FORK}`],
+    ]);
+    expect(
+      snapshot.unbilled_request.filter((r) => r.session_key === `claude_code:${FORK}`).length,
+    ).toBe(2);
+  });
+
+  test("forked session stays incremental after parent drops all shared requests", () => {
+    const PARENT = "c2000000-0000-4000-8000-000000000020";
+    const FORK = "c2000000-0000-4000-8000-000000000021";
+    const turn = (session: string, id: string, minute: number, extra: Rec = {}): Rec[] => [
+      cUser(session, `u-${session}-${id}`, null, at(minute), `Prompt ${id}`, extra),
+      cAssistant(session, `a-${session}-${id}`, `u-${session}-${id}`, at(minute, 5), {
+        requestId: `req_${id}`,
+        messageId: `msg_${id}`,
+        stop: "end_turn",
+        usage: {
+          input_tokens: 900,
+          output_tokens: 240,
+          cache_read_input_tokens: 400,
+          cache_creation_input_tokens: 100,
+        },
+        content: [
+          { type: "thinking", thinking: `Plan ${id}.` },
+          { type: "text", text: `Reply ${id}.` },
+        ],
+        extra,
+      }),
+    ];
+    const forkedMarker = { forkedFrom: { sessionId: PARENT, messageUuid: "u-shared" } };
+    const { snapshot } = runDifferentialScenario({
+      name: "claude-fork-full-restore",
+      steps: [
+        {
+          label: "parent and fork arrive sharing one turn",
+          mutations: [
+            write(claudePath(PARENT), [
+              ...turn(PARENT, "shared_a", 1),
+              ...turn(PARENT, "parent_keep", 2),
+            ]),
+            write(claudePath(FORK), [
+              ...turn(FORK, "shared_a", 1, forkedMarker),
+              ...turn(FORK, "fork_1", 4),
+            ]),
+          ],
+        },
+        {
+          label: "fork appends while shared_a is unbilled",
+          mutations: [append(claudePath(FORK), turn(FORK, "fork_2", 6))],
+        },
+        {
+          label: "parent is rewritten without shared_a releasing it back to fork",
+          mutations: [
+            {
+              op: "rewrite",
+              path: claudePath(PARENT),
+              content: jsonl(turn(PARENT, "parent_keep", 2)),
+            },
+          ],
+        },
+        {
+          label: "fork appends incrementally after all unbilled rows clear",
+          mutations: [append(claudePath(FORK), turn(FORK, "fork_3", 8))],
+        },
+      ],
+      queries: ["Reply fork_3"],
+    });
+    expect(snapshot.unbilled_request).toEqual([]);
+    expect(snapshot.billed_request.map((r) => [r.request_id, r.session_key])).toEqual([
+      ["msg_fork_1", `claude_code:${FORK}`],
+      ["msg_fork_2", `claude_code:${FORK}`],
+      ["msg_fork_3", `claude_code:${FORK}`],
+      ["msg_parent_keep", `claude_code:${PARENT}`],
+      ["msg_shared_a", `claude_code:${FORK}`],
+    ]);
+  });
 });
 
 function codexLine(ts: string, type: string, payload: unknown, ordinal?: number): Rec {

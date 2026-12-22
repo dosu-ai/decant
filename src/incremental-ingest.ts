@@ -291,8 +291,7 @@ export function isIncrementalTool(tool: Tool): tool is IncrementalTool {
   return tool === "claude_code" || tool === "codex" || tool === "pi";
 }
 
-export interface ScannedLines {
-  lines: { line: string; lineNo: number }[];
+export interface ScannedLinesMeta {
   parsedOffset: number;
   parsedLineCount: number;
   needsLeadingNewline: boolean;
@@ -300,50 +299,20 @@ export interface ScannedLines {
   totalLines: number;
 }
 
+export interface ScannedLines extends ScannedLinesMeta {
+  lines: { line: string; lineNo: number }[];
+}
+
+const STREAM_READ_CHUNK_BYTES = 1024 * 1024;
 const fatalUtf8 = new TextDecoder("utf-8", { fatal: true });
 
-export function scanLinesFromBuffer(
-  buf: Buffer,
-  startOffset: number,
-  startLineNo: number,
-): ScannedLines {
-  if (buf.length === 0) {
-    return {
-      lines: [],
-      parsedOffset: startOffset,
-      parsedLineCount: startLineNo - 1,
-      needsLeadingNewline: false,
-      tornIssue: null,
-      totalLines: startLineNo - 1,
-    };
-  }
-  const lines: { line: string; lineNo: number }[] = [];
-  const lastLf = buf.lastIndexOf(0x0a);
-  let parsedOffset = startOffset;
-  let parsedLineCount = startLineNo - 1;
-  if (lastLf >= 0) {
-    const completeText = buf.subarray(0, lastLf).toString("utf8");
-    const split = completeText.split("\n");
-    for (let i = 0; i < split.length; i += 1) {
-      lines.push({ line: split[i] ?? "", lineNo: startLineNo + i });
-    }
-    parsedOffset = startOffset + lastLf + 1;
-    parsedLineCount = startLineNo - 1 + split.length;
-  }
-
-  const tailStart = lastLf + 1;
-  if (tailStart >= buf.length) {
-    return {
-      lines,
-      parsedOffset,
-      parsedLineCount,
-      needsLeadingNewline: false,
-      tornIssue: null,
-      totalLines: parsedLineCount,
-    };
-  }
-
-  const tailBuf = buf.subarray(tailStart);
+function finalizeScannedTail(
+  tailBuf: Buffer,
+  parsedOffset: number,
+  parsedLineCount: number,
+  totalReadOffset: number,
+  onTailLine: (line: string, lineNo: number) => void,
+): ScannedLinesMeta {
   const nextLineNo = parsedLineCount + 1;
   let tailText: string;
   try {
@@ -352,7 +321,6 @@ export function scanLinesFromBuffer(
     const lossy = tailBuf.toString("utf8");
     const overLimit = Buffer.byteLength(lossy, "utf8") > MAX_RECORD_BYTES;
     return {
-      lines,
       parsedOffset,
       parsedLineCount,
       needsLeadingNewline: false,
@@ -368,7 +336,6 @@ export function scanLinesFromBuffer(
 
   if (tailText.trim() === "") {
     return {
-      lines,
       parsedOffset,
       parsedLineCount,
       needsLeadingNewline: false,
@@ -381,7 +348,6 @@ export function scanLinesFromBuffer(
     parseSourceJson(tailText);
   } catch (error) {
     return {
-      lines,
       parsedOffset,
       parsedLineCount,
       needsLeadingNewline: false,
@@ -395,15 +361,145 @@ export function scanLinesFromBuffer(
     };
   }
 
-  lines.push({ line: tailText, lineNo: nextLineNo });
+  onTailLine(tailText, nextLineNo);
   return {
-    lines,
-    parsedOffset: startOffset + buf.length,
+    parsedOffset: totalReadOffset,
     parsedLineCount: nextLineNo,
     needsLeadingNewline: true,
     tornIssue: null,
     totalLines: nextLineNo,
   };
+}
+
+export function scanLinesFromBuffer(
+  buf: Buffer,
+  startOffset: number,
+  startLineNo: number,
+): ScannedLines {
+  const lines: { line: string; lineNo: number }[] = [];
+  const meta = forEachScannedLineInBuffer(buf, startOffset, startLineNo, (line, lineNo) => {
+    lines.push({ line, lineNo });
+  });
+  return { ...meta, lines };
+}
+
+function forEachScannedLineInBuffer(
+  buf: Buffer,
+  startOffset: number,
+  startLineNo: number,
+  onLine: (line: string, lineNo: number) => void,
+): ScannedLinesMeta {
+  if (buf.length === 0) {
+    return {
+      parsedOffset: startOffset,
+      parsedLineCount: startLineNo - 1,
+      needsLeadingNewline: false,
+      tornIssue: null,
+      totalLines: startLineNo - 1,
+    };
+  }
+  let parsedOffset = startOffset;
+  let parsedLineCount = startLineNo - 1;
+  let lineStart = 0;
+  for (;;) {
+    const nl = buf.indexOf(0x0a, lineStart);
+    if (nl === -1) break;
+    parsedLineCount += 1;
+    onLine(buf.subarray(lineStart, nl).toString("utf8"), parsedLineCount);
+    lineStart = nl + 1;
+    parsedOffset = startOffset + lineStart;
+  }
+
+  if (lineStart >= buf.length) {
+    return {
+      parsedOffset,
+      parsedLineCount,
+      needsLeadingNewline: false,
+      tornIssue: null,
+      totalLines: parsedLineCount,
+    };
+  }
+
+  return finalizeScannedTail(
+    buf.subarray(lineStart),
+    parsedOffset,
+    parsedLineCount,
+    startOffset + buf.length,
+    onLine,
+  );
+}
+
+export function scanLinesFromFd(
+  fd: number,
+  maxBytes: number,
+  onLine: (line: string, lineNo: number) => void,
+): ScannedLinesMeta | null {
+  if (maxBytes > MAX_SOURCE_FILE_BYTES) {
+    return null;
+  }
+  if (maxBytes === 0) {
+    return {
+      parsedOffset: 0,
+      parsedLineCount: 0,
+      needsLeadingNewline: false,
+      tornIssue: null,
+      totalLines: 0,
+    };
+  }
+  const chunkSize = Math.min(STREAM_READ_CHUNK_BYTES, maxBytes);
+  const chunk = Buffer.allocUnsafe(chunkSize);
+  const unfinished: Buffer[] = [];
+  let bytesRead = 0;
+  let parsedOffset = 0;
+  let parsedLineCount = 0;
+
+  while (bytesRead < maxBytes) {
+    const toRead = Math.min(chunkSize, maxBytes - bytesRead);
+    const count = readSync(fd, chunk, 0, toRead, bytesRead);
+    if (count === 0) break;
+    bytesRead += count;
+    const view = chunk.subarray(0, count);
+    let lineStart = 0;
+    for (;;) {
+      const nl = view.indexOf(0x0a, lineStart);
+      if (nl === -1) break;
+      const lineEnd = view.subarray(lineStart, nl);
+      const line = unfinished.length === 0 ? lineEnd : Buffer.concat([...unfinished, lineEnd]);
+      unfinished.length = 0;
+      parsedLineCount += 1;
+      onLine(line.toString("utf8"), parsedLineCount);
+      lineStart = nl + 1;
+      parsedOffset = bytesRead - count + lineStart;
+    }
+    if (lineStart < count) unfinished.push(Buffer.from(view.subarray(lineStart)));
+  }
+
+  if (bytesRead === 0) {
+    return {
+      parsedOffset: 0,
+      parsedLineCount: 0,
+      needsLeadingNewline: false,
+      tornIssue: null,
+      totalLines: 0,
+    };
+  }
+  if (unfinished.length === 0) {
+    return {
+      parsedOffset,
+      parsedLineCount,
+      needsLeadingNewline: false,
+      tornIssue: null,
+      totalLines: parsedLineCount,
+    };
+  }
+
+  return finalizeScannedTail(
+    Buffer.concat(unfinished),
+    parsedOffset,
+    parsedLineCount,
+    bytesRead,
+    onLine,
+  );
 }
 
 export interface PrefixSamples {
@@ -2123,29 +2219,47 @@ export interface FullParseWithCheckpointInput {
   codexTitles: ReadonlyMap<string, string>;
 }
 
+export interface FullParseFromFdInput {
+  tool: IncrementalTool;
+  fd: number;
+  size: number;
+  sourcePath: string;
+  stem: string;
+  archived: boolean;
+  sidecarMeta: Json | null;
+  codexTitles: ReadonlyMap<string, string>;
+}
+
 export interface FullParseWithCheckpointResult {
   parsed: ParsedSession;
-  scanned: ScannedLines;
+  scanned: ScannedLinesMeta;
   stepper: ClaudeStepperState | CodexStepperState | PiStepperState;
   prefixHash: string;
   externalKey: string;
 }
 
-export function parseFullForCheckpoint(
-  input: FullParseWithCheckpointInput,
-): FullParseWithCheckpointResult {
-  const scanned = scanLinesFromBuffer(input.rawBuffer, 0, 1);
+export type FullParseFromFdResult =
+  | { kind: "ok"; result: FullParseWithCheckpointResult }
+  | { kind: "oversized" }
+  | { kind: "short_read" };
+
+function parseFullForCheckpointCore(
+  input: Omit<FullParseWithCheckpointInput, "rawBuffer">,
+  scan: (onLine: (line: string, lineNo: number) => void) => ScannedLinesMeta | null,
+  computePrefixHash: (parsedOffset: number) => string | null,
+): FullParseFromFdResult {
   const issues: Issue[] = [];
   const messages: NormalizedMessage[] = [];
   let stepper: ClaudeStepperState | CodexStepperState | PiStepperState;
   let session: NormalizedSession;
+  let scanned: ScannedLinesMeta | null;
 
   if (input.tool === "claude_code") {
     const st = createClaudeStepper(input.stem, {
       sourcePath: input.sourcePath,
       sidecarMeta: input.sidecarMeta ?? undefined,
     });
-    for (const { line, lineNo } of scanned.lines) {
+    scanned = scan((line, lineNo) => {
       const step = stepClaudeLine(st, line, lineNo, issues);
       if (step.unbilledPrevious != null) {
         const prev = messages[step.unbilledPrevious.seq];
@@ -2156,14 +2270,15 @@ export function parseFullForCheckpoint(
       if (step.message != null) {
         messages.push(step.message);
       }
-    }
+    });
+    if (scanned == null) return { kind: "oversized" };
     if (scanned.tornIssue != null) issues.push(scanned.tornIssue);
     issues.push(...claudeUnknownTypeIssues(st));
     session = claudeSessionFromState(st, messages, input.archived);
     stepper = st;
   } else if (input.tool === "codex") {
     const st = createCodexStepper(input.stem);
-    for (const { line, lineNo } of scanned.lines) {
+    scanned = scan((line, lineNo) => {
       const step = stepCodexLine(st, line, lineNo, issues);
       if (step.stampedAssistant != null) {
         const prev = messages[step.stampedAssistant.seq];
@@ -2174,7 +2289,8 @@ export function parseFullForCheckpoint(
       for (const msg of step.messages) {
         messages.push(msg);
       }
-    }
+    });
+    if (scanned == null) return { kind: "oversized" };
     if (scanned.tornIssue != null) issues.push(scanned.tornIssue);
     issues.push(...codexUnknownTypeIssues(st));
     session = codexSessionFromState(st, input.codexTitles, messages, input.archived);
@@ -2182,7 +2298,7 @@ export function parseFullForCheckpoint(
   } else {
     const st = createPiStepper(input.stem);
     const toolUses = new Map<string, NormalizedBlock>();
-    for (const { line, lineNo } of scanned.lines) {
+    scanned = scan((line, lineNo) => {
       const step = stepPiLine(st, line, lineNo, issues);
       if (step.nestedCalls != null) {
         const wrapper = toolUses.get(step.nestedCalls.toolCallId);
@@ -2198,7 +2314,8 @@ export function parseFullForCheckpoint(
         }
         messages.push(step.message);
       }
-    }
+    });
+    if (scanned == null) return { kind: "oversized" };
     if (scanned.tornIssue != null) issues.push(scanned.tornIssue);
     issues.push(...piUnknownTypeIssues(st));
     session = piSessionFromState(st, messages, input.archived);
@@ -2246,19 +2363,50 @@ export function parseFullForCheckpoint(
     }
   }
 
-  const prefixHash = computePrefixHashFromBuffer(input.rawBuffer, scanned.parsedOffset);
+  const prefixHash = computePrefixHash(scanned.parsedOffset);
+  if (prefixHash == null) {
+    return { kind: "short_read" };
+  }
   const externalKey = externalKeyFor(
     input.tool,
     input.sidecarMeta,
     input.tool === "codex" ? (input.codexTitles.get(session.sourceSessionId) ?? null) : null,
   );
   return {
-    parsed: { session, issues },
-    scanned,
-    stepper,
-    prefixHash,
-    externalKey,
+    kind: "ok",
+    result: {
+      parsed: { session, issues },
+      scanned,
+      stepper,
+      prefixHash,
+      externalKey,
+    },
   };
+}
+
+export function parseFullForCheckpointFromFd(input: FullParseFromFdInput): FullParseFromFdResult {
+  return parseFullForCheckpointCore(
+    input,
+    (onLine) => scanLinesFromFd(input.fd, input.size, onLine),
+    (parsedOffset) => {
+      const samples = readPrefixSamples(input.fd, parsedOffset);
+      return samples == null ? null : hashPrefixSamples(samples);
+    },
+  );
+}
+
+export function parseFullForCheckpoint(
+  input: FullParseWithCheckpointInput,
+): FullParseWithCheckpointResult {
+  const outcome = parseFullForCheckpointCore(
+    input,
+    (onLine) => forEachScannedLineInBuffer(input.rawBuffer, 0, 1, onLine),
+    (parsedOffset) => computePrefixHashFromBuffer(input.rawBuffer, parsedOffset),
+  );
+  if (outcome.kind !== "ok") {
+    throw new Error(`unexpected in-memory parse outcome: ${outcome.kind}`);
+  }
+  return outcome.result;
 }
 
 export interface FullWriteArtifact {

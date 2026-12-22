@@ -865,6 +865,50 @@ describe("a file whose session ID changes", () => {
       });
     });
 
+    function syncPathFrom(db: Database, roots: Required<Roots>, cwd: string, path: string) {
+      const previous = process.cwd();
+      process.chdir(cwd);
+      try {
+        return sync(db, { ...roots, sourcePaths: [path] });
+      } finally {
+        process.chdir(previous);
+      }
+    }
+
+    test("is the same file when it is named with a relative --path", () => {
+      withArchive((db, roots) => {
+        const home = roots.codexDir;
+        const named = join("sessions", "rollout-sample.jsonl");
+        write(rollout(home), original);
+        syncFrom(db, roots, home, ".");
+        const before = db.query("SELECT * FROM session").all();
+        expect(syncPathFrom(db, roots, home, named)).toMatchObject({ ingested: 0, skipped: 1 });
+        expect(db.query("SELECT * FROM session").all()).toEqual(before);
+
+        write(rollout(home), "");
+        syncPathFrom(db, roots, home, named);
+        write(rollout(home), original.replaceAll("List", "tsiL"));
+        syncFrom(db, roots, home, ".");
+        expect(
+          db.query("SELECT source_session_id, source_path, message_count FROM session").all(),
+        ).toEqual([
+          { source_session_id: "sess-codex-1", source_path: rollout(home), message_count: 4 },
+        ]);
+        expect(db.query("SELECT path FROM ingest_source").all()).toEqual([{ path: rollout(home) }]);
+      });
+    });
+
+    test("is archived when it is named from inside archived_sessions", () => {
+      withArchive((db, roots) => {
+        const path = archivedRollout(roots.codexDir);
+        write(path, original);
+        syncPathFrom(db, roots, dirname(path), "rollout-sample.jsonl");
+        expect(db.query("SELECT source_path, is_archived FROM session").all()).toEqual([
+          { source_path: path, is_archived: 1 },
+        ]);
+      });
+    });
+
     test("replaces a blank session when its file moves and is written", () => {
       withArchive((db, roots) => {
         const home = roots.codexDir;

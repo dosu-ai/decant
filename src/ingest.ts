@@ -4409,7 +4409,12 @@ function sourceFileForPath(path: string, roots: SourceRoots): SourceFile | null 
     return null;
   }
   if (isCodexRollout(name)) {
-    return { tool: "codex", path, archived: hasPathSegment(path, "archived_sessions") };
+    const absolute = resolve(path);
+    return {
+      tool: "codex",
+      path: absolute,
+      archived: hasPathSegment(absolute, "archived_sessions"),
+    };
   }
   if (geminiSessionLayout(path) != null) {
     return { tool: "gemini", path, archived: false };

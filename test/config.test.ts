@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { join } from "node:path";
 import { resolveConfig } from "../src/config.ts";
 
 describe("resolveConfig", () => {
@@ -196,6 +197,9 @@ describe("resolveConfig", () => {
         homeDir: "/h",
       }).opencodeModelsPath,
     ).toBe("/m.json");
+    expect(resolveConfig({ codexDir: "codex-home", env: {}, homeDir: "/h" }).codexDir).toBe(
+      join(process.cwd(), "codex-home"),
+    );
     expect(resolveConfig({ env: { OPENCODE_DB: "" }, homeDir: "/h" }).opencodeDb).toBeUndefined();
     expect(
       resolveConfig({ env: { OPENCODE_CONFIG: "", OPENCODE_CONFIG_DIR: "" }, homeDir: "/h" }),

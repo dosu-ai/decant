@@ -13,7 +13,15 @@ import {
   realpathSync,
   statSync,
 } from "node:fs";
-import { dirname, extname, join, basename as pathBasename, resolve, sep } from "node:path";
+import {
+  dirname,
+  extname,
+  isAbsolute,
+  join,
+  basename as pathBasename,
+  resolve,
+  sep,
+} from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import {
   reconcileBilledRequests,
@@ -2929,7 +2937,12 @@ function releasePlaceholderSession(
 
 // Codex moves a rollout between sessions/ and archived_sessions/ under one name.
 function isMovedCodexFile(from: string, file: SourceFile): boolean {
-  if (file.tool !== "codex" || pathBasename(from) !== pathBasename(file.path)) {
+  if (
+    file.tool !== "codex" ||
+    !isAbsolute(from) ||
+    !isAbsolute(file.path) ||
+    pathBasename(from) !== pathBasename(file.path)
+  ) {
     return false;
   }
   const origin = codexFolder(from);
@@ -2944,7 +2957,7 @@ function isMovedCodexFile(from: string, file: SourceFile): boolean {
 }
 
 function codexFolder(path: string): { home: string; name: string } | null {
-  const match = /^(.*)[\\/](sessions|archived_sessions)[\\/]/.exec(resolve(path));
+  const match = /^(.*)[\\/](sessions|archived_sessions)[\\/]/.exec(path);
   return match?.[1] == null || match[2] == null ? null : { home: match[1], name: match[2] };
 }
 

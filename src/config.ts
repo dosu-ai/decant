@@ -1,5 +1,5 @@
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 export interface Config {
   dbPath: string;
@@ -50,7 +50,7 @@ export function resolveConfig(overrides: ConfigOverrides = {}): Config {
   return {
     dbPath: overrides.dbPath ?? env.DECANT_DB ?? join(home, ".decant", "decant.db"),
     claudeDir: overrides.claudeDir ?? env.DECANT_CLAUDE_DIR ?? join(home, ".claude", "projects"),
-    codexDir: overrides.codexDir ?? env.DECANT_CODEX_DIR ?? join(home, ".codex"),
+    codexDir: resolve(overrides.codexDir ?? env.DECANT_CODEX_DIR ?? join(home, ".codex")),
     geminiDir: overrides.geminiDir ?? env.DECANT_GEMINI_DIR ?? join(home, ".gemini", "tmp"),
     opencodeDir:
       overrides.opencodeDir ??

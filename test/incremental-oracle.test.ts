@@ -990,6 +990,130 @@ describe("incremental ingest matches a fresh ingest: Claude Code", () => {
     ]);
   });
 
+  describe("a reply billed to a forked session changes after the fork", () => {
+    const PARENT = "c2000000-0000-4000-8000-000000000030";
+    const FORK = "c2000000-0000-4000-8000-000000000031";
+    const LATER_FORK = "c2000000-0000-4000-8000-000000000032";
+    const reply = (session: string, id: string, minute: number, overrides: Rec = {}): Rec => {
+      const { copiedFrom, output = 100, model = CLAUDE_MODEL, ...rest } = overrides;
+      const record = cAssistant(session, `a-${session}-${id}-${minute}`, null, at(minute), {
+        requestId: `req_${id}`,
+        messageId: `msg_${id}`,
+        usage: { input_tokens: 1000, output_tokens: output },
+        content: [
+          { type: "thinking", thinking: "ok" },
+          { type: "text", text: "abcd" },
+        ],
+        ...(copiedFrom === undefined ? {} : { extra: { forkedFrom: { sessionId: copiedFrom } } }),
+        ...rest,
+      });
+      return { ...record, message: { ...(record.message as Rec), model } };
+    };
+    const forkWithOneCopiedReply = [
+      write(claudePath(PARENT), [reply(PARENT, "copied", 1)]),
+      write(claudePath(FORK), [
+        reply(FORK, "copied", 1, { copiedFrom: PARENT }),
+        reply(FORK, "own", 2),
+      ]),
+    ];
+
+    test("the larger copy moves the cost to the session it was copied from", () => {
+      const { snapshot } = runDifferentialScenario({
+        name: "claude-fork-replacement-names-its-origin",
+        steps: [
+          {
+            label: "two sessions hold the same reply and the first one pays",
+            mutations: [
+              ...forkWithOneCopiedReply,
+              write(claudePath(LATER_FORK), [reply(LATER_FORK, "own", 2)]),
+            ],
+          },
+          {
+            label: "the paying session repeats the reply as a copy",
+            mutations: [
+              append(claudePath(FORK), [
+                reply(FORK, "own", 3, { copiedFrom: LATER_FORK, output: 150 }),
+              ]),
+            ],
+          },
+        ],
+        queries: [],
+      });
+      expect(snapshot.billed_request.map((r) => [r.request_id, r.session_key])).toEqual([
+        ["msg_copied", `claude_code:${PARENT}`],
+        ["msg_own", `claude_code:${LATER_FORK}`],
+      ]);
+    });
+
+    test("a reply recorded without a model leaves no usage behind when it is replaced", () => {
+      const opus = "claude-opus-4-6";
+      const { snapshot } = runDifferentialScenario({
+        name: "claude-fork-replacement-without-model",
+        steps: [
+          {
+            label: "the fork's own reply has no model",
+            mutations: [
+              write(claudePath(PARENT), [reply(PARENT, "copied", 1)]),
+              write(claudePath(FORK), [
+                reply(FORK, "copied", 1, { copiedFrom: PARENT }),
+                reply(FORK, "own", 2, { model: null }),
+              ]),
+            ],
+          },
+          {
+            label: "later replies make another model the session's main one",
+            mutations: [
+              append(
+                claudePath(FORK),
+                ["t", "u", "v"].map((id, i) => reply(FORK, id, 3 + i, { model: opus })),
+              ),
+            ],
+          },
+          {
+            label: "the reply is replaced",
+            mutations: [
+              append(claudePath(FORK), [reply(FORK, "own", 6, { model: opus, output: 150 })]),
+            ],
+          },
+        ],
+        queries: [],
+      });
+      expect(
+        snapshot.session_model_usage
+          .filter((r) => r.session_key === `claude_code:${FORK}`)
+          .map((r) => [r.model, r.requests]),
+      ).toEqual([[opus, 4]]);
+    });
+
+    test.each([
+      ["no message id", null],
+      ["another message id", "msg_other"],
+    ])(
+      "a longer copied reply with %s leaves other replies' reasoning alone",
+      (_name, messageId) => {
+        runDifferentialScenario({
+          name: `claude-fork-reasoning-${messageId}`,
+          steps: [
+            { label: "fork", mutations: forkWithOneCopiedReply },
+            {
+              label: "the copied reply gains text",
+              mutations: [
+                append(claudePath(FORK), [
+                  reply(FORK, "copied", 3, {
+                    messageId,
+                    output: 1,
+                    content: [{ type: "text", text: "x".repeat(40) }],
+                  }),
+                ]),
+              ],
+            },
+          ],
+          queries: [],
+        });
+      },
+    );
+  });
+
   test("a replaced chunk lowers the context peak when its replacement is smaller or on a sidechain", () => {
     for (const [name, input, extra] of [
       ["smaller", 40, {}],

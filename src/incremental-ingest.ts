@@ -3012,8 +3012,7 @@ export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAtt
     requestId: string;
     usage: TokenUsage;
   }[] = [];
-  const claudeFinalApiIdByReqId = new Map<string, string | null>();
-  const claudeDeltaTouchedRequestIds = new Set<string>();
+  const claudeApiIdByRequestId = new Map<string, string | null>();
   const claudeDeltaTouchedApiIds = new Set<string>();
   let claudeDeltaTurnReasoning = 0;
   let codexStampedOld: { seq: number; usage: TokenUsage; previousUsage: TokenUsage | null } | null =
@@ -3047,25 +3046,23 @@ export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAtt
       if (step.message != null) {
         const apiId = claudeApiMessageId(step.message.raw);
         if (step.requestId != null) {
-          claudeDeltaTouchedRequestIds.add(step.requestId);
+          const pairedApiId = claudeApiIdByRequestId.has(step.requestId)
+            ? claudeApiIdByRequestId.get(step.requestId)
+            : ownGet(state.claudeBilledRuntime, step.requestId)?.apiMessageId;
+          if (pairedApiId !== undefined && pairedApiId !== apiId) {
+            return { kind: "fallback" };
+          }
+          claudeApiIdByRequestId.set(step.requestId, apiId);
         }
         if (apiId != null) {
           claudeDeltaTouchedApiIds.add(apiId);
-        }
-        if (step.message.usage != null && step.requestId != null) {
-          claudeFinalApiIdByReqId.set(step.requestId, apiId);
         }
         newMessages.push(step.message);
       }
     }
     claudeDeltaTurnReasoning = claudeTurnsReasoningSum(st.turns) - prevRecentTurnsReasoning;
     for (const unbilled of claudeUnbilledOld) {
-      const runtime = ownGet(state.claudeBilledRuntime, unbilled.requestId);
-      if (
-        runtime == null ||
-        !claudeFinalApiIdByReqId.has(unbilled.requestId) ||
-        runtime.apiMessageId !== claudeFinalApiIdByReqId.get(unbilled.requestId)
-      ) {
+      if (ownGet(state.claudeBilledRuntime, unbilled.requestId) == null) {
         return { kind: "fallback" };
       }
     }
@@ -3318,7 +3315,6 @@ export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAtt
       const touchedExistingUnbilled =
         unbilledRowsBefore.length > 0 &&
         ([...claudeDeltaTouchedApiIds].some((id) => unbilledReqIdsBefore.has(id)) ||
-          [...claudeDeltaTouchedRequestIds].some((id) => unbilledReqIdsBefore.has(id)) ||
           [...replacedOldPreview].some((mid) => unbilledMsgIdsBefore.has(mid)));
       let estReasoningToWrite = nextSummary.estReasoningTokens;
       if (remainingUnbilledRows.length > 0 && !touchedExistingUnbilled) {
@@ -3337,6 +3333,7 @@ export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAtt
       const modelChanged = (nextSummary.model ?? "") !== (prevSessionSummary.model ?? "");
       let needsModelUsageFallback =
         unbilledChangedExternally ||
+        (claudeUnbilledOld.length > 0 && state.modelUsage.hasUnrecordedModelMessage) ||
         (modelChanged && (state.modelUsage.hasUnrecordedModelMessage || tool === "codex"));
       let needsContextWindowFallback = unbilledChangedExternally;
       let needsEconomicsRebuild = unbilledChangedExternally || !state.economics.valid;

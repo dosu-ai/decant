@@ -1,8 +1,10 @@
 import type { ReactNode } from "react";
 import { canonicalModelId, modelLabel } from "../model-identity.ts";
+import { Popover } from "./common.tsx";
 import { effortDisplayLabel, effortTooltip } from "./effort.ts";
 import { capitalize, formatInt } from "./format.ts";
 import { BrandMark } from "./icons.tsx";
+import { ModelRoutes, modelRouteLines, type RecordedId } from "./model-routes.tsx";
 import { stripMarkupTags } from "./session-title.ts";
 import type { BadgeTone, BrandIconName } from "./types.ts";
 
@@ -115,10 +117,14 @@ export function ToolBadge({ tool }: { tool: string | null | undefined }) {
 
 export function ModelBadge({
   model,
-  recorded = model == null ? [] : [model.trim()],
+  providers = [],
+  recorded = model == null ? [] : [{ model: model.trim(), providers }],
 }: {
   model: string | null | undefined;
-  recorded?: readonly string[];
+  /** The providers the source recorded for `model`. */
+  providers?: readonly string[];
+  /** Every ID a breakdown row counts, in place of `model` alone. */
+  recorded?: readonly RecordedId[];
 }) {
   const label = displayModelLabel(model);
   if (model == null || label == null) {
@@ -128,16 +134,28 @@ export function ModelBadge({
   const tone = brandTone(id);
   const theme = modelTheme(id);
   const icon = theme == null ? modelBrandIcon(id, tone) : null;
-  return (
-    <Badge
-      mono
-      title={recorded.length === 0 ? label : recorded.join(", ")}
-      tone={tone}
-      className={theme == null ? undefined : `model-${theme}`}
-    >
+  const badge = (
+    <Badge mono tone={tone} className={theme == null ? undefined : `model-${theme}`}>
       {icon == null ? null : <BrandMark name={icon} />}
       <span className="model-label">{label}</span>
     </Badge>
+  );
+  if (recorded.length === 0) {
+    return badge;
+  }
+  const lines = modelRouteLines(recorded);
+  return (
+    <Popover content={<ModelRoutes lines={lines} />} label={`Where ${label} ran`}>
+      {(popoverProps) => (
+        <button
+          {...popoverProps}
+          className={`badge-button model-badge${lines.length > 1 ? " has-routes" : ""}`}
+          type="button"
+        >
+          {badge}
+        </button>
+      )}
+    </Popover>
   );
 }
 

@@ -100,7 +100,9 @@ export const TranscriptTurn = memo(function TranscriptTurn({
     >
       <TranscriptIdentityBadge message={message} tool={tool} />
       <div className="turn-meta">
-        {message.model != null ? <ModelBadge model={message.model} /> : null}
+        {message.model != null ? (
+          <ModelBadge model={message.model} providers={message.model_providers} />
+        ) : null}
         {message.timestamp != null ? <span>{relativeTime(message.timestamp)}</span> : null}
         {contextTokens != null ? (
           <ContextChip tokens={contextTokens} windowTokens={windowTokens} />

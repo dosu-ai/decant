@@ -470,6 +470,24 @@ describe("HermesStore", () => {
     }
   });
 
+  test("keeps the billing provider of the session and of each model", () => {
+    const path = fixtureDb(["sample.sql"]);
+    const db = new Database(path);
+    db.exec(`
+      UPDATE sessions SET model = 'gpt-5.4', billing_provider = 'openrouter';
+      DELETE FROM session_model_usage;
+      INSERT INTO session_model_usage (session_id, model, billing_provider)
+        VALUES ('${SAMPLE}', 'gpt-5.4', 'openrouter'), ('${SAMPLE}', 'example-model', 'custom');
+    `);
+    db.close();
+    expect(parseFrom(path, SAMPLE).session.rawMeta).toMatchObject({
+      model_providers: [
+        ["gpt-5.4", "openrouter"],
+        ["example-model", "custom"],
+      ],
+    });
+  });
+
   test("reads per-model usage from a table that lacks later columns", () => {
     const path = join(scratch(), "state.db");
     const db = new Database(path, { create: true });

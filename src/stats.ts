@@ -9,6 +9,7 @@ import {
 import type { Operation } from "./enrich.ts";
 import type { Tool } from "./model.ts";
 import { canonicalModelId } from "./model-identity.ts";
+import { sessionModelProviders, sessionProvidersSql } from "./model-provider.ts";
 import { modelUsageForScope, sessionCostParts, totalCost } from "./model-usage.ts";
 import { compareCodePoints } from "./order.ts";
 import { cachedRead, statementKey } from "./read-cache.ts";
@@ -141,8 +142,18 @@ export interface DimRow {
   reasoning_tokens: number;
   est_reasoning_tokens: number;
   estimated_cost_usd: number;
-  /** The model IDs as recorded, on rows of the model dimension only. */
-  recorded_models?: string[];
+  /** The row's figures by model ID as recorded, on the model dimension only. */
+  recorded_models?: RecordedModel[];
+}
+
+export interface RecordedModel {
+  model: string;
+  /** The providers the sources recorded for the ID. */
+  providers: string[];
+  sessions: number;
+  input_tokens: number;
+  output_tokens: number;
+  estimated_cost_usd: number;
 }
 
 interface DimRowDb extends Omit<DimRow, "key"> {
@@ -227,11 +238,14 @@ function byModel(db: Database, visible: { sql: string; params: string[] }): DimR
     .query(
       `SELECT s.id, s.model, s.is_subagent, s.total_input_tokens, s.total_output_tokens,
               s.total_reasoning_tokens, s.est_reasoning_tokens, s.estimated_cost_usd,
-              ${sessionUsageAvailableSql("s")} AS usage_available
+              ${sessionUsageAvailableSql("s")} AS usage_available, s.tool,
+              ${sessionProvidersSql("s")} AS providers_json
          FROM session s ${whereClause(visible)}`,
     )
     .all(...visible.params) as {
     id: number;
+    tool: string;
+    providers_json: string | null;
     model: string | null;
     is_subagent: number;
     usage_available: number;
@@ -248,25 +262,47 @@ function byModel(db: Database, visible: { sql: string; params: string[] }): DimR
   );
   const pricing = defaultPricing();
   const rows = new Map<string, DimRow>();
-  const rowsByRecorded = new Map<string, DimRow>();
-  const row = (model: string | null): DimRow => {
-    const recorded = model ?? "";
-    const seen = rowsByRecorded.get(recorded);
-    if (seen != null) {
-      return seen;
+  const seen = new Map<string, { row: DimRow; recorded: RecordedModel }>();
+  const entry = (model: string, providers: string[]) => {
+    const id = JSON.stringify([model, ...providers]);
+    const known = seen.get(id);
+    if (known != null) {
+      return known;
     }
-    const key = modelKey(recorded);
-    const target = rows.get(key) ?? emptyModelRow(key);
-    if (recorded !== "") {
-      target.recorded_models?.push(recorded);
+    const key = modelKey(model);
+    const row = rows.get(key) ?? emptyModelRow(key);
+    const recorded = {
+      model,
+      providers,
+      sessions: 0,
+      input_tokens: 0,
+      output_tokens: 0,
+      estimated_cost_usd: 0,
+    };
+    if (model !== "") {
+      row.recorded_models?.push(recorded);
     }
-    rows.set(key, target);
-    rowsByRecorded.set(recorded, target);
-    return target;
+    const added = { row, recorded };
+    rows.set(key, row);
+    seen.set(id, added);
+    return added;
   };
   for (const session of sessions) {
-    const label = row(session.model);
-    label.sessions += session.is_subagent === 0 ? 1 : 0;
+    const providersOf = sessionModelProviders(session);
+    const add = (
+      model: string | null,
+      figures: Partial<Omit<RecordedModel, "model" | "providers">>,
+    ): DimRow => {
+      const { row, recorded } = entry(model ?? "", providersOf(model ?? ""));
+      for (const target of [row, recorded]) {
+        target.sessions += figures.sessions ?? 0;
+        target.input_tokens += figures.input_tokens ?? 0;
+        target.output_tokens += figures.output_tokens ?? 0;
+        target.estimated_cost_usd += figures.estimated_cost_usd ?? 0;
+      }
+      return row;
+    };
+    const label = add(session.model, { sessions: session.is_subagent === 0 ? 1 : 0 });
     label.usage_sessions += session.is_subagent === 0 && session.usage_available === 1 ? 1 : 0;
     label.reasoning_tokens += session.total_reasoning_tokens;
     label.est_reasoning_tokens += session.est_reasoning_tokens;
@@ -280,23 +316,29 @@ function byModel(db: Database, visible: { sql: string; params: string[] }): DimR
     );
     const priced = costs.reduce((sum, cost) => sum + cost, 0);
     for (const [index, part] of served.entries()) {
-      const target = row(part.model);
-      target.input_tokens += part.usage.input;
-      target.output_tokens += part.usage.output;
-      if (priced > 0) {
-        target.estimated_cost_usd += session.estimated_cost_usd * ((costs[index] ?? 0) / priced);
-      }
+      add(part.model, {
+        input_tokens: part.usage.input,
+        output_tokens: part.usage.output,
+        estimated_cost_usd:
+          priced > 0 ? session.estimated_cost_usd * ((costs[index] ?? 0) / priced) : 0,
+      });
     }
     if (served.length === 0) {
-      label.input_tokens += session.total_input_tokens;
-      label.output_tokens += session.total_output_tokens;
+      add(session.model, {
+        input_tokens: session.total_input_tokens,
+        output_tokens: session.total_output_tokens,
+      });
     }
     if (priced <= 0) {
-      label.estimated_cost_usd += session.estimated_cost_usd;
+      add(session.model, { estimated_cost_usd: session.estimated_cost_usd });
     }
   }
   for (const { recorded_models: recorded } of rows.values()) {
-    recorded?.sort();
+    recorded?.sort(
+      (left, right) =>
+        compareCodePoints(left.model, right.model) ||
+        compareCodePoints(left.providers.join(), right.providers.join()),
+    );
   }
   return [...rows.values()].sort(
     (left, right) =>

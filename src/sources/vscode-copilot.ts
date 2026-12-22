@@ -13,6 +13,7 @@ import {
   summarizeReasoningEfforts,
   type TokenUsage,
 } from "../model.ts";
+import { type ModelProvider, modelProviderMeta, noteModelProvider } from "../model-provider.ts";
 import { preview } from "../tools.ts";
 import {
   block,
@@ -166,6 +167,7 @@ export function parseVscodeCopilotSession(
     seq += 1;
   };
 
+  const providers: ModelProvider[] = [];
   for (const request of requests) {
     if (!isObject(request)) {
       continue;
@@ -175,6 +177,7 @@ export function parseVscodeCopilotSession(
     const endTime = responseEndTime(request) ?? requestTime;
     const parts = responseParts(request.response);
     const model = turnModel(request, parts);
+    noteModelProvider(providers, model, vscodeModelVendor(asString(request.modelId)));
     const effort = asString(get(request.modelConfiguration, "reasoningEffort"));
     if (effort != null) {
       efforts.push(effort);
@@ -375,7 +378,10 @@ export function parseVscodeCopilotSession(
     agentId: null,
     agentType: null,
     spawnDepth: null,
-    rawMeta: rawMetaFrom(root, storage, context.workspace ?? null),
+    rawMeta: {
+      ...rawMetaFrom(root, storage, context.workspace ?? null),
+      ...modelProviderMeta(providers),
+    },
     totals,
     estReasoningTokens: 0,
     reasoningSource: "none",
@@ -630,6 +636,10 @@ export function vscodeModelId(identifier: string | null): string | null {
     return identifier.slice(slash + 1);
   }
   return identifier.slice(identifier.lastIndexOf("/") + 1) || identifier;
+}
+
+function vscodeModelVendor(identifier: string | null): string | null {
+  return identifier?.includes("/") ? identifier.slice(0, identifier.indexOf("/")) : null;
 }
 
 /** The model that served a turn. The "auto" model names the model it routed
@@ -947,7 +957,7 @@ function sessionModel(weights: Map<string, { output: number; messages: number }>
   return best?.model ?? null;
 }
 
-function rawMetaFrom(root: JsonObject, storage: Storage, workspace: Json | null): Json {
+function rawMetaFrom(root: JsonObject, storage: Storage, workspace: Json | null): JsonObject {
   const meta: JsonObject = { storage };
   for (const key of [
     "version",

@@ -9,7 +9,34 @@
     "est_reasoning_tokens": 0,
     "estimated_cost_usd": 0.10537500000000001,
     "recorded_models": [
-      "gpt-5.4"
+      {
+        "model": "gpt-5.4",
+        "providers": [],
+        "sessions": 0,
+        "input_tokens": 4000,
+        "output_tokens": 70,
+        "estimated_cost_usd": 0.013050000000000003
+      },
+      {
+        "model": "gpt-5.4",
+        "providers": [
+          "copilot"
+        ],
+        "sessions": 2,
+        "input_tokens": 15500,
+        "output_tokens": 160,
+        "estimated_cost_usd": 0.041150000000000006
+      },
+      {
+        "model": "gpt-5.4",
+        "providers": [
+          "openai"
+        ],
+        "sessions": 5,
+        "input_tokens": 14400,
+        "output_tokens": 995,
+        "estimated_cost_usd": 0.051175
+      }
     ]
   },
   {
@@ -22,8 +49,22 @@
     "est_reasoning_tokens": 494,
     "estimated_cost_usd": 0.13927499999999998,
     "recorded_models": [
-      "anthropic/claude-opus-4-7",
-      "claude-opus-4-7"
+      {
+        "model": "anthropic/claude-opus-4-7",
+        "providers": [],
+        "sessions": 1,
+        "input_tokens": 850,
+        "output_tokens": 162,
+        "estimated_cost_usd": 0.01015
+      },
+      {
+        "model": "claude-opus-4-7",
+        "providers": [],
+        "sessions": 5,
+        "input_tokens": 10920,
+        "output_tokens": 1870,
+        "estimated_cost_usd": 0.129125
+      }
     ]
   },
   {
@@ -36,7 +77,24 @@
     "est_reasoning_tokens": 0,
     "estimated_cost_usd": 0.092325,
     "recorded_models": [
-      "claude-sonnet-4.5"
+      {
+        "model": "claude-sonnet-4.5",
+        "providers": [],
+        "sessions": 1,
+        "input_tokens": 8000,
+        "output_tokens": 155,
+        "estimated_cost_usd": 0.042825
+      },
+      {
+        "model": "claude-sonnet-4.5",
+        "providers": [
+          "copilot"
+        ],
+        "sessions": 1,
+        "input_tokens": 12000,
+        "output_tokens": 900,
+        "estimated_cost_usd": 0.0495
+      }
     ]
   },
   {
@@ -49,7 +107,14 @@
     "est_reasoning_tokens": 0,
     "estimated_cost_usd": 0.0042,
     "recorded_models": [
-      "example-model"
+      {
+        "model": "example-model",
+        "providers": [],
+        "sessions": 2,
+        "input_tokens": 418,
+        "output_tokens": 40,
+        "estimated_cost_usd": 0.0042
+      }
     ]
   },
   {
@@ -62,7 +127,16 @@
     "est_reasoning_tokens": 0,
     "estimated_cost_usd": 0.00016880000000000004,
     "recorded_models": [
-      "glm-5.3-flash"
+      {
+        "model": "glm-5.3-flash",
+        "providers": [
+          "opencode-go"
+        ],
+        "sessions": 2,
+        "input_tokens": 690,
+        "output_tokens": 109,
+        "estimated_cost_usd": 0.00016880000000000004
+      }
     ]
   },
   {
@@ -75,7 +149,14 @@
     "est_reasoning_tokens": 0,
     "estimated_cost_usd": 0.003495,
     "recorded_models": [
-      "claude-haiku-4.5"
+      {
+        "model": "claude-haiku-4.5",
+        "providers": [],
+        "sessions": 1,
+        "input_tokens": 3000,
+        "output_tokens": 49,
+        "estimated_cost_usd": 0.003495
+      }
     ]
   },
   {
@@ -88,7 +169,16 @@
     "est_reasoning_tokens": 0,
     "estimated_cost_usd": 0.02152,
     "recorded_models": [
-      "claude-sonnet-5"
+      {
+        "model": "claude-sonnet-5",
+        "providers": [
+          "anthropic"
+        ],
+        "sessions": 1,
+        "input_tokens": 2200,
+        "output_tokens": 272,
+        "estimated_cost_usd": 0.02152
+      }
     ]
   },
   {
@@ -101,7 +191,16 @@
     "est_reasoning_tokens": 0,
     "estimated_cost_usd": 0.0055,
     "recorded_models": [
-      "anthropic/claude-sonnet-5-5"
+      {
+        "model": "anthropic/claude-sonnet-5-5",
+        "providers": [
+          "openrouter"
+        ],
+        "sessions": 1,
+        "input_tokens": 900,
+        "output_tokens": 240,
+        "estimated_cost_usd": 0.0055
+      }
     ]
   },
   {
@@ -114,7 +213,14 @@
     "est_reasoning_tokens": 0,
     "estimated_cost_usd": 0,
     "recorded_models": [
-      "cursor-test-model"
+      {
+        "model": "cursor-test-model",
+        "providers": [],
+        "sessions": 1,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "estimated_cost_usd": 0
+      }
     ]
   },
   {
@@ -127,7 +233,16 @@
     "est_reasoning_tokens": 0,
     "estimated_cost_usd": 0.0108,
     "recorded_models": [
-      "meta/muse-wonder"
+      {
+        "model": "meta/muse-wonder",
+        "providers": [
+          "openrouter"
+        ],
+        "sessions": 1,
+        "input_tokens": 2200,
+        "output_tokens": 95,
+        "estimated_cost_usd": 0.0108
+      }
     ]
   },
   {
@@ -140,7 +255,16 @@
     "est_reasoning_tokens": 0,
     "estimated_cost_usd": 0.0005939999999999999,
     "recorded_models": [
-      "gpt-5.4-mini"
+      {
+        "model": "gpt-5.4-mini",
+        "providers": [
+          "openrouter"
+        ],
+        "sessions": 0,
+        "input_tokens": 520,
+        "output_tokens": 42,
+        "estimated_cost_usd": 0.0005939999999999999
+      }
     ]
   }
 ]

@@ -35,6 +35,9 @@
     "dosu_mcp_direct_calls": 0,
     "dosu_mcp_tree_calls": 0,
     "cost_source": "decant",
+    "model_providers": [
+      "anthropic"
+    ],
     "reasoning_effort_levels": [
       "medium"
     ]
@@ -75,6 +78,9 @@
     "dosu_mcp_direct_calls": 0,
     "dosu_mcp_tree_calls": 0,
     "cost_source": "decant",
+    "model_providers": [
+      "openai"
+    ],
     "reasoning_effort_levels": [
       "medium",
       "high"
@@ -116,6 +122,9 @@
     "dosu_mcp_direct_calls": 1,
     "dosu_mcp_tree_calls": 1,
     "cost_source": "decant",
+    "model_providers": [
+      "opencode-go"
+    ],
     "reasoning_effort_levels": [
       "max"
     ]
@@ -156,6 +165,9 @@
     "dosu_mcp_direct_calls": 2,
     "dosu_mcp_tree_calls": 2,
     "cost_source": "decant",
+    "model_providers": [
+      "openrouter"
+    ],
     "reasoning_effort_levels": [
       "high"
     ]
@@ -196,6 +208,9 @@
     "dosu_mcp_direct_calls": 0,
     "dosu_mcp_tree_calls": 0,
     "cost_source": "decant",
+    "model_providers": [
+      "openrouter"
+    ],
     "reasoning_effort_levels": []
   },
   {
@@ -234,6 +249,9 @@
     "dosu_mcp_direct_calls": 0,
     "dosu_mcp_tree_calls": 0,
     "cost_source": "decant",
+    "model_providers": [
+      "opencode-go"
+    ],
     "reasoning_effort_levels": [
       "max"
     ]
@@ -274,6 +292,9 @@
     "dosu_mcp_direct_calls": 0,
     "dosu_mcp_tree_calls": 0,
     "cost_source": "decant",
+    "model_providers": [
+      "copilot"
+    ],
     "reasoning_effort_levels": [
       "medium"
     ]
@@ -314,6 +335,9 @@
     "dosu_mcp_direct_calls": 0,
     "dosu_mcp_tree_calls": 0,
     "cost_source": "decant",
+    "model_providers": [
+      "copilot"
+    ],
     "reasoning_effort_levels": [
       "high"
     ]
@@ -354,6 +378,9 @@
     "dosu_mcp_direct_calls": 0,
     "dosu_mcp_tree_calls": 0,
     "cost_source": "decant",
+    "model_providers": [
+      "copilot"
+    ],
     "reasoning_effort_levels": []
   },
   {
@@ -392,6 +419,7 @@
     "dosu_mcp_direct_calls": 0,
     "dosu_mcp_tree_calls": 0,
     "cost_source": "decant",
+    "model_providers": [],
     "reasoning_effort_levels": [
       "high"
     ]
@@ -432,6 +460,7 @@
     "dosu_mcp_direct_calls": 0,
     "dosu_mcp_tree_calls": 0,
     "cost_source": "decant",
+    "model_providers": [],
     "reasoning_effort_levels": []
   },
   {
@@ -470,6 +499,7 @@
     "dosu_mcp_direct_calls": 0,
     "dosu_mcp_tree_calls": 0,
     "cost_source": "decant",
+    "model_providers": [],
     "reasoning_effort_levels": [
       "medium",
       "high"
@@ -511,6 +541,7 @@
     "dosu_mcp_direct_calls": 0,
     "dosu_mcp_tree_calls": 0,
     "cost_source": "decant",
+    "model_providers": [],
     "reasoning_effort_levels": []
   },
   {
@@ -549,6 +580,7 @@
     "dosu_mcp_direct_calls": 0,
     "dosu_mcp_tree_calls": 0,
     "cost_source": "decant",
+    "model_providers": [],
     "reasoning_effort_levels": []
   },
   {
@@ -587,6 +619,7 @@
     "dosu_mcp_direct_calls": 0,
     "dosu_mcp_tree_calls": 0,
     "cost_source": "decant",
+    "model_providers": [],
     "reasoning_effort_levels": []
   },
   {
@@ -625,6 +658,9 @@
     "dosu_mcp_direct_calls": 0,
     "dosu_mcp_tree_calls": 0,
     "cost_source": "decant",
+    "model_providers": [
+      "openai"
+    ],
     "reasoning_effort_levels": [
       "high"
     ]
@@ -665,6 +701,9 @@
     "dosu_mcp_direct_calls": 2,
     "dosu_mcp_tree_calls": 2,
     "cost_source": "decant",
+    "model_providers": [
+      "openai"
+    ],
     "reasoning_effort_levels": [
       "medium"
     ]
@@ -705,6 +744,7 @@
     "dosu_mcp_direct_calls": 0,
     "dosu_mcp_tree_calls": 0,
     "cost_source": "decant",
+    "model_providers": [],
     "reasoning_effort_levels": []
   },
   {
@@ -743,6 +783,7 @@
     "dosu_mcp_direct_calls": 0,
     "dosu_mcp_tree_calls": 0,
     "cost_source": "decant",
+    "model_providers": [],
     "reasoning_effort_levels": []
   },
   {
@@ -781,6 +822,9 @@
     "dosu_mcp_direct_calls": 0,
     "dosu_mcp_tree_calls": 0,
     "cost_source": "decant",
+    "model_providers": [
+      "openai"
+    ],
     "reasoning_effort_levels": [
       "high"
     ]
@@ -821,6 +865,7 @@
     "dosu_mcp_direct_calls": 0,
     "dosu_mcp_tree_calls": 0,
     "cost_source": "decant",
+    "model_providers": [],
     "reasoning_effort_levels": []
   },
   {
@@ -859,6 +904,9 @@
     "dosu_mcp_direct_calls": 0,
     "dosu_mcp_tree_calls": 0,
     "cost_source": "decant",
+    "model_providers": [
+      "openai"
+    ],
     "reasoning_effort_levels": [
       "high"
     ]
@@ -899,6 +947,7 @@
     "dosu_mcp_direct_calls": 0,
     "dosu_mcp_tree_calls": 0,
     "cost_source": "decant",
+    "model_providers": [],
     "reasoning_effort_levels": []
   },
   {
@@ -937,6 +986,7 @@
     "dosu_mcp_direct_calls": 0,
     "dosu_mcp_tree_calls": 0,
     "cost_source": "decant",
+    "model_providers": [],
     "reasoning_effort_levels": []
   }
 ]

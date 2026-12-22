@@ -515,7 +515,7 @@ export const SessionTableRow = memo(function SessionTableRow({
         )}
       </td>
       <td>
-        <ModelBadge model={session.model} />
+        <ModelBadge model={session.model} providers={session.model_providers} />
       </td>
       <td className="col-session-effort">
         <ReasoningBadge

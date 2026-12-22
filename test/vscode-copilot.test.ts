@@ -14,6 +14,7 @@ import { dirname, join } from "node:path";
 import { closeDb, openDb } from "../src/db.ts";
 import { facets, fileRefs } from "../src/enrich.ts";
 import { discover, discoverSourcePaths, type IngestConfig, sync } from "../src/ingest.ts";
+import type { JsonObject } from "../src/json.ts";
 import { listSessions } from "../src/query.ts";
 import {
   mcpBaseName,
@@ -330,6 +331,17 @@ describe("parseVscodeCopilotSession", () => {
       toolInput: { command: "rm -rf /tmp/example" },
     });
     expect(session.messages[2]?.blocks[0]).toMatchObject({ isError: true });
+  });
+
+  test("keeps the vendor VS Code put before the model", () => {
+    const vendorOf = (modelId: string) =>
+      (parseVscodeCopilotSession("case", logWith({ modelId })).session.rawMeta as JsonObject)
+        .model_providers;
+    expect(vendorOf("copilot/claude-sonnet-4.5")).toEqual([["claude-sonnet-4.5", "copilot"]]);
+    expect(vendorOf("example-vendor/group/example-model")).toEqual([
+      ["example-model", "example-vendor"],
+    ]);
+    expect(vendorOf("example-model")).toBeUndefined();
   });
 
   test("keeps a request that never finished, using its last recorded usage", () => {

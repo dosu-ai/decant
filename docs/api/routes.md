@@ -52,7 +52,8 @@ session: `completed`, `abandoned`, `failed`, or `(unclassified)`.
 
 `dim=model` groups every recorded ID of a model into one row, whatever route it
 came through. The row's `key` is the model's ID without the route, and
-`recorded_models` lists the IDs as recorded.
+`recorded_models` splits the row's sessions, tokens, and cost by the ID and the
+providers the sources recorded.
 `GET /api/analytics/model-sparklines` uses the same keys. The `model` parameter
 of `GET /api/sessions` matches the same way: it accepts any recorded ID of the
 model or its name, such as `GPT-5.6 Sol`. A session's own `model` field is
@@ -248,7 +249,9 @@ while Decant still has no rate for its model, so a model that gains a rate
 later reads as `decant` even if a figure was stored earlier.
 Token-economics totals expose the reported share as `reported_cost_usd`.
 `model_provider` is the provider route the model ran through when the source
-records one. `GET /api/config` includes `opencodeDir`, the OpenCode data
+records one. `model_providers`, on sessions and on messages, lists every provider
+recorded for the model, for sources that name one per model (OpenCode, Pi,
+Hermes Agent, and Copilot Chat in VS Code) or per session (Codex). `GET /api/config` includes `opencodeDir`, the OpenCode data
 directory being read, `cursorDir`, the Cursor CLI chats directory,
 `copilotDir`, the GitHub Copilot CLI session-state directory,
 `vscodeCopilotDir`, the VS Code `User` directory read for Copilot Chat,

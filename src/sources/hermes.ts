@@ -15,6 +15,7 @@ import {
   type Role,
   type TokenUsage,
 } from "../model.ts";
+import { type ModelProvider, modelProviderMeta, noteModelProvider } from "../model-provider.ts";
 import { preview } from "../tools.ts";
 import {
   block,
@@ -210,9 +211,15 @@ export function parseHermesSession(
   const isSubagent = isSubagentRun(row);
   const model = row.model ?? usage.dominantModel;
 
+  const providers: ModelProvider[] = [];
+  for (const entry of [row, ...modelUsageRows]) {
+    noteModelProvider(providers, entry.model, entry.billing_provider);
+  }
+
   const rawMeta: JsonObject = {
     session: sessionMeta(row),
     hermesModelUsage: modelUsageRows.map((entry) => ({ ...entry })),
+    ...modelProviderMeta(providers),
   };
   if (usage.modelUsage.length > 0) {
     rawMeta.modelUsage = usage.modelUsage.map((entry) => ({ ...entry }));

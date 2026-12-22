@@ -13,6 +13,7 @@ import {
   summarizeReasoningEfforts,
   type TokenUsage,
 } from "../model.ts";
+import { type ModelProvider, modelProviderMeta, noteModelProvider } from "../model-provider.ts";
 import { preview } from "../tools.ts";
 import {
   isoFromMillis,
@@ -117,6 +118,7 @@ export function parseOpenCodeLegacySession(
   let totals = emptyUsage();
   let sawUsage = false;
   let lastModel: OpenCodeModelRef | null = null;
+  const providers: ModelProvider[] = [];
   let lastUserAgent: string | null = null;
   let firstUserText: string | null = null;
 
@@ -224,6 +226,11 @@ export function parseOpenCodeLegacySession(
       .map((part) => asString(part.data.text) ?? "")
       .filter((value) => value !== "")
       .join("\n\n");
+    noteModelProvider(
+      providers,
+      asString(summary?.info.modelID),
+      asString(summary?.info.providerID),
+    );
     const marker = request?.parts.find((part) => part.data.type === "compaction")?.data;
     const raw: JsonObject = {
       ...(summary?.info ?? {}),
@@ -301,6 +308,7 @@ export function parseOpenCodeLegacySession(
       const variant = asString(entry.info.variant);
       if (modelId != null) {
         lastModel = { providerID: asString(entry.info.providerID), id: modelId, variant };
+        noteModelProvider(providers, modelId, lastModel.providerID);
       }
       if (variant != null && variant !== "default") {
         efforts.push(variant);
@@ -362,6 +370,7 @@ export function parseOpenCodeLegacySession(
     agent: row.agent,
     model: sessionModelJson ?? null,
     model_provider: providerId,
+    ...modelProviderMeta(providers),
     model_variant: model?.variant ?? null,
     cost: row.cost,
     tokens: {

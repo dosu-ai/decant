@@ -10,6 +10,7 @@ import { CONFIRMED_DOSU_SERVER_IDS } from "./dosu.ts";
 import { decodeBlockToolResult, MESSAGE_METADATA_SQL } from "./message-storage.ts";
 import type { CostSource, Tool } from "./model.ts";
 import { canonicalModelId } from "./model-identity.ts";
+import { sessionModelProviders, sessionProvidersSql } from "./model-provider.ts";
 import { costSourceFor } from "./model-usage.ts";
 import { cachedRead, statementKey } from "./read-cache.ts";
 import {
@@ -48,6 +49,8 @@ export interface SessionSummary {
   estimated_cost_usd: number;
   cost_source: CostSource;
   model_provider: string | null;
+  /** Every provider the source recorded for `model`. */
+  model_providers: string[];
   user_state: SessionUserState | null;
   is_user_archived: boolean;
   is_archived: boolean;
@@ -102,6 +105,7 @@ interface SessionSummaryRow
     | "reasoning_effort_levels"
     | "subagents"
     | "cost_source"
+    | "model_providers"
     | "usage_available"
   > {
   is_archived: number;
@@ -110,6 +114,7 @@ interface SessionSummaryRow
   usage_available: number;
   reasoning_effort_levels_json: string | null;
   cost_usage_json: string;
+  providers_json: string | null;
 }
 
 function sessionSummarySelect(subagentVisibility: string): string {
@@ -128,6 +133,7 @@ function sessionSummarySelect(subagentVisibility: string): string {
             FROM session_model_usage u
            WHERE u.session_id = s.id) AS cost_usage_json,
          json_extract(s.raw_meta, '$.model_provider') AS model_provider,
+         ${sessionProvidersSql("s")} AS providers_json,
          ${directSessionUserStateExpression("s")} AS user_state,
          ${sessionIsUserArchivedExpression("s")} AS is_user_archived,
          s.is_archived, s.is_subagent, s.parent_session_id, s.spawn_tool_use_id,
@@ -625,6 +631,8 @@ export interface MessageView {
   role: string;
   timestamp: string | null;
   model: string | null;
+  /** The providers the source recorded for `model` in this session. */
+  model_providers: string[];
   context_tokens: number | null;
   output_tokens: number | null;
   is_sidechain: boolean;
@@ -799,6 +807,7 @@ export function getSession(
     return null;
   }
 
+  const providersOf = sessionModelProviders(summaryRow);
   const messages: MessageView[] = [];
   const messageLimit =
     options.messageLimit != null && options.messageLimit > 0 ? options.messageLimit : null;
@@ -851,6 +860,7 @@ export function getSession(
         role: row.role ?? "unknown",
         timestamp: row.timestamp,
         model: row.model,
+        model_providers: providersOf(row.model ?? ""),
         context_tokens: contextTokensFromUsage(row),
         output_tokens: row.output_tokens,
         is_sidechain: rawMeta.isSidechain,
@@ -1106,11 +1116,17 @@ export function listProjects(db: Database): ProjectSummary[] {
 }
 
 function mapSessionSummary(row: SessionSummaryRow): SessionSummary {
-  const { reasoning_effort_levels_json: levelsJson, cost_usage_json: costUsage, ...summary } = row;
+  const {
+    reasoning_effort_levels_json: levelsJson,
+    cost_usage_json: costUsage,
+    providers_json: _providers,
+    ...summary
+  } = row;
   const usage = JSON.parse(costUsage) as { reported: string[]; other: number };
   return {
     ...summary,
     cost_source: costSourceFor(usage.reported, usage.other),
+    model_providers: sessionModelProviders(row)(row.model ?? ""),
     reasoning_effort_levels: parseReasoningEffortLevels(levelsJson),
     usage_available: row.usage_available !== 0,
     is_user_archived: row.is_user_archived !== 0,

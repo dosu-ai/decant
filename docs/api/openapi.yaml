@@ -791,8 +791,8 @@ paths:
         session that switched models adds to every model it used, and the rows
         still sum to the archive totals. Every recorded ID of one model shares a
         row, whatever route it came through: `key` is the model's ID without the
-        route, and `recorded_models` lists the IDs as recorded. The `repo` dimension groups by
-        repository root, so a worktree's sessions count toward the repository
+        route, and `recorded_models` splits the row by ID and provider as
+        recorded. The `repo` dimension groups by repository root, so a worktree's sessions count toward the repository
         it was created from; sessions without a project use the key `(none)`.
         The `outcome` dimension groups every run by the outcome label of its
         top-level session (`completed`, `abandoned`, `failed`, or
@@ -2135,6 +2135,7 @@ components:
         - estimated_cost_usd
         - cost_source
         - model_provider
+        - model_providers
         - user_state
         - is_user_archived
         - is_archived
@@ -2222,6 +2223,14 @@ components:
             Provider route the session's model ran through, when the source
             records one (OpenCode's providerID, Codex's model_provider); null
             otherwise.
+        model_providers:
+          type: array
+          items:
+            type: string
+          description: >-
+            Every provider the source recorded for the session's model, as
+            recorded. Usually one, two when the session switched provider, and
+            empty when the source records none.
         user_state:
           type: [string, "null"]
           enum: [archived, deleted, null]
@@ -2346,6 +2355,7 @@ components:
         - role
         - timestamp
         - model
+        - model_providers
         - context_tokens
         - output_tokens
         - is_sidechain
@@ -2364,6 +2374,13 @@ components:
           type: [string, "null"]
         model:
           type: [string, "null"]
+        model_providers:
+          type: array
+          items:
+            type: string
+          description: >-
+            The providers the source recorded for this model in this session.
+            Empty when it records none.
         context_tokens:
           type: [integer, "null"]
           minimum: 0
@@ -2738,11 +2755,39 @@ components:
         recorded_models:
           type: array
           items:
+            $ref: "#/components/schemas/RecordedModel"
+          description: >-
+            The row's figures split by model ID and provider, both as the
+            sources recorded them. Present only on rows of the `model`
+            dimension. Sessions with no recorded model add nothing to it.
+      additionalProperties: false
+    RecordedModel:
+      type: object
+      required:
+        [model, providers, sessions, input_tokens, output_tokens, estimated_cost_usd]
+      properties:
+        model:
+          type: string
+        providers:
+          type: array
+          items:
             type: string
           description: >-
-            The model IDs in this row as the sources recorded them, routes and
-            all. Present only on rows of the `model` dimension. Sessions with no
-            recorded model add nothing to it.
+            The providers the sources recorded for this ID. Empty when they
+            record none. A session that used the ID through several providers
+            lists them all, because its usage is not split between them.
+        sessions:
+          type: integer
+          minimum: 0
+        input_tokens:
+          type: integer
+          minimum: 0
+        output_tokens:
+          type: integer
+          minimum: 0
+        estimated_cost_usd:
+          type: number
+          minimum: 0
       additionalProperties: false
     Activity:
       type: object

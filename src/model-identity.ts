@@ -319,8 +319,11 @@ export function modelLabel(recorded: string): string {
 }
 
 /** The name of a breakdown row's model. */
-export function modelRowLabel(row: { key: string; recorded_models?: readonly string[] }): string {
-  return modelLabel(row.recorded_models?.[0] ?? row.key);
+export function modelRowLabel(row: {
+  key: string;
+  recorded_models?: readonly { model: string }[];
+}): string {
+  return modelLabel(row.recorded_models?.[0]?.model ?? row.key);
 }
 
 function asRecorded(recorded: string, id: string): string {

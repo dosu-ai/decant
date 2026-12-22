@@ -500,7 +500,7 @@ export function AnalyticsView({
                 <tr key={row.key}>
                   <td className="model-cell">
                     <ModelBadge
-                      model={row.recorded_models?.[0] ?? row.key}
+                      model={row.recorded_models?.[0]?.model ?? row.key}
                       recorded={row.recorded_models}
                     />
                   </td>

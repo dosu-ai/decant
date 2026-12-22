@@ -637,6 +637,34 @@ describe("Pi ingest", () => {
     closeDb(db);
   });
 
+  test("keeps the provider Pi recorded for each model", () => {
+    const at = (second: number) => `2026-11-03T08:00:0${second}.000Z`;
+    const { session } = parsePiSession(
+      "x",
+      lines(
+        HEADER,
+        {
+          type: "model_change",
+          id: "m1",
+          timestamp: at(1),
+          provider: "openrouter",
+          modelId: "openai/gpt-5.6-sol",
+        },
+        assistant("a1", "m1", at(2), { provider: undefined, model: undefined }),
+        assistant("a2", "a1", at(3), {}),
+        assistant("a3", "a2", at(4), { provider: "example-provider" }),
+        assistant("a4", "a3", at(5), { provider: undefined, model: "example-model" }),
+      ),
+    );
+    expect(session.rawMeta).toMatchObject({
+      model_providers: [
+        ["openai/gpt-5.6-sol", "openrouter"],
+        ["claude-sonnet-5", "anthropic"],
+        ["claude-sonnet-5", "example-provider"],
+      ],
+    });
+  });
+
   test("uses Pi's recorded cost for a model Decant cannot price", () => {
     const dir = freshDir();
     const piDir = join(dir, "pi", "agent", "sessions");

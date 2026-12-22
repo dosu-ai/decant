@@ -14,6 +14,7 @@ import {
   summarizeReasoningEfforts,
   type TokenUsage,
 } from "../model.ts";
+import { type ModelProvider, modelProviderMeta, noteModelProvider } from "../model-provider.ts";
 import { compareCodePoints } from "../order.ts";
 import { preview } from "../tools.ts";
 import type { OpenCodeLegacyMessageRow, OpenCodeLegacyPartRow } from "./opencode-legacy.ts";
@@ -133,6 +134,7 @@ export function parseOpenCodeSession(
   let totals = emptyUsage();
   let sawUsage = false;
   let lastModel: OpenCodeModelRef | null = null;
+  const providers: ModelProvider[] = [];
   let firstUserText: string | null = null;
   let forkRowsSkipped = 0;
   let seq = 0;
@@ -194,6 +196,7 @@ export function parseOpenCodeSession(
       if (model.id != null) {
         lastModel = model;
       }
+      noteModelProvider(providers, model.id, model.providerID);
       if (model.variant != null && model.variant !== "default") {
         efforts.push(model.variant);
       }
@@ -226,6 +229,7 @@ export function parseOpenCodeSession(
       }
     } else if (typ === "compaction") {
       const model = modelRef(data.model);
+      noteModelProvider(providers, model.id, model.providerID);
       const answer = migrated?.compactions.get(message.id);
       if (answer != null) {
         migratedRows += 1;
@@ -315,6 +319,7 @@ export function parseOpenCodeSession(
     agent: row.agent,
     model: parseModelJson(row.model) ?? null,
     model_provider: providerId,
+    ...modelProviderMeta(providers),
     model_variant: model?.variant ?? null,
     cost: row.cost,
     tokens: {

@@ -13,6 +13,7 @@ import {
   summarizeReasoningEfforts,
   type TokenUsage,
 } from "../model.ts";
+import { type ModelProvider, modelProviderMeta, noteModelProvider } from "../model-provider.ts";
 import { preview } from "../tools.ts";
 import {
   block,
@@ -43,10 +44,12 @@ export interface PiStepperState {
   name: string | null;
   firstUserText: string | null;
   currentModel: string | null;
+  currentProvider: string | null;
   startedAt: string | null;
   endedAt: string | null;
   efforts: string[];
   outputByModel: [model: string, output: number][];
+  providers: ModelProvider[];
   totals: TokenUsage;
   reasoningReported: boolean;
   copiedEntries: number;
@@ -72,10 +75,12 @@ export function createPiStepper(fallbackId: string): PiStepperState {
     name: null,
     firstUserText: null,
     currentModel: null,
+    currentProvider: null,
     startedAt: null,
     endedAt: null,
     efforts: [],
     outputByModel: [],
+    providers: [],
     totals: emptyUsage(),
     reasoningReported: false,
     copiedEntries: 0,
@@ -189,6 +194,7 @@ export function stepPiLine(
         }
         case "assistant": {
           const model = asString(message.model) ?? state.currentModel;
+          noteModelProvider(state.providers, model, providerOf(state, model, message.provider));
           const blocks = assistantBlocks(message.content);
           const usage = billed(message.usage);
           if (model != null && usage != null) {
@@ -257,6 +263,7 @@ export function stepPiLine(
     }
     case "model_change": {
       state.currentModel = asString(entry.modelId) ?? state.currentModel;
+      state.currentProvider = asString(entry.provider);
       return {};
     }
     case "thinking_level_change": {
@@ -269,6 +276,7 @@ export function stepPiLine(
       if (usage == null) {
         return {};
       }
+      noteModelProvider(state.providers, model, providerOf(state, model, entry.provider));
       if (model != null) {
         addModelOutput(state.outputByModel, model, usage.output);
       }
@@ -279,6 +287,7 @@ export function stepPiLine(
       // Pi writes the summary with the session's selected model and records
       // usage without naming it.
       const summary = asString(entry.summary) ?? "";
+      noteModelProvider(state.providers, state.currentModel, state.currentProvider);
       return {
         message: makeMessage(
           "system",
@@ -333,7 +342,7 @@ export function piSessionFromState(
     agentId: null,
     agentType: null,
     spawnDepth: null,
-    rawMeta: rawMetaFrom(state.headerRecord, state.copiedEntries),
+    rawMeta: rawMetaFrom(state),
     totals: state.totals,
     estReasoningTokens: 0,
     reasoningSource: state.reasoningReported ? "reported" : "none",
@@ -574,8 +583,16 @@ function heaviestModel(outputByModel: Iterable<[string, number]>): string | null
   return best?.model ?? null;
 }
 
-function rawMetaFrom(header: JsonObject | null, copiedEntries: number): Json {
-  const meta: JsonObject = {};
+function providerOf(
+  state: PiStepperState,
+  model: string | null,
+  recorded: Json | undefined,
+): string | null {
+  return asString(recorded) ?? (model === state.currentModel ? state.currentProvider : null);
+}
+
+function rawMetaFrom({ headerRecord: header, copiedEntries, providers }: PiStepperState): Json {
+  const meta: JsonObject = modelProviderMeta(providers);
   if (header != null) {
     meta.header = header;
   }

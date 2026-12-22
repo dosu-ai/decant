@@ -344,7 +344,10 @@ describe("modelLabel", () => {
     expect(modelLabel("openai/gpt-5.6-latest:nitro")).toBe("gpt-5.6-latest");
     expect(modelLabel("openai/o3-2025-04-16")).toBe("o3");
     expect(
-      modelRowLabel({ key: "gpt-5.6-mything", recorded_models: ["custom/gpt-5.6-myThing"] }),
+      modelRowLabel({
+        key: "gpt-5.6-mything",
+        recorded_models: [{ model: "custom/gpt-5.6-myThing" }],
+      }),
     ).toBe("gpt-5.6-myThing");
     expect(modelRowLabel({ key: "(unknown)", recorded_models: [] })).toBe("(unknown)");
   });

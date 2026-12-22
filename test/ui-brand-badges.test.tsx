@@ -6,7 +6,7 @@ import { TranscriptBlock } from "../src/ui/transcript.tsx";
 import { DosuProvenanceBadge } from "../src/ui/views/sessions.tsx";
 
 describe("model labels", () => {
-  test("shows the model without its route and keeps the recorded ID in the tooltip", () => {
+  test("shows only the model, as a button that opens its route", () => {
     for (const [id, label, theme] of [
       ["gpt-6.3-astra", "GPT-6.3 Astra", "astra"],
       ["OpenAI:GPT-6.3-ASTRA", "GPT-6.3 Astra", "astra"],
@@ -18,7 +18,11 @@ describe("model labels", () => {
       ["gpt-5.6-sol:nitro", "GPT-5.6 Sol", "sol"],
     ] as const) {
       const html = renderToStaticMarkup(<ModelBadge model={id} />);
-      expect(html).toContain(`title="${id}"`);
+      expect(html).toContain('type="button"');
+      expect(html).toContain('aria-haspopup="dialog"');
+      expect(html).toContain('aria-expanded="false"');
+      expect(html.replace(/<[^>]*>/g, "")).toBe(label);
+      expect(html).not.toContain("has-routes");
       expect(html).toContain(`model-${theme}`);
       expect(html).toContain(`<span class="model-label">${label}</span>`);
     }
@@ -31,15 +35,24 @@ describe("model labels", () => {
     expect(displayModelLabel("  ")).toBeNull();
   });
 
-  test("a badge for several recorded IDs lists them all in the tooltip", () => {
-    const html = renderToStaticMarkup(
-      <ModelBadge
-        model="claude-opus-5-6"
-        recorded={["anthropic/claude-opus-5.6", "claude-opus-5-6[1m]"]}
-      />,
+  test("marks a badge only when its model came through more than one route", () => {
+    const badge = (...ids: string[]) =>
+      renderToStaticMarkup(
+        <ModelBadge
+          model="claude-opus-5-6"
+          recorded={ids.map((model) => ({ model, providers: [] }))}
+        />,
+      );
+    expect(badge("claude-opus-5-6", "claude-opus-5-6[1m]")).not.toContain("has-routes");
+    expect(badge("claude-opus-5-6", "openrouter/anthropic/claude-opus-5.6")).toContain(
+      "has-routes",
     );
-    expect(html).toContain('title="anthropic/claude-opus-5.6, claude-opus-5-6[1m]"');
-    expect(html).toContain('<span class="model-label">Claude Opus 5.6</span>');
+  });
+
+  test("a row with no recorded ID has nothing to open", () => {
+    const html = renderToStaticMarkup(<ModelBadge model="(unknown)" recorded={[]} />);
+    expect(html).toContain("(unknown)");
+    expect(html).not.toContain("<button");
   });
 
   test("palette highlights still point to the family name after formatting", () => {

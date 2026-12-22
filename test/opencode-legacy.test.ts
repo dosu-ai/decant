@@ -255,6 +255,7 @@ describe("parseOpenCodeLegacySession", () => {
       agent: "build",
       model: { id: "glm-5.3-flash", providerID: "opencode-go", variant: "max" },
       model_provider: "opencode-go",
+      model_providers: [["glm-5.3-flash", "opencode-go"]],
       model_variant: "max",
       cost: 0.0000894,
       tokens: { input: 370, output: 47, reasoning: 10, cache_read: 100, cache_write: 16 },

@@ -1364,14 +1364,22 @@ describe("cost source", () => {
     expect(getSessionSummary(db, decant)).toMatchObject({
       cost_source: "decant",
       model_provider: "example",
+      model_providers: ["example"],
     });
+    expect(
+      getSession(db, decant)?.messages.map((m) => [m.model, m.model_providers]),
+    ).toContainEqual(["glm-5.3-flash", ["example"]]);
     expect(getSessionSummary(db, reported)).toMatchObject({
       cost_source: "reported",
       model_provider: "example",
     });
     expect(getSessionSummary(db, mixed)).toMatchObject({ cost_source: "mixed" });
     const claude = listSessions(db, { tool: "claude_code" })[0];
-    expect(claude).toMatchObject({ cost_source: "decant", model_provider: null });
+    expect(claude).toMatchObject({
+      cost_source: "decant",
+      model_provider: null,
+      model_providers: [],
+    });
     expect(
       Object.fromEntries(
         listSessions(db, { tool: "opencode" }).map((s) => [s.source_session_id, s.cost_source]),

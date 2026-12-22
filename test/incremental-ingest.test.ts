@@ -3169,6 +3169,7 @@ describe("price tiers across an upgrade and an append", () => {
 
   for (const [format, stored, version] of [
     ["usage format 3", 3, undefined],
+    ["usage format 5", 5, undefined],
     ["no usage format, as v0.19.0 wrote it", undefined, 8],
     // A version 9 writer keeps a usage format it does not know about, so the
     // format alone cannot show that its tiers are current.
@@ -3186,7 +3187,9 @@ describe("price tiers across an upgrade and an append", () => {
 
           // Rewrite the archive as the older release left it: the request was
           // recorded at the standard tier in the rows and in the checkpoint.
-          db.exec("UPDATE session_model_usage SET tier = 'standard', format_version = 3");
+          db.query("UPDATE session_model_usage SET tier = 'standard', format_version = ?1").run(
+            stored === 5 ? 5 : 3,
+          );
           const row = db.query("SELECT state_blob FROM ingest_checkpoint").get() as {
             state_blob: Uint8Array;
           };
@@ -3265,14 +3268,15 @@ describe("model rates across an upgrade and an append", () => {
     };
   }
 
-  function leaveAsUsageFormat4(
+  function leaveAsUsageFormat(
+    format: number,
     db: Database,
     old: { cost: number; reported: number | null },
     ingestRevision: number,
   ): void {
     db.query(
-      "UPDATE session_model_usage SET reported_cost_usd = ?1, format_version = 4 WHERE session_id = 1",
-    ).run(old.reported);
+      "UPDATE session_model_usage SET reported_cost_usd = ?1, format_version = ?2 WHERE session_id = 1",
+    ).run(old.reported, format);
     db.query("UPDATE session SET estimated_cost_usd = ?1").run(old.cost);
     db.query("UPDATE ingest_source SET ingest_revision = ?1").run(ingestRevision);
     const row = db.query("SELECT state_blob FROM ingest_checkpoint").get() as {
@@ -3280,7 +3284,7 @@ describe("model rates across an upgrade and an append", () => {
     };
     const state = JSON.parse(new TextDecoder().decode(Bun.zstdDecompressSync(row.state_blob)));
     expect(state.modelUsage.unpricedReportedTotal).toBeNumber();
-    state.modelUsageFormat = 4;
+    state.modelUsageFormat = format;
     state.modelUsage.unpricedReportedTotal = old.reported ?? 0;
     db.query("UPDATE ingest_checkpoint SET state_blob = ?1").run(
       Bun.zstdCompressSync(JSON.stringify(state)),
@@ -3288,17 +3292,21 @@ describe("model rates across an upgrade and an append", () => {
   }
 
   for (const { model, old, costPerTurn } of [
-    // Format 4 billed this ID at GPT-5's rate and dropped the cost Pi recorded.
+    // Formats 4 and 5 billed this ID at GPT-5's rate and dropped the cost Pi recorded.
     { model: "gpt-5.6-latest", old: { cost: 11.25, reported: null }, costPerTurn: 2.5 },
-    // Format 4 had no rate for this route and showed the cost Pi recorded.
+    // Formats 4 and 5 had no rate for this route and showed the cost Pi recorded.
     {
       model: "openrouter/openai/gpt-5.6-sol",
       old: { cost: 2.5, reported: 2.5 },
       costPerTurn: 35,
     },
   ]) {
-    for (const revision of [INGEST_PIPELINE_REVISION - 1, INGEST_PIPELINE_REVISION]) {
-      test(`${model} is repriced on upgrade from ingest revision ${revision} and after appends`, () => {
+    for (const [format, revision] of [
+      [4, INGEST_PIPELINE_REVISION - 1],
+      [5, INGEST_PIPELINE_REVISION - 1],
+      [5, INGEST_PIPELINE_REVISION],
+    ] as const) {
+      test(`${model} is repriced on upgrade from usage format ${format} at ingest revision ${revision} and after appends`, () => {
         const { dir, dbPath, config } = freshCase();
         const file = join(config.piDir ?? "", "--work--", "2026-11-01T10-00-00-000Z_pi-rate.jsonl");
         writeFileSync(file, piSession(model));
@@ -3306,12 +3314,12 @@ describe("model rates across an upgrade and an append", () => {
         const freshDb = openDb(join(dir, "fresh.db"));
         try {
           expect(sync(db, config).ingested).toBe(1);
-          leaveAsUsageFormat4(db, old, revision);
+          leaveAsUsageFormat(format, db, old, revision);
 
           sync(db, config);
           expect(costs(db)).toMatchObject({ session: { estimated_cost_usd: costPerTurn } });
 
-          leaveAsUsageFormat4(db, old, revision);
+          leaveAsUsageFormat(format, db, old, revision);
           appendFileSync(file, piTurn(model, 2));
           expect(sync(db, config).ingested).toBe(1);
           expect(sync(freshDb, config).ingested).toBe(1);
@@ -3331,24 +3339,26 @@ describe("model rates across an upgrade and an append", () => {
       });
     }
 
-    test(`${model} is repriced on upgrade when its source file is gone`, () => {
-      const { dbPath, config } = freshCase();
-      const file = join(config.piDir ?? "", "--work--", "2026-11-01T10-00-00-000Z_pi-rate.jsonl");
-      writeFileSync(file, piSession(model));
-      const db = openDb(dbPath);
-      try {
-        expect(sync(db, config).ingested).toBe(1);
-        leaveAsUsageFormat4(db, old, INGEST_PIPELINE_REVISION - 1);
-        rmSync(file);
-        sync(db, config);
-        expect(costs(db)).toMatchObject({
-          session: { estimated_cost_usd: costPerTurn },
-          usage: [{ model, requests: 1, format_version: MODEL_USAGE_FORMAT_VERSION }],
-        });
-      } finally {
-        closeDb(db);
-      }
-    });
+    for (const format of [4, 5]) {
+      test(`${model} is repriced on upgrade from usage format ${format} when its source file is gone`, () => {
+        const { dbPath, config } = freshCase();
+        const file = join(config.piDir ?? "", "--work--", "2026-11-01T10-00-00-000Z_pi-rate.jsonl");
+        writeFileSync(file, piSession(model));
+        const db = openDb(dbPath);
+        try {
+          expect(sync(db, config).ingested).toBe(1);
+          leaveAsUsageFormat(format, db, old, INGEST_PIPELINE_REVISION - 1);
+          rmSync(file);
+          sync(db, config);
+          expect(costs(db)).toMatchObject({
+            session: { estimated_cost_usd: costPerTurn },
+            usage: [{ model, requests: 1, format_version: MODEL_USAGE_FORMAT_VERSION }],
+          });
+        } finally {
+          closeDb(db);
+        }
+      });
+    }
   }
 });
 
@@ -5766,6 +5776,48 @@ describe("forked Claude sessions with unbilled_request stay incremental", () => 
 
       expect(sync(freshDb, config).ingested).toBe(2);
       assertDatabaseIntegrity(db);
+      expect(captureCanonicalSnapshot(db)).toEqual(captureCanonicalSnapshot(freshDb));
+    } finally {
+      closeDb(db);
+      closeDb(freshDb);
+    }
+  });
+
+  test("two request IDs for one message are appended without a full re-read in the parent and the fork", () => {
+    const { dir, dbPath, config } = freshCase();
+    const reply = (session: string, uuid: string, requestId: string, output: number): string =>
+      `${JSON.stringify({
+        type: "assistant",
+        uuid,
+        requestId,
+        sessionId: session,
+        cwd: "/home/dev/work/app",
+        timestamp: "2026-11-01T10:00:00.000Z",
+        ...(session === "c-fork-dup" ? { forkedFrom: { sessionId: "c-parent-dup" } } : {}),
+        message: {
+          id: "msg_shared",
+          role: "assistant",
+          model: "claude-sonnet-4-6",
+          usage: { input_tokens: 1_000, output_tokens: output },
+          content: [{ type: "text", text: `Answer ${uuid}` }],
+        },
+      })}\n`;
+    const files = ["c-parent-dup", "c-fork-dup"].map((session) => {
+      const file = join(config.claudeDir, "proj", `${session}.jsonl`);
+      writeFileSync(file, reply(session, `${session}-1`, "req_shared", 10));
+      return { session, file };
+    });
+    const db = openDb(dbPath);
+    const freshDb = openDb(join(dir, "fresh.db"));
+    try {
+      expect(sync(db, config).ingested).toBe(2);
+      for (const { session, file } of files) {
+        appendFileSync(file, reply(session, `${session}-2`, "req_shared_again", 20));
+        expect(attemptClaudeIncremental(db, file).kind).toBe("ingested");
+        appendFileSync(file, reply(session, `${session}-3`, "req_shared", 30));
+        expect(attemptClaudeIncremental(db, file).kind).toBe("ingested");
+      }
+      expect(sync(freshDb, config).ingested).toBe(2);
       expect(captureCanonicalSnapshot(db)).toEqual(captureCanonicalSnapshot(freshDb));
     } finally {
       closeDb(db);

@@ -11,6 +11,8 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import * as fc from "fast-check";
+import { contextWindowForSession } from "../src/context-window.ts";
 import { closeDb, openDb } from "../src/db.ts";
 import { sync } from "../src/ingest.ts";
 import { search } from "../src/query.ts";
@@ -77,6 +79,7 @@ interface AssistantChunk {
   messageId?: string;
   usage?: Rec | null;
   content: unknown[];
+  model?: string;
   stop?: string | null;
   extra?: Rec;
 }
@@ -101,7 +104,7 @@ function cAssistant(
     message: {
       ...(chunk.messageId == null ? {} : { id: chunk.messageId }),
       role: "assistant",
-      model: CLAUDE_MODEL,
+      model: chunk.model ?? CLAUDE_MODEL,
       stop_reason: chunk.stop ?? null,
       ...(chunk.usage === null ? {} : { usage: chunk.usage ?? usage(100, 20) }),
       content: chunk.content,
@@ -117,6 +120,125 @@ function usage(input: number, output: number, cacheRead = 0, cacheCreation = 0):
     cache_read_input_tokens: cacheRead,
     cache_creation_input_tokens: cacheCreation,
   };
+}
+
+const forkAction = fc.record({
+  session: fc.nat({ max: 2 }),
+  kind: fc.constantFrom("turn", "turn", "chunk", "chunk", "chunk", "drop", "result"),
+  pick: fc.nat({ max: 20 }),
+  output: fc.integer({ min: 1, max: 900 }),
+  duplicate: fc.boolean(),
+  start: fc.constantFrom("branch", "branch", "fork-session", "empty"),
+});
+
+const forkHistory = fc.array(fc.array(forkAction, { minLength: 1, maxLength: 4 }), {
+  minLength: 3,
+  maxLength: 8,
+});
+
+type ForkAction = typeof forkAction extends fc.Arbitrary<infer Action> ? Action : never;
+
+/** Turns generated actions into files. A session whose first action finds
+ * another transcript may start as a copy of it, the way `/branch` or
+ * `--fork-session` writes one. */
+function forkHistorySteps(history: readonly ForkAction[][]): ScenarioStep[] {
+  const ids = [1, 2, 3].map((n) => `c4000000-0000-4000-8000-00000000000${n}`);
+  const transcripts: Rec[][] = [[], [], []];
+  let clock = 0;
+  const now = (): string => {
+    clock += 1;
+    return at(Math.floor(clock / 60), clock % 60);
+  };
+  const messageIdOf = (record: Rec): unknown => (record.message as Rec | undefined)?.id;
+  const reply = (session: string, action: ForkAction, id: unknown, from: unknown): Rec =>
+    cAssistant(session, `a${clock}`, null, now(), {
+      requestId: `req_${id}${action.duplicate ? "_dup" : ""}`,
+      messageId: String(id),
+      usage: usage(1000, action.output, 300, 100),
+      content: [{ type: "text", text: `Reply ${id}` }],
+      ...(from == null ? {} : { extra: { forkedFrom: from } }),
+    });
+
+  /** Totals that cover every reply and name one-hour writes the replies do not. */
+  const result = (session: string, action: ForkAction): Rec => ({
+    type: "result",
+    subtype: "success",
+    uuid: `r${clock}`,
+    sessionId: session,
+    timestamp: now(),
+    usage: {
+      ...usage(200_000, 200_000, 60_000, 20_000),
+      cache_creation: { ephemeral_1h_input_tokens: action.pick * 1000 },
+    },
+  });
+
+  const startOf = (index: number, action: ForkAction): Rec[] => {
+    const session = ids[index] as string;
+    const source = [1, 2]
+      .map((step) => (index + step) % 3)
+      .find((other) => (transcripts[other] as Rec[]).length > 0);
+    if (source == null || action.start === "empty") {
+      return [];
+    }
+    const history = transcripts[source] as Rec[];
+    const copied = history.slice(0, 1 + (action.pick % history.length));
+    if (action.start === "fork-session") {
+      return [
+        { type: "mode", mode: "default", sessionId: session, timestamp: now() },
+        ...copied.map((record) => ({ ...record, sessionId: session })),
+      ];
+    }
+    return copied.map((record) => ({
+      ...record,
+      sessionId: session,
+      forkedFrom: { sessionId: ids[source], messageUuid: String(record.uuid ?? "u") },
+    }));
+  };
+
+  return history.map((actions, step) => {
+    const mutations: FileMutation[] = [];
+    for (const action of actions) {
+      const index = action.session;
+      const session = ids[index] as string;
+      const existing = transcripts[index] as Rec[];
+      const replies = existing.filter((record) => messageIdOf(record) != null);
+      const target = replies[action.pick % Math.max(1, replies.length)];
+      if (action.kind === "drop" && target != null) {
+        const kept = existing.filter((record) => messageIdOf(record) !== messageIdOf(target));
+        if (kept.length > 0) {
+          transcripts[index] = kept;
+          mutations.push({ op: "rewrite", path: claudePath(session), content: jsonl(kept) });
+          continue;
+        }
+      }
+      const added = existing.length === 0 ? startOf(index, action) : [];
+      if (action.kind === "result") {
+        added.push(result(session, action));
+      } else if (action.kind === "chunk" && target != null) {
+        added.push(reply(session, action, messageIdOf(target), target.forkedFrom));
+      } else {
+        added.push(reply(session, action, `msg_${clock}`, null));
+      }
+      transcripts[index] = [...existing, ...added];
+      mutations.push(
+        existing.length === 0
+          ? write(claudePath(session), added)
+          : append(claudePath(session), added),
+      );
+    }
+    return { label: `step ${step}`, mutations };
+  });
+}
+
+function expectOneBillingSessionPerMessage(snapshot: CanonicalSnapshot): void {
+  const billedIn = new Map<string, Set<unknown>>();
+  for (const row of snapshot.message) {
+    const id = (JSON.parse(String(row.decoded_raw)) as { message?: { id?: string } }).message?.id;
+    if (id != null && row.output_tokens != null) {
+      billedIn.set(id, (billedIn.get(id) ?? new Set()).add(row.session_key));
+    }
+  }
+  expect([...billedIn].filter(([, sessions]) => sessions.size !== 1)).toEqual([]);
 }
 
 function toolResult(id: string, content: string, isError = false): Rec {
@@ -687,6 +809,167 @@ describe("incremental ingest matches a fresh ingest: Claude Code", () => {
     expect(sessionRow(snapshot, `claude_code:${S}`).sidechain_message_count).toBeGreaterThan(0);
   });
 
+  describe("a main transcript whose first records are a sidechain", () => {
+    const S = "c1f10000-0000-4000-8000-000000000016";
+    const T = "c1f20000-0000-4000-8000-000000000017";
+    const model = "claude-haiku-4-5";
+    const opening: Rec[] = [
+      cUser(S, "sc-u1", null, at(1), "Inspect auth", { isSidechain: true }),
+      cAssistant(S, "sc-a1", "sc-u1", at(1, 5), {
+        requestId: "req_side",
+        messageId: "msg_side",
+        model,
+        usage: usage(5_950, 40),
+        content: [{ type: "text", text: "Sidechain notes on auth." }],
+        extra: { isSidechain: true },
+      }),
+      {
+        type: "system",
+        subtype: "compact_boundary",
+        uuid: "sc-c1",
+        sessionId: S,
+        timestamp: at(1, 10),
+        isSidechain: true,
+        content: "Conversation compacted",
+        compactMetadata: { trigger: "auto", preTokens: 250_000 },
+      },
+      cUser(S, "u1", null, at(2), "Audit the auth flow"),
+    ];
+    const reply = (session: string, uuid: string, t: string, id: string, tokens: Rec): Rec =>
+      cAssistant(session, uuid, "u1", t, {
+        requestId: `req_${id}`,
+        messageId: `msg_${id}`,
+        model,
+        usage: tokens,
+        content: [{ type: "text", text: `Reply ${uuid}` }],
+      });
+    const expectStoredWindowMatchesTimeline = (db: Database): undefined => {
+      const stored = db
+        .query<{ id: number } & Rec, []>(
+          `SELECT id, context_window_tokens, peak_context_tokens, turn_count, compaction_count
+             FROM session`,
+        )
+        .all();
+      for (const row of stored) {
+        const timeline = contextWindowForSession(db, row.id);
+        expect(row).toEqual({
+          id: row.id,
+          context_window_tokens: timeline?.window_tokens,
+          peak_context_tokens: timeline?.peak_tokens,
+          turn_count: timeline?.turn_count,
+          compaction_count: timeline?.compactions.length,
+        });
+      }
+    };
+
+    test("keeps the sidechain out of the context window when the peak reply is replaced", () => {
+      const path = claudePath(S);
+      const { snapshot } = runDifferentialScenario({
+        name: "claude-leading-sidechain-replaced-peak",
+        steps: [
+          {
+            label: "sidechain records, then a main reply that sets the peak",
+            mutations: [write(path, [...opening, reply(S, "a6", at(2, 5), "6", usage(6_980, 10))])],
+          },
+          {
+            label: "the reply is replaced with a smaller context",
+            mutations: [append(path, [reply(S, "a6b", at(2, 6), "6", usage(1_593, 50))])],
+            afterSync: expectStoredWindowMatchesTimeline,
+          },
+        ],
+        queries: [],
+      });
+      expect(sessionRow(snapshot, `claude_code:${S}`)).toMatchObject({
+        peak_context_tokens: 1_593,
+        context_window_tokens: 200_000,
+        turn_count: 1,
+        compaction_count: 0,
+      });
+    });
+
+    test("keeps the sidechain out of the context window when another session claims a reply", () => {
+      const { snapshot } = runDifferentialScenario({
+        name: "claude-leading-sidechain-claimed-reply",
+        steps: [
+          {
+            label: "sidechain records, then two main replies",
+            mutations: [
+              write(claudePath(S), [
+                ...opening,
+                reply(S, "a6", at(2, 5), "6", usage(6_980, 10)),
+                reply(S, "a7", at(2, 9), "7", usage(1_593, 10)),
+              ]),
+            ],
+          },
+          {
+            label: "an older session holding the first reply arrives",
+            mutations: [
+              write(claudePath(T), [
+                cUser(T, "u1", null, at(0), "Audit the auth flow"),
+                reply(T, "a6", at(0, 5), "6", usage(6_980, 10)),
+              ]),
+            ],
+            afterSync: expectStoredWindowMatchesTimeline,
+          },
+        ],
+        queries: [],
+      });
+      expect(sessionRow(snapshot, `claude_code:${S}`)).toMatchObject({
+        peak_context_tokens: 1_593,
+        context_window_tokens: 200_000,
+        turn_count: 1,
+        compaction_count: 0,
+      });
+    });
+  });
+
+  test("a subagent file beside its parent keeps its context window after an unflagged record", () => {
+    const S = "c1f30000-0000-4000-8000-000000000018";
+    const path = `${CLAUDE_PROJECT}/agent-alpha.jsonl`;
+    const { snapshot } = runDifferentialScenario({
+      name: "claude-sibling-agent-file",
+      steps: [
+        {
+          label: "the subagent replies",
+          mutations: [
+            write(path, [
+              cUser(S, "u1", null, at(1), "Inspect auth", { isSidechain: true }),
+              cAssistant(S, "a1", "u1", at(1, 5), {
+                requestId: "req_1",
+                messageId: "msg_1",
+                usage: usage(5_950, 40),
+                content: [{ type: "text", text: "Auth is sound." }],
+                extra: { isSidechain: true },
+              }),
+            ]),
+          ],
+        },
+        {
+          label: "a system record without the sidechain flag",
+          mutations: [
+            append(path, [
+              {
+                type: "system",
+                subtype: "informational",
+                uuid: "s1",
+                sessionId: S,
+                timestamp: at(1, 10),
+                content: "Synthetic notice",
+              },
+            ]),
+          ],
+        },
+      ],
+      queries: [],
+    });
+    expect(snapshot.session).toHaveLength(1);
+    expect(snapshot.session[0]).toMatchObject({
+      is_subagent: 1,
+      peak_context_tokens: 5_950,
+      turn_count: 1,
+    });
+  });
+
   test("branched sessions that share request ids, arriving in separate syncs", () => {
     const ORIGINAL = "c2000000-0000-4000-8000-000000000001";
     const FORK = "c2000000-0000-4000-8000-000000000002";
@@ -919,6 +1202,148 @@ describe("incremental ingest matches a fresh ingest: Claude Code", () => {
       snapshot.unbilled_request.filter((r) => r.session_key === `claude_code:${FORK}`).length,
     ).toBe(2);
   });
+
+  test("a streamed chunk that replaces the first of two requests for one message moves the claim to the second", () => {
+    const S = "c2000000-0000-4000-8000-000000000031";
+    const reply = (uuid: string, second: number, requestId: string, output: number): Rec =>
+      cAssistant(S, uuid, null, at(1, second), {
+        requestId,
+        messageId: "msg_1",
+        usage: usage(1000, output),
+        content: [{ type: "text", text: `Reply ${uuid}` }],
+      });
+    const { snapshot } = runDifferentialScenario({
+      name: "claude-two-requests-one-message",
+      steps: [
+        {
+          label: "one message under two request IDs",
+          mutations: [
+            write(claudePath(S), [reply("a1", 1, "req_1", 10), reply("a2", 2, "req_1_dup", 20)]),
+          ],
+        },
+        {
+          label: "the first request grows",
+          mutations: [append(claudePath(S), [reply("a3", 3, "req_1", 30)])],
+        },
+      ],
+      queries: ["Reply"],
+    });
+    expect(snapshot.billed_request.map((r) => [r.request_id, r.message_seq])).toEqual([
+      ["msg_1", 1],
+    ]);
+  });
+
+  test("a parent read after its fork takes back every request the fork copied for one message", () => {
+    const FORK = "c2000000-0000-4000-8000-000000000041";
+    const PARENT = "c2000000-0000-4000-8000-000000000042";
+    const reply = (session: string, uuid: string, requestId: string, output: number): Rec =>
+      cAssistant(session, uuid, null, at(1), {
+        requestId,
+        messageId: "msg_1",
+        usage: usage(1000, output),
+        content: [{ type: "text", text: `Reply ${uuid}` }],
+        extra: session === FORK ? { forkedFrom: { sessionId: PARENT, messageUuid: "a1" } } : {},
+      });
+    const { snapshot } = runDifferentialScenario({
+      name: "claude-fork-two-requests-one-message",
+      steps: [
+        {
+          label: "the fork alone",
+          mutations: [
+            write(claudePath(FORK), [
+              reply(FORK, "f1", "req_1", 10),
+              reply(FORK, "f2", "req_1_dup", 20),
+            ]),
+          ],
+        },
+        {
+          label: "its parent",
+          mutations: [write(claudePath(PARENT), [reply(PARENT, "a1", "req_1", 10)])],
+        },
+      ],
+      queries: ["Reply"],
+    });
+    expect(snapshot.unbilled_request.map((r) => [r.session_key, r.message_seq])).toEqual([
+      [`claude_code:${FORK}`, 0],
+      [`claude_code:${FORK}`, 1],
+    ]);
+    expect(sessionRow(snapshot, `claude_code:${FORK}`)).toMatchObject({
+      total_input_tokens: 0,
+      total_output_tokens: 0,
+      estimated_cost_usd: 0,
+    });
+  });
+
+  for (const kept of ["1", "2"]) {
+    test(`a parent that keeps only shared reply ${kept} returns the other with its one-hour writes`, () => {
+      const FORK = "c2000000-0000-4000-8000-000000000051";
+      const PARENT = "c2000000-0000-4000-8000-000000000052";
+      const reply = (session: string, id: string): Rec =>
+        cAssistant(session, `a${id}`, null, at(1, Number(id)), {
+          requestId: `req_${id}`,
+          messageId: `msg_${id}`,
+          usage: usage(1000, 10, 0, 100),
+          content: [{ type: "text", text: `Reply ${id}` }],
+          extra: session === FORK ? { forkedFrom: { sessionId: PARENT, messageUuid: "a" } } : {},
+        });
+      const total = {
+        type: "result",
+        uuid: "r1",
+        sessionId: FORK,
+        timestamp: at(2),
+        usage: { ...usage(2000, 20, 0, 200), cache_creation: { ephemeral_1h_input_tokens: 100 } },
+      };
+      const { snapshot } = runDifferentialScenario({
+        name: "claude-fork-one-hour-writes",
+        steps: [
+          {
+            label: "the fork with one-hour writes only in its result",
+            mutations: [write(claudePath(FORK), [reply(FORK, "1"), reply(FORK, "2"), total])],
+          },
+          {
+            label: "the parent takes the first reply",
+            mutations: [write(claudePath(PARENT), [reply(PARENT, "1")])],
+          },
+          {
+            label: "the parent takes the second reply",
+            mutations: [append(claudePath(PARENT), [reply(PARENT, "2")])],
+          },
+          {
+            label: "the parent drops one",
+            mutations: [
+              {
+                op: "rewrite",
+                path: claudePath(PARENT),
+                content: jsonl([reply(PARENT, kept)]),
+              },
+            ],
+          },
+        ],
+        queries: ["Reply"],
+      });
+      expect(sessionRow(snapshot, `claude_code:${FORK}`)).toMatchObject({
+        total_cache_creation_tokens: 100,
+        total_cache_creation_1h_tokens: 100,
+      });
+    });
+  }
+
+  test("generated parent and fork histories that repeat messages under two request IDs", () => {
+    fc.assert(
+      fc.property(forkHistory, (history) => {
+        const steps = forkHistorySteps(history);
+        if (steps.length > 0) {
+          const { snapshot } = runDifferentialScenario({
+            name: "claude-generated-forks",
+            steps,
+            queries: ["Reply"],
+          });
+          expectOneBillingSessionPerMessage(snapshot);
+        }
+      }),
+      { numRuns: 30, seed: 34 },
+    );
+  }, 60_000);
 
   test("forked session stays incremental after parent drops all shared requests", () => {
     const PARENT = "c2000000-0000-4000-8000-000000000020";

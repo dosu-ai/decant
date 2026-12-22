@@ -249,12 +249,15 @@ export function contextWindowForSession(
   const session = queryRow<{
     id: number;
     tool: string;
-    is_subagent: number;
+    parsed_as_subagent: number;
     model: string | null;
     explicit_window: number | null;
   }>(
     db,
-    `SELECT id, tool, is_subagent,
+    `SELECT id, tool,
+              CASE WHEN tool = 'claude_code'
+                   THEN COALESCE(json_extract(raw_meta, '$.isSubagent'), is_subagent)
+                   ELSE is_subagent END AS parsed_as_subagent,
               model,
               json_extract(raw_meta, '$.model_context_window') AS explicit_window
        FROM session WHERE id = ?1`,
@@ -295,7 +298,7 @@ export function contextWindowForSession(
     // a child agent, so exclude those from the parent's curve. In a standalone
     // subagent archive those same isSidechain rows are the session's primary
     // thread and must remain visible.
-    if (meta.isSidechain && session.is_subagent === 0) {
+    if (meta.isSidechain && session.parsed_as_subagent === 0) {
       continue;
     }
     if (row.role === "user") {

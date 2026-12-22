@@ -654,7 +654,7 @@ function stringAt(value: Json | undefined, ...keys: string[]): string | null {
 }
 
 function isSubagentPath(path: string | undefined): boolean {
-  return path?.split("/").includes("subagents") === true;
+  return path?.split("/").includes("subagents") === true || agentIdFromPath(path) != null;
 }
 
 function agentIdFromPath(path: string | undefined): string | null {

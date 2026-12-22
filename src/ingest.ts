@@ -734,8 +734,7 @@ export function sync(
     ? discoverConfiguredCandidatePaths(config, candidatePaths)
     : discover(config);
   const namedPaths = new Set(candidatePaths);
-  const needsCodexTitles = files.some((file) => file.tool === "codex");
-  const titles = needsCodexTitles ? codexTitles(config) : new Map<string, string>();
+  const titles = codexTitles(config.codexDir, files);
   const mcpServers = new OpenCodeMcpServerNames({
     globalDir: config.opencodeConfigDir,
     globalFile: config.opencodeConfigPath,
@@ -4809,14 +4808,25 @@ function walk(root: string): string[] {
   return out;
 }
 
-function codexTitles(config: IngestConfig): Map<string, string> {
+function codexTitles(codexDir: string, files: readonly SourceFile[]): Map<string, string> {
   const titles = new Map<string, string>();
-  const path = join(config.codexDir, "session_index.jsonl");
+  const rollouts = files.filter((file) => file.tool === "codex");
+  if (rollouts.length === 0) {
+    return titles;
+  }
+  const homes = rollouts.flatMap((file) => codexFolder(file.path)?.home ?? []);
+  for (const home of new Set([codexDir, ...homes])) {
+    addCodexTitles(join(home, "session_index.jsonl"), titles);
+  }
+  return titles;
+}
+
+function addCodexTitles(path: string, titles: Map<string, string>): void {
   let content: string;
   try {
     content = readFileSync(path, "utf8");
   } catch {
-    return titles;
+    return;
   }
   for (const line of content.split(/\n/)) {
     if (line.trim() === "") {
@@ -4831,7 +4841,6 @@ function codexTitles(config: IngestConfig): Map<string, string> {
       }
     } catch {}
   }
-  return titles;
 }
 
 const INGEST_GC_THRESHOLD_BYTES = 16 * 1024 * 1024;

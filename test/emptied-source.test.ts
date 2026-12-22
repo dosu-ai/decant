@@ -898,6 +898,33 @@ describe("a file whose session ID changes", () => {
       });
     });
 
+    test("keeps its indexed title when its stored path becomes absolute", () => {
+      withArchive((db, roots, dir) => {
+        const home = roots.codexDir;
+        const title = (): unknown => db.query("SELECT title FROM session").get();
+        write(rollout(home), original);
+        write(
+          join(home, "session_index.jsonl"),
+          jsonl([{ id: "sess-codex-1", thread_name: "Synthetic title" }]),
+        );
+        const previous = process.cwd();
+        process.chdir(home);
+        try {
+          sync(db, { ...roots, codexDir: "." });
+        } finally {
+          process.chdir(previous);
+        }
+        expect(title()).toEqual({ title: "Synthetic title" });
+
+        const elsewhere = { ...roots, codexDir: join(dir, "default-codex") };
+        syncPathFrom(db, elsewhere, home, join("sessions", "rollout-sample.jsonl"));
+        expect(title()).toEqual({ title: "Synthetic title" });
+        expect(db.query("SELECT source_path FROM session").all()).toEqual([
+          { source_path: rollout(home) },
+        ]);
+      });
+    });
+
     test("is archived when it is named from inside archived_sessions", () => {
       withArchive((db, roots) => {
         const path = archivedRollout(roots.codexDir);

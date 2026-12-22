@@ -218,14 +218,17 @@ export function parseVscodeCopilotSession(
       text = "";
     };
     const emitAssistant = (timestamp: string | null, usage: TokenUsage | null = null): void => {
+      const answered = blocks.length > 0 || usage != null;
       push(
         "assistant",
-        { requestId, ...(modelId == null ? {} : { modelId }), response: consumed },
+        { requestId, ...(answered && modelId != null ? { modelId } : {}), response: consumed },
         blocks,
         stamp(timestamp),
         { model, usage },
       );
-      noteRouteUsage(routes, { model, provider: vscodeModelVendor(modelId), usage });
+      if (answered) {
+        noteRouteUsage(routes, { model, provider: vscodeModelVendor(modelId), usage });
+      }
       if (model != null) {
         const weight = modelWeights.get(model) ?? { output: 0, messages: 0 };
         weight.output += usage?.output ?? 0;

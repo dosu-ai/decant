@@ -348,6 +348,13 @@ describe("parseVscodeCopilotSession", () => {
     ]);
     expect(routesOf({ modelId: "example-model", response: answer })).toBeUndefined();
     expect(routesOf({ modelId: "openrouter/example-model", isCanceled: true })).toBeUndefined();
+    expect(
+      routesOf({
+        modelId: "copilot/gpt-5.6-sol",
+        isCanceled: true,
+        response: [{ kind: "mcpServersStarting", didStartServerIds: [] }],
+      }),
+    ).toBeUndefined();
   });
 
   test("keeps a request that never finished, using its last recorded usage", () => {

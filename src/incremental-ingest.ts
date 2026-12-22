@@ -129,7 +129,7 @@ import { classifyTool, previewHeadTail } from "./tools.ts";
 
 export type IncrementalTool = "claude_code" | "codex" | "pi";
 
-const CHECKPOINT_VERSION = 10;
+const CHECKPOINT_VERSION = 11;
 export const ANCHOR_SAMPLE_BYTES = 32_768;
 const CHARS_PER_TOKEN = 4;
 const ACTIVE_GAP_CAP_MS = ACTIVE_GAP_CAP_SECONDS * 1000;

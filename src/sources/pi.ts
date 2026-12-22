@@ -128,8 +128,14 @@ export function stepPiLine(
   const makeMessage = (
     role: Role,
     blocks: NormalizedBlock[],
-    fields: { model?: string | null; usage?: TokenUsage | null; stopReason?: string | null } = {},
+    fields: {
+      model?: string | null;
+      usage?: TokenUsage | null;
+      stopReason?: string | null;
+      provider?: string | null;
+    } = {},
   ): NormalizedMessage => {
+    const provider = recordedProvider(entry) == null ? fields.provider : null;
     const message: NormalizedMessage = {
       seq: state.seq,
       sourceUuid: asString(entry.id),
@@ -139,7 +145,7 @@ export function stepPiLine(
       stopReason: fields.stopReason ?? null,
       timestamp: entryTimestamp(entry),
       usage: fields.usage ?? null,
-      raw: entry,
+      raw: provider == null ? entry : { ...entry, provider },
       blocks,
     };
     state.seq += 1;
@@ -209,8 +215,8 @@ export function stepPiLine(
           const model = asString(message.model) ?? state.currentModel;
           const blocks = assistantBlocks(message.content);
           const usage = billed(message.usage);
+          const provider = providerOf(state, model, message.provider);
           if (!entryIsCopy) {
-            const provider = providerOf(state, model, message.provider);
             noteRoute(model, provider, usage, message.usage);
           }
           if (model != null && usage != null) {
@@ -226,6 +232,7 @@ export function stepPiLine(
               model,
               usage,
               stopReason: asString(message.stopReason),
+              provider,
             }),
           };
         }
@@ -296,11 +303,12 @@ export function stepPiLine(
       if (usage == null) {
         return {};
       }
-      noteRoute(model, providerOf(state, model, entry.provider), usage, entry.usage);
+      const provider = providerOf(state, model, entry.provider);
+      noteRoute(model, provider, usage, entry.usage);
       if (model != null) {
         addModelOutput(state.outputByModel, model, usage.output);
       }
-      return { message: makeMessage("other", [], { model, usage }) };
+      return { message: makeMessage("other", [], { model, usage, provider }) };
     }
     case "compaction":
     case "branch_summary": {
@@ -318,6 +326,7 @@ export function stepPiLine(
           {
             model: state.currentModel,
             usage,
+            provider: state.currentProvider,
           },
         ),
       };
@@ -604,6 +613,10 @@ function heaviestModel(outputByModel: Iterable<[string, number]>): string | null
     }
   }
   return best?.model ?? null;
+}
+
+function recordedProvider(entry: JsonObject): string | null {
+  return asString(get(entry.message, "provider")) ?? asString(entry.provider);
 }
 
 function providerOf(

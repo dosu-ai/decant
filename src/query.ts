@@ -13,6 +13,7 @@ import { canonicalModelId } from "./model-identity.ts";
 import {
   MESSAGE_PROVIDERS_SQL,
   messageProviders,
+  sessionProvider,
   sessionProviders,
   sessionProvidersSql,
 } from "./model-provider.ts";
@@ -111,6 +112,7 @@ interface SessionSummaryRow
     | "reasoning_effort_levels"
     | "subagents"
     | "cost_source"
+    | "model_provider"
     | "model_providers"
     | "usage_available"
   > {
@@ -138,7 +140,6 @@ function sessionSummarySelect(subagentVisibility: string): string {
                    'other', COUNT(*) FILTER (WHERE u.reported_cost_usd IS NULL))
             FROM session_model_usage u
            WHERE u.session_id = s.id) AS cost_usage_json,
-         json_extract(s.raw_meta, '$.model_provider') AS model_provider,
          ${sessionProvidersSql("s")} AS providers_json,
          ${directSessionUserStateExpression("s")} AS user_state,
          ${sessionIsUserArchivedExpression("s")} AS is_user_archived,
@@ -1135,6 +1136,7 @@ function mapSessionSummary(row: SessionSummaryRow): SessionSummary {
   return {
     ...summary,
     cost_source: costSourceFor(usage.reported, usage.other),
+    model_provider: sessionProvider(row),
     model_providers: sessionProviders(row),
     reasoning_effort_levels: parseReasoningEffortLevels(levelsJson),
     usage_available: row.usage_available !== 0,

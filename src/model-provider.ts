@@ -21,6 +21,8 @@ export interface ProviderSession {
 
 const ROUTE_META_KEY = "model_routes";
 const ROUTE_TOOLS: ReadonlySet<string> = new Set(["hermes", "opencode", "pi", "vscode_copilot"]);
+const SESSION_PROVIDER_TOOLS: ReadonlySet<string> = new Set(["codex", "opencode"]);
+const MESSAGE_PROVIDER_TOOLS: ReadonlySet<string> = new Set(["pi", "vscode_copilot"]);
 const USAGE_KEYS = Object.keys(emptyUsage()) as (keyof TokenUsage)[];
 
 export function noteRouteUsage(
@@ -62,7 +64,12 @@ export function sessionProvidersSql(alias: string): string {
                THEN json_extract(${alias}.raw_meta, '$.model_provider', '$.${ROUTE_META_KEY}') END`;
 }
 
-/** Looks up where a session's requests to a model ran, busiest route first. */
+/** The one provider a source named for the whole session. */
+export function sessionProvider(session: ProviderSession): string | null {
+  return recordedRoutes(session).provider;
+}
+
+/** Looks up where a session's requests to a model ran, busiest provider first. */
 export function sessionRoutes(session: ProviderSession): (model: string) => RouteUsage[] {
   const { provider, routes } = recordedRoutes(session);
   return (model) => {
@@ -71,7 +78,12 @@ export function sessionRoutes(session: ProviderSession): (model: string) => Rout
       return [unusedRoute(model, coversModel(session, model) ? provider : null)];
     }
     const billed = own.filter((route) => tokens(route) > 0 || route.reportedCostUsd > 0);
-    return (billed.length > 0 ? billed : own).sort((left, right) => tokens(right) - tokens(left));
+    const served = new Map<string | null, number>();
+    for (const route of own) {
+      served.set(route.provider, (served.get(route.provider) ?? 0) + tokens(route));
+    }
+    const total = ({ provider: name }: RouteUsage) => served.get(name) ?? 0;
+    return (billed.length > 0 ? billed : own).sort((left, right) => total(right) - total(left));
   };
 }
 
@@ -93,8 +105,8 @@ export function messageProviders(
       return null;
     }
     const own = messageProvider(session.tool, recordedJson);
-    if (own?.trim()) {
-      return own;
+    if (own?.trim() || MESSAGE_PROVIDER_TOOLS.has(session.tool)) {
+      return own?.trim() ? own : null;
     }
     const known = new Set(
       routes.filter((route) => route.model === model).map((route) => route.provider),
@@ -141,8 +153,9 @@ function recordedRoutes(session: ProviderSession): {
   routes: RouteUsage[];
 } {
   const [provider, recorded] = JSON.parse(session.providers_json ?? "[]") as Json[];
+  const named = SESSION_PROVIDER_TOOLS.has(session.tool) ? asString(provider) : null;
   return {
-    provider: asString(provider)?.trim() ? asString(provider) : null,
+    provider: named?.trim() ? named : null,
     routes:
       ROUTE_TOOLS.has(session.tool) && Array.isArray(recorded)
         ? recorded.flatMap((route) => readRoute(route, session.model ?? ""))

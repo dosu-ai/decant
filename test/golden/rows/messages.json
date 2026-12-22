@@ -2749,7 +2749,7 @@
     "output_tokens": 200,
     "cache_read_tokens": 0,
     "cache_creation_tokens": 0,
-    "raw": "{\"firstKeptEntryId\":\"a000000f\",\"id\":\"a0000013\",\"parentId\":\"a0000012\",\"summary\":\"The user renamed a greeting and started a farewell file.\",\"timestamp\":\"2026-11-01T10:03:00.000Z\",\"tokensBefore\":9000,\"type\":\"compaction\",\"usage\":{\"cacheRead\":0,\"cacheWrite\":0,\"cost\":{\"cacheRead\":0,\"cacheWrite\":0,\"input\":0,\"output\":0,\"total\":0.0145},\"input\":5000,\"output\":200,\"totalTokens\":5200}}"
+    "raw": "{\"firstKeptEntryId\":\"a000000f\",\"id\":\"a0000013\",\"parentId\":\"a0000012\",\"provider\":\"openai\",\"summary\":\"The user renamed a greeting and started a farewell file.\",\"timestamp\":\"2026-11-01T10:03:00.000Z\",\"tokensBefore\":9000,\"type\":\"compaction\",\"usage\":{\"cacheRead\":0,\"cacheWrite\":0,\"cost\":{\"cacheRead\":0,\"cacheWrite\":0,\"input\":0,\"output\":0,\"total\":0.0145},\"input\":5000,\"output\":200,\"totalTokens\":5200}}"
   },
   {
     "tool": "pi",
@@ -2781,7 +2781,7 @@
     "output_tokens": 100,
     "cache_read_tokens": 0,
     "cache_creation_tokens": 0,
-    "raw": "{\"fromId\":\"a0000015\",\"id\":\"a0000016\",\"parentId\":\"a000000a\",\"summary\":\"Tried adding a farewell file on another branch.\",\"timestamp\":\"2026-11-01T10:04:00.000Z\",\"type\":\"branch_summary\",\"usage\":{\"cacheRead\":0,\"cacheWrite\":0,\"cost\":{\"cacheRead\":0,\"cacheWrite\":0,\"input\":0,\"output\":0,\"total\":0.009},\"input\":3000,\"output\":100,\"totalTokens\":3100}}"
+    "raw": "{\"fromId\":\"a0000015\",\"id\":\"a0000016\",\"parentId\":\"a000000a\",\"provider\":\"openai\",\"summary\":\"Tried adding a farewell file on another branch.\",\"timestamp\":\"2026-11-01T10:04:00.000Z\",\"type\":\"branch_summary\",\"usage\":{\"cacheRead\":0,\"cacheWrite\":0,\"cost\":{\"cacheRead\":0,\"cacheWrite\":0,\"input\":0,\"output\":0,\"total\":0.009},\"input\":3000,\"output\":100,\"totalTokens\":3100}}"
   },
   {
     "tool": "pi",

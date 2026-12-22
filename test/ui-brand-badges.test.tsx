@@ -29,6 +29,13 @@ describe("model labels", () => {
     }
   });
 
+  test("every OpenAI model has the OpenAI logo", () => {
+    for (const id of ["o1", "openai/o4-mini", "o4-mini-deep-research", "davinci-002", "gpt-4.1"]) {
+      expect(renderToStaticMarkup(<ModelBadge model={id} />)).toContain('class="brand-mark"');
+    }
+    expect(renderToStaticMarkup(<ModelBadge model="olmo-3" />)).not.toContain("brand-mark");
+  });
+
   test("keeps variants distinct and strips transcript markup", () => {
     expect(displayModelLabel("gpt-6.3-astra-preview")).toBe("GPT-6.3 Astra Preview");
     expect(displayModelLabel("custom-gpt-6.3-astra")).toBe("custom-gpt-6.3-astra");

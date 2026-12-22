@@ -2378,9 +2378,9 @@ components:
         model_provider:
           type: [string, "null"]
           description: >-
-            The provider that served this message, from its own record. If the
-            record names none, the provider of the whole session when every
-            request to the model used the same one. Null otherwise.
+            The provider the source recorded for this message. A source that
+            names providers per session or per model covers the message when
+            every request to the model used the same one. Null otherwise.
         context_tokens:
           type: [integer, "null"]
           minimum: 0

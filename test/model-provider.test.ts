@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { closeDb, openDb } from "../src/db.ts";
 import { type IngestConfig, sync } from "../src/ingest.ts";
+import { encodeMessageRaw } from "../src/message-storage.ts";
 import { emptyUsage } from "../src/model.ts";
 import {
   messageProviders,
@@ -126,6 +127,88 @@ describe("a session that switches provider", () => {
     closeDb(db);
   });
 
+  const selects = (minute: number, provider: string) => ({
+    type: "model_change",
+    id: `m${minute}`,
+    timestamp: at(minute),
+    provider,
+    modelId: MODEL,
+  });
+
+  test("keeps the selected provider on earlier messages after the selection changes", () => {
+    const { db, file, config } = archive();
+    writeFileSync(file, jsonl(HEADER, selects(1, "a"), answer(2, undefined, 100)));
+    sync(db, config);
+    expect(messages(db)).toEqual(["a"]);
+    appendFileSync(file, jsonl(selects(3, "b"), answer(4, undefined, 300)));
+    sync(db, config);
+    expect(messages(db)).toEqual(["a", "b"]);
+    expect(breakdown(db)).toEqual([
+      ["a", 0, 100, 10],
+      ["b", 1, 300, 30],
+    ]);
+    closeDb(db);
+  });
+
+  test("does not give a copied message the fork's provider", () => {
+    const { db, file, config } = archive();
+    writeFileSync(
+      file,
+      jsonl(
+        { ...HEADER, parentSession: "/decant-fixture/parent.jsonl", timestamp: at(2) },
+        answer(1, undefined, 100),
+        answer(3, "openai", 300),
+      ),
+    );
+    sync(db, config);
+    expect(messages(db)).toEqual([null, "openai"]);
+    closeDb(db);
+  });
+
+  test("ranks a provider by all its requests, across price tiers", () => {
+    const { db, file, config } = archive();
+    const haiku = (minute: number, provider: string, input: number) =>
+      answer(minute, provider, input, { model: "claude-haiku-5-5" });
+    writeFileSync(
+      file,
+      jsonl(HEADER, haiku(1, "x", 90_000), haiku(2, "x", 110_000), haiku(3, "y", 150_000)),
+    );
+    sync(db, config);
+    expect(listSessions(db)[0]?.model_providers).toEqual(["x", "y"]);
+    expect(breakdown(db)?.map(([provider, sessions]) => [provider, sessions])).toEqual([
+      ["x", 1],
+      ["y", 0],
+    ]);
+    closeDb(db);
+  });
+
+  test("an upgrade fills in the providers of messages stored compressed", () => {
+    const { db, file, config } = archive();
+    writeFileSync(file, jsonl(HEADER, answer(1, "a", 100), answer(2, "b", 300)));
+    sync(db, config);
+    const clean = getSession(db, 1);
+    const stored = db.query("SELECT id, raw_meta FROM message").all() as {
+      id: number;
+      raw_meta: string;
+    }[];
+    expect(encodeMessageRaw(JSON.stringify(answer(1, "a", 100))).rawMeta).not.toBeNull();
+    for (const { id, raw_meta: json } of stored) {
+      const older = JSON.parse(json) as { message: { provider?: string } };
+      expect(older.message.provider).toBeDefined();
+      delete older.message.provider;
+      db.query("UPDATE message SET raw_meta = ?2 WHERE id = ?1").run(id, JSON.stringify(older));
+    }
+    db.exec("UPDATE ingest_source SET ingest_revision = ingest_revision - 1");
+    expect(messages(db)).toEqual([null, null]);
+
+    expect(sync(db, config).ingested).toBe(1);
+    expect(getSession(db, 1)).toEqual(clean);
+    appendFileSync(file, jsonl(answer(3, "c", 50)));
+    expect(sync(db, config).failed).toBe(0);
+    expect(messages(db)).toEqual(["a", "b", "c"]);
+    closeDb(db);
+  });
+
   test("keeps recorded costs with the provider that charged them", () => {
     const { db, file, config } = archive();
     const charged = (minute: number, provider: string, total: number) =>
@@ -186,6 +269,14 @@ describe("recorded provider metadata", () => {
     }
   });
 
+  test("reads a session-wide provider only from the sources that record one", () => {
+    for (const tool of ["atif", "claude_code", "pi"]) {
+      expect(sessionProviders(session(tool, "example", null))).toEqual([]);
+      expect(messageProviders(session(tool, "example", null))("a", null)).toBeNull();
+    }
+    expect(sessionProviders(session("codex", "openai", null))).toEqual(["openai"]);
+  });
+
   test("ignores values of the wrong shape", () => {
     for (const bad of [{}, 7, "openai", [null, "a", 7, ["a", "openai"], { model: "a" }]]) {
       expect(sessionProviders(session("pi", { name: "openai" }, bad))).toEqual([]);
@@ -210,6 +301,9 @@ describe("recorded provider metadata", () => {
     expect(getSession(db, 2)?.messages.map((message) => message.model_provider)).toEqual([null]);
     db.exec("UPDATE session SET raw_meta = 'not json' WHERE id = 2");
     expect(breakdown(db)).toEqual([[null, 2, 0, 0]]);
+    db.exec("UPDATE message SET raw = 'not json'");
+    expect(listSessions(db).map((row) => row.model_provider)).toEqual([null, null]);
+    expect(getSession(db, 2)?.messages.map((message) => message.model_provider)).toEqual([null]);
     closeDb(db);
   });
 });

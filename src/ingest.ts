@@ -56,6 +56,7 @@ import {
   encodeBlockToolResult,
   encodeMessageRaw,
   MESSAGE_METADATA_SQL,
+  rawMetadata,
 } from "./message-storage.ts";
 import {
   type IngestIssueCode,
@@ -158,7 +159,7 @@ export interface IngestConfig {
   sourcePaths?: string[];
 }
 
-export const INGEST_PIPELINE_REVISION = 30;
+export const INGEST_PIPELINE_REVISION = 27;
 
 export interface SyncReport {
   repriced?: number;
@@ -3433,9 +3434,11 @@ function writeSession(
           oldMsg.output_tokens !== outTok ||
           oldMsg.cache_read_tokens !== cacheReadTok ||
           oldMsg.cache_creation_tokens !== cacheCreateTok;
-        if (metaChanged || !rawUnchanged) {
+        const rawMeta =
+          rawUnchanged && oldMsg.raw_meta != null ? rawMetadata(message.raw) : oldMsg.raw_meta;
+        if (metaChanged || !rawUnchanged || rawMeta !== oldMsg.raw_meta) {
           const storedRaw = rawUnchanged
-            ? { raw: oldMsg.raw, rawMeta: oldMsg.raw_meta, rawBytes: oldMsg.raw_bytes }
+            ? { raw: oldMsg.raw, rawMeta, rawBytes: oldMsg.raw_bytes }
             : encodeMessageRaw(rawJson, message.raw);
           const changed =
             metaChanged ||

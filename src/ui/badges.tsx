@@ -298,8 +298,7 @@ export function brandTone(model: string | null | undefined): BadgeTone {
     normalized.includes("gpt") ||
     normalized.includes("openai") ||
     normalized.includes("codex") ||
-    normalized.startsWith("o1") ||
-    normalized.startsWith("o3")
+    /(?:^|\/)(?:o\d(?:$|-)|(?:davinci|babbage)-002$)/.test(normalized)
   ) {
     return "openai";
   }

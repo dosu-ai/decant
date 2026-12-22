@@ -550,7 +550,7 @@ describe("stats rollups", () => {
          '{"model_provider":"openai"}'),
         (2, 'codex', 'child', 'gpt-5.6-sol', '2026-05-03T10:00:00.000Z', 1, 20, 2, 2,
          '{"model_provider":"openai"}'),
-        (3, 'pi', 'router', 'gpt-5.6-sol', '2026-05-03T11:00:00.000Z', 0, 30, 3, 3,
+        (3, 'opencode', 'router', 'gpt-5.6-sol', '2026-05-03T11:00:00.000Z', 0, 30, 3, 3,
          '{"model_provider":"openrouter"}'),
         (4, 'claude_code', 'bare', 'gpt-5.6-sol', '2026-05-04T10:00:00.000Z', 0, 40, 4, 4, NULL);
     `);

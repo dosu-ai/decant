@@ -55,7 +55,7 @@ export interface StoredBlockToolResult {
   toolResultBytes: number | null;
 }
 
-function rawMetadata(raw: Json): string {
+export function rawMetadata(raw: Json): string {
   const metadata: Record<string, Json> = {};
   for (const path of METADATA_PATHS) {
     let value: Json | undefined = raw;

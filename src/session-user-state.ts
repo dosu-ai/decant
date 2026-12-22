@@ -1,7 +1,13 @@
 import type { Database } from "bun:sqlite";
 import { releaseBilledRequests } from "./billed-requests.ts";
 import { withImmediateTransaction } from "./db.ts";
-import { bumpEconomicsSeq } from "./sync-state.ts";
+import { requestSearchPurge } from "./search-purge.ts";
+import { deleteSignalsWithoutSource, namesInSignals } from "./signal-names.ts";
+import {
+  bumpEconomicsSeq,
+  bumpSyncStateGeneration,
+  SYNC_STATE_RECOMMENDATIONS_PENDING,
+} from "./sync-state.ts";
 
 export type SessionUserState = "archived" | "deleted";
 export type SessionUserStateUpdate = SessionUserState | "visible";
@@ -243,44 +249,55 @@ function upsertSessionStateIdentities(
 }
 
 function deleteSessionIdentities(db: Database, identities: readonly SessionIdentity[]): void {
-  const ids = JSON.stringify(identities.map((identity) => identity.id));
-  const sourcePaths = JSON.stringify([
-    ...new Set(
-      identities
-        .map((identity) => identity.source_path)
-        .filter((path): path is string => path != null),
-    ),
-  ]);
+  const sessionIds = identities.map((identity) => identity.id);
+  const ids = JSON.stringify(sessionIds);
+  const ownedPaths = db
+    .query("SELECT path FROM ingest_source WHERE session_id IN (SELECT value FROM json_each(?1))")
+    .all(ids) as { path: string }[];
+  const recordedPaths = identities.flatMap(({ source_path }) => source_path ?? []);
+  const signalNames = namesInSignals(db, sessionIds);
   db.query(
     `UPDATE session
      SET parent_session_id = NULL
      WHERE parent_session_id IN (SELECT value FROM json_each(?1))`,
   ).run(ids);
-  releaseBilledRequests(
-    db,
-    identities.map((identity) => identity.id),
-  );
+  releaseBilledRequests(db, sessionIds);
   db.query("DELETE FROM session WHERE id IN (SELECT value FROM json_each(?1))").run(ids);
+  clearUnownedSources(db, [...ownedPaths.map(({ path }) => path), ...recordedPaths]);
+  deleteEmptyProjects(db);
+  deleteSignalsWithoutSource(db, signalNames);
+  bumpSyncStateGeneration(db, SYNC_STATE_RECOMMENDATIONS_PENDING);
+  requestSearchPurge(db);
+}
+
+function clearUnownedSources(db: Database, paths: readonly string[]): void {
+  const unowned = `SELECT value FROM json_each(?1)
+     WHERE NOT EXISTS (
+       SELECT 1 FROM ingest_source owned
+       WHERE owned.path = value AND owned.session_id IS NOT NULL
+     )`;
+  const candidates = JSON.stringify([...new Set(paths)]);
+  db.query(`DELETE FROM ingest_checkpoint WHERE path IN (${unowned})`).run(candidates);
+  db.query(`DELETE FROM ingest_issue WHERE source_path IN (${unowned})`).run(candidates);
   db.query(
     `UPDATE ingest_source
-     SET session_id = NULL,
-         status = 'skipped_deleted',
+     SET status = 'skipped_deleted',
          error = NULL,
          last_ingested_at = datetime('now')
-     WHERE path IN (SELECT value FROM json_each(?1))
+     WHERE path IN (${unowned})`,
+  ).run(candidates);
+}
+
+function deleteEmptyProjects(db: Database): void {
+  const remove = db.query(
+    `DELETE FROM project
+     WHERE NOT EXISTS (SELECT 1 FROM session WHERE session.project_id = project.id)
        AND NOT EXISTS (
-         SELECT 1 FROM session remaining_session
-         WHERE remaining_session.source_path = ingest_source.path
+         SELECT 1 FROM project worktree
+         WHERE worktree.root_path = project.path AND worktree.id != project.id
        )`,
-  ).run(sourcePaths);
-  db.query(
-    `DELETE FROM ingest_issue
-     WHERE source_path IN (SELECT value FROM json_each(?1))
-       AND NOT EXISTS (
-         SELECT 1 FROM session remaining_session
-         WHERE remaining_session.source_path = ingest_issue.source_path
-       )`,
-  ).run(sourcePaths);
+  );
+  while (remove.run().changes > 0) {}
 }
 
 function providerLineageDescendants(

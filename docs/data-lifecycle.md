@@ -629,9 +629,33 @@ skipped by the unchanged-metadata check, so the sessions do not come back. This
 rebuilds sessions from the source logs rather than recovering deleted archive
 pages, and only works while those source files still exist.
 
-Both paths remove the live rows and their full-text index entries. SQLite can
-leave deleted transcript text recoverable in freed pages until `decant db
-vacuum` rewrites the archive.
+Deleting from the CLI or the web UI removes:
+
+- the session's rows, and those of its descendants
+- the saved parser state and the diagnostics of the source files they were read
+  from, unless another archived session now owns the file
+- projects that have no session left
+- recommendations that quote a file, tool, MCP server, model, or project name
+  no remaining session has, including ones you marked as done
+- the deleted words in the full-text index
+
+SQLite marks a deleted row in the full-text index and drops its words only when
+it merges that part of the index. Decant runs the merge as part of the delete,
+in short steps so other reads and writes can continue. `session rm` waits for
+it. The web UI does not, and a running server finishes it in the background. On
+a 1.6 GB test archive with a 700 MB index, the merge took 17 seconds the first
+time and about 7 seconds for each later delete. If it is interrupted, the next
+sync, server start, or `db vacuum` continues it.
+
+These stay, so that a later sync can recognize and skip the session: its source
+log path, its session ID, the IDs of the tool calls that started its subagents,
+and the time you deleted it.
+
+SQLite can leave deleted transcript text recoverable in freed pages until
+`decant db vacuum` rewrites the archive. The command finishes any pending merge,
+rewrites the database file, and empties its `-wal` file. If another process is
+in the middle of a read, the `-wal` file cannot be emptied, and the command
+prints a warning that asks you to run it again.
 `decant db info` reports `freelist_bytes`, and a non-zero value means a vacuum is
 owed. The converse does not hold. Freed pages are reused: the next sync, and any
 read command that syncs first, writes new rows into them. So `freelist_bytes` can
@@ -860,7 +884,8 @@ its file would remove all OpenCode history. Remove an individual session from
 within OpenCode instead. Hermes Agent also keeps every session of a profile in
 one `state.db`; remove a session with Hermes's own session commands.
 
-Removing the rows may leave their text recoverable in freed pages. For a session
+Deleting removes the text from every table and from the full-text index, but
+SQLite may keep it recoverable in freed pages. For a session
 that was sensitive enough to delete, run both commands:
 
 ```sh
@@ -896,6 +921,17 @@ Earlier releases filed a forked Codex subagent under the thread it forked
 from, replacing that thread's session. When a sync re-reads such a fork,
 Decant removes the misfiled row and stores the subagent under its own ID. The
 parent comes back from its own rollout while that file still exists.
+
+Decant 0.19.0 and earlier left some text behind when a session was deleted: the
+saved parser state of its source file, some diagnostics, and its words in the
+full-text index, which `db vacuum` did not remove. Opening an archive with a
+newer release deletes the parser state and diagnostics of files that no longer
+belong to a session. It also deletes projects with no sessions and resets the
+recommendations you have not marked or annotated. The next sync, server start,
+or `db vacuum` then clears the index. This needs no source files and only runs
+on archives that have deleted sessions. A recommendation you marked as done
+before the upgrade can still quote a name from a deleted session. Run `db
+vacuum` once after upgrading to clear the freed pages too.
 
 Subagent parent links are resolved at the end of any sync that wrote or
 tombstoned a session. A sync that finds every source unchanged leaves the

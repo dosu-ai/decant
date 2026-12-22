@@ -25,7 +25,7 @@ import {
   SYNC_STATE_RECOMMENDATIONS_PENDING,
 } from "./sync-state.ts";
 
-export const LATEST_SCHEMA_VERSION = 36;
+export const LATEST_SCHEMA_VERSION = 37;
 
 const logger = getDecantLogger("db");
 let expectedSchemaManifest: SchemaManifest | null = null;
@@ -995,6 +995,27 @@ function migrate(db: Database, current: number): void {
         "INSERT INTO schema_migrations (version, applied_at) VALUES (36, datetime('now'))",
       ).run();
     }
+    if (current < 37) {
+      const clearedColumns: Record<string, string[]> = {
+        session: ["project_id"],
+        session_user_state: ["state"],
+        ingest_source: ["path", "session_id"],
+        ingest_checkpoint: ["path"],
+        ingest_issue: ["source_path"],
+        project: ["id", "path", "root_path"],
+        recommendation: ["kind", "status", "status_source", "note"],
+        sync_state: ["key", "value"],
+      };
+      const canClearDeletedSessions = Object.entries(clearedColumns).every(([table, columns]) =>
+        columns.every((column) => hasColumn(db, table, column)),
+      );
+      if (canClearDeletedSessions) {
+        clearTextOfDeletedSessions(db);
+      }
+      db.query(
+        "INSERT INTO schema_migrations (version, applied_at) VALUES (37, datetime('now'))",
+      ).run();
+    }
     assertSchemaMatchesBaseline(db);
     assertContiguousMigrationHistory(db, LATEST_SCHEMA_VERSION);
     db.exec("COMMIT;");
@@ -1007,6 +1028,37 @@ function migrate(db: Database, current: number): void {
     }
     throw error;
   }
+}
+
+function clearTextOfDeletedSessions(db: Database): void {
+  if (db.query("SELECT 1 FROM session_user_state WHERE state = 'deleted' LIMIT 1").get() == null) {
+    return;
+  }
+  const sourcesWithoutSession = "SELECT path FROM ingest_source WHERE session_id IS NULL";
+  db.exec(`
+    DELETE FROM ingest_checkpoint WHERE path IN (${sourcesWithoutSession});
+    DELETE FROM ingest_issue WHERE source_path IN (${sourcesWithoutSession});
+    DELETE FROM recommendation
+     WHERE kind = 'signal' AND note IS NULL
+       AND ((status = 'open' AND status_source IS NULL)
+         OR (status = 'implemented' AND status_source = 'activity'));
+  `);
+  const deleteEmptyProjects = db.prepare(
+    `DELETE FROM project
+      WHERE NOT EXISTS (SELECT 1 FROM session WHERE session.project_id = project.id)
+        AND NOT EXISTS (SELECT 1 FROM project worktree
+                         WHERE worktree.root_path = project.path AND worktree.id != project.id)`,
+  );
+  try {
+    while (deleteEmptyProjects.run().changes > 0) {}
+  } finally {
+    deleteEmptyProjects.finalize();
+  }
+  db.exec(`
+    INSERT INTO sync_state(key, value)
+    VALUES ('recommendations_pending', '1'), ('search_purge_pending', '1')
+    ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT);
+  `);
 }
 
 function repairClaudeSubagentContextWindows(db: Database): void {

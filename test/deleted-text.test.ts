@@ -1,0 +1,703 @@
+import type { Database } from "bun:sqlite";
+import { afterAll, describe, expect, test } from "bun:test";
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { runCli } from "../src/cli.ts";
+import type { Config } from "../src/config.ts";
+import { closeDb, openDb } from "../src/db.ts";
+import { type IngestConfig, sync } from "../src/ingest.ts";
+import { regenerate } from "../src/recommendations.ts";
+import { purgeDeletedSearchText, searchPurgePending } from "../src/search-purge.ts";
+import { handleRequest, serve } from "../src/server.ts";
+import { setSessionUserState } from "../src/session-user-state.ts";
+import goldenMeta from "./golden/meta.json";
+import { archiveValues, columnsHolding } from "./helpers/archive-scan.ts";
+import { stageFixtures } from "./helpers/stage-fixtures.ts";
+
+const workDir = mkdtempSync(join(tmpdir(), "decant-deleted-text-"));
+afterAll(() => rmSync(workDir, { recursive: true, force: true }));
+
+let caseCount = 0;
+function freshConfig(): Config {
+  caseCount += 1;
+  const root = join(workDir, `case-${caseCount}`);
+  return {
+    dbPath: join(root, "archive.db"),
+    claudeDir: join(root, "claude"),
+    codexDir: join(root, "codex"),
+    geminiDir: join(root, "gemini"),
+    opencodeDir: join(root, "opencode"),
+    cursorDir: join(root, "cursor"),
+    copilotDir: join(root, "copilot"),
+    vscodeCopilotDir: join(root, "vscode"),
+  };
+}
+
+function writeSource(path: string, lines: readonly unknown[]): void {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, toJsonl(lines));
+}
+
+function toJsonl(lines: readonly unknown[]): string {
+  return lines
+    .map((line) => `${typeof line === "string" ? line : JSON.stringify(line)}\n`)
+    .join("");
+}
+
+/**
+ * The search index stores a word without the letters it shares with the word
+ * sorted before it, so each phrase starts differently and is matched by its tail.
+ */
+const DELETED = {
+  prompt: "aqpromptsecret",
+  reply: "breplysecret",
+  toolInput: "cwtoolinputsecret",
+  toolOutput: "dztooloutputsecret",
+  toolName: "eqtoolnamesecret",
+  server: "fkserversecret",
+  file: "gvfilesecret",
+  folder: "hxfoldersecret",
+  badLine: "jbbadlinesecret",
+  pendingCall: "kwpendingcallsecret",
+  childPrompt: "lzchildpromptsecret",
+  childReply: "mqchildreplysecret",
+} as const;
+const KEPT = "nvkeptphrase";
+const tail = (phrase: string): string => phrase.slice(2);
+
+function claudeTurns(
+  sessionId: string,
+  cwd: string,
+  prompt: string,
+  content: readonly unknown[],
+  result: string,
+  extra: Record<string, unknown> = {},
+): unknown[] {
+  const base = { sessionId, cwd, version: "2.1.0", ...extra };
+  const at = (second: number): string =>
+    new Date(Date.now() - 60_000 + second * 1000).toISOString();
+  return [
+    {
+      ...base,
+      type: "user",
+      uuid: `${sessionId}-${prompt}-1`,
+      timestamp: at(0),
+      message: { role: "user", content: prompt },
+    },
+    {
+      ...base,
+      type: "assistant",
+      uuid: `${sessionId}-${prompt}-2`,
+      parentUuid: `${sessionId}-${prompt}-1`,
+      requestId: `req-${prompt}`,
+      timestamp: at(1),
+      message: {
+        id: `msg-${prompt}`,
+        role: "assistant",
+        model: "claude-opus-4-7",
+        usage: { input_tokens: 1000, output_tokens: 200 },
+        content,
+      },
+    },
+    {
+      ...base,
+      type: "user",
+      uuid: `${sessionId}-${prompt}-3`,
+      parentUuid: `${sessionId}-${prompt}-2`,
+      timestamp: at(2),
+      message: {
+        role: "user",
+        content: [{ type: "tool_result", tool_use_id: `call-${prompt}`, content: result }],
+      },
+    },
+  ];
+}
+
+interface Sources {
+  config: Config;
+  deletedPath: string;
+  childPath: string;
+  keptPath: string;
+}
+
+function writeClaudeSources(): Sources {
+  const config = freshConfig();
+  const project = join(config.claudeDir, "project");
+  const deletedPath = join(project, "doomed.jsonl");
+  const childPath = join(project, "doomed", "subagents", "agent-helper.jsonl");
+  const keptPath = join(project, "kept.jsonl");
+  const cwd = `/work/${DELETED.folder}`;
+  const file = `${cwd}/${DELETED.file}.ts`;
+  writeSource(deletedPath, [
+    ...claudeTurns(
+      "doomed",
+      cwd,
+      DELETED.prompt,
+      [
+        { type: "text", text: DELETED.reply },
+        { type: "tool_use", id: "read", name: "Read", input: { file_path: file } },
+        {
+          type: "tool_use",
+          id: `call-${DELETED.prompt}`,
+          name: `mcp__${DELETED.server}__${DELETED.toolName}`,
+          input: { query: DELETED.toolInput },
+        },
+        {
+          type: "tool_use",
+          id: "spawn",
+          name: "Task",
+          input: { prompt: "help", subagent_type: "general" },
+        },
+        { type: "tool_use", id: "waiting", name: "Bash", input: { command: DELETED.pendingCall } },
+      ],
+      DELETED.toolOutput,
+    ),
+    `{"type":"user","broken":"${DELETED.badLine}`,
+  ]);
+  writeSource(
+    childPath,
+    claudeTurns(
+      "doomed",
+      cwd,
+      DELETED.childPrompt,
+      [{ type: "text", text: DELETED.childReply }],
+      "done",
+      { isSidechain: true, agentId: "helper" },
+    ),
+  );
+  writeSource(keptPath, [
+    ...claudeTurns("kept", "/work/kept", KEPT, [{ type: "text", text: KEPT }], KEPT),
+    `{"type":"user","broken":"${KEPT}`,
+  ]);
+  return { config, deletedPath, childPath, keptPath };
+}
+
+function sessionId(db: Database, sourceSessionId: string): number {
+  const row = db
+    .query<{ id: number }, [string]>("SELECT id FROM session WHERE source_session_id = ?1")
+    .get(sourceSessionId);
+  if (row == null) {
+    throw new Error(`no session ${sourceSessionId}`);
+  }
+  return row.id;
+}
+
+function withArchive<T>(config: Config, read: (db: Database) => T): T {
+  const db = openDb(config.dbPath);
+  try {
+    return read(db);
+  } finally {
+    closeDb(db);
+  }
+}
+
+function leftovers(db: Database): Record<string, string[]> {
+  return Object.fromEntries(
+    Object.entries(DELETED)
+      .map(([name, phrase]) => [name, columnsHolding(db, tail(phrase))] as const)
+      .filter(([, columns]) => columns.length > 0),
+  );
+}
+
+function rowsOf(db: Database, id: number): unknown {
+  return {
+    session: db.query("SELECT * FROM session WHERE id = ?1").all(id),
+    messages: db.query("SELECT * FROM message WHERE session_id = ?1").all(id),
+    blocks: db.query("SELECT * FROM block WHERE session_id = ?1").all(id),
+    calls: db.query("SELECT * FROM tool_call WHERE session_id = ?1").all(id),
+    source: db.query("SELECT * FROM ingest_source WHERE session_id = ?1").all(id),
+    checkpoint: db
+      .query(
+        `SELECT * FROM ingest_checkpoint
+          WHERE path IN (SELECT path FROM ingest_source WHERE session_id = ?1)`,
+      )
+      .all(id),
+    issues: db
+      .query(
+        `SELECT * FROM ingest_issue
+          WHERE source_path IN (SELECT path FROM ingest_source WHERE session_id = ?1)`,
+      )
+      .all(id),
+  };
+}
+
+const deleteWith: Record<string, (config: Config, id: number) => Promise<void>> = {
+  CLI: async (config, id) => {
+    const result = await runCli(["--db", config.dbPath, "session", "rm", String(id), "--yes"]);
+    expect(result).toMatchObject({ code: 0, stderr: "" });
+  },
+  "web UI": async (config, id) => {
+    const response = await handleRequest(
+      new Request(`http://127.0.0.1:3000/api/sessions/${id}/state`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ state: "deleted" }),
+      }),
+      config,
+    );
+    expect(response.status).toBe(200);
+  },
+};
+
+describe("deleting a session", () => {
+  for (const [surface, remove] of Object.entries(deleteWith)) {
+    test(`from the ${surface} leaves none of its text in the archive`, async () => {
+      const { config } = writeClaudeSources();
+      const { id, kept } = withArchive(config, (db) => {
+        sync(db, config);
+        const before = leftovers(db);
+        expect(Object.keys(before).sort()).toEqual(Object.keys(DELETED).sort());
+        expect(before.prompt).toContain("ingest_checkpoint.state_blob");
+        expect(before.prompt).toContain("block_fts_data.block");
+        expect(before.badLine).toContain("ingest_issue.raw_line");
+        expect(db.query("SELECT COUNT(*) AS n FROM session").get()).toEqual({ n: 3 });
+        return { id: sessionId(db, "doomed"), kept: rowsOf(db, sessionId(db, "kept")) };
+      });
+
+      await remove(config, id);
+
+      withArchive(config, (db) => {
+        expect(leftovers(db)).toEqual({});
+        expect(searchPurgePending(db)).toBe(false);
+        expect(rowsOf(db, sessionId(db, "kept"))).toEqual(kept);
+        expect(
+          db.query("SELECT COUNT(*) AS n FROM block_fts WHERE block_fts MATCH ?1").get(KEPT),
+        ).toEqual({ n: 2 });
+        db.query("INSERT INTO block_fts(block_fts, rank) VALUES ('integrity-check', 1)").run();
+      });
+    });
+  }
+
+  test("from a running server clears the search index in the background", async () => {
+    const { config } = writeClaudeSources();
+    const id = withArchive(config, (db) => {
+      sync(db, config);
+      return sessionId(db, "doomed");
+    });
+    const server = serve({ config, port: 0 });
+    try {
+      const response = await fetch(new URL(`/api/sessions/${id}/state`, server.url), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ state: "deleted" }),
+      });
+      expect(response.status).toBe(200);
+      const deadline = Date.now() + 10_000;
+      while (withArchive(config, searchPurgePending) && Date.now() < deadline) {
+        await Bun.sleep(25);
+      }
+      expect(withArchive(config, leftovers)).toEqual({});
+    } finally {
+      await server.stop(true);
+    }
+  });
+
+  test("leaves nothing after a source file changes on later syncs", () => {
+    const { config, deletedPath, childPath } = writeClaudeSources();
+    const original = readFileSync(deletedPath, "utf8");
+    const more = toJsonl(
+      claudeTurns(
+        "doomed",
+        "/work/x",
+        `${DELETED.prompt}2`,
+        [{ type: "text", text: DELETED.reply }],
+        DELETED.toolOutput,
+      ),
+    );
+    withArchive(config, (db) => {
+      sync(db, config);
+      setSessionUserState(db, sessionId(db, "doomed"), "deleted");
+      const moved = join(config.claudeDir, "other-project", "doomed.jsonl");
+      const changes: Record<string, () => void> = {
+        unchanged: () => {},
+        grown: () => appendFileSync(deletedPath, more),
+        "grown again": () => appendFileSync(deletedPath, `{"broken":"${DELETED.badLine}\n`),
+        emptied: () => writeFileSync(deletedPath, ""),
+        rewritten: () => writeFileSync(deletedPath, `${original}${more}${original}`),
+        moved: () => {
+          mkdirSync(dirname(moved), { recursive: true });
+          renameSync(deletedPath, moved);
+        },
+        "child grown": () => appendFileSync(childPath, more),
+      };
+      for (const [change, apply] of Object.entries(changes)) {
+        apply();
+        sync(db, config);
+        expect({ change, left: leftovers(db) }).toEqual({ change, left: {} });
+        expect({
+          change,
+          sessions: db.query("SELECT COUNT(*) AS n FROM message").get(),
+        }).toEqual({ change, sessions: { n: 3 } });
+      }
+    });
+  });
+
+  test("skips an unchanged deleted file without reading it", () => {
+    const { config, deletedPath } = writeClaudeSources();
+    withArchive(config, (db) => {
+      sync(db, config);
+      setSessionUserState(db, sessionId(db, "doomed"), "deleted");
+      const source = () =>
+        db.query("SELECT * FROM ingest_source WHERE path = ?1").get(deletedPath) as object;
+      const before = source();
+      expect(before).toMatchObject({ session_id: null, status: "skipped_deleted" });
+      expect(sync(db, config)).toMatchObject({ scanned: 3, ingested: 0, skipped: 3, issues: 0 });
+      expect(source()).toEqual(before);
+    });
+  });
+});
+
+describe("a file two sessions were read from", () => {
+  function shareFile(): { config: Config; path: string; db: Database } {
+    const config = freshConfig();
+    const path = join(config.codexDir, "sessions", "rollout-shared.jsonl");
+    const read = (id: string, phrase: string): void => {
+      writeSource(path, [
+        { type: "session_meta", payload: { id, cwd: "/work/kept" } },
+        { type: "event_msg", payload: { type: "user_message", message: phrase } },
+        `{"type":"user","broken":"${phrase}`,
+      ]);
+    };
+    mkdirSync(dirname(config.dbPath), { recursive: true });
+    const db = openDb(config.dbPath);
+    read("earlier", KEPT);
+    sync(db, config);
+    read("later", DELETED.prompt);
+    sync(db, config);
+    return { config, path, db };
+  }
+
+  test("loses its diagnostics with the session it was last read as", () => {
+    const { config, path, db } = shareFile();
+    const kept = db.query("SELECT * FROM session WHERE id = ?1").get(sessionId(db, "earlier"));
+    expect(columnsHolding(db, tail(DELETED.prompt))).toContain("ingest_issue.raw_line");
+
+    setSessionUserState(db, sessionId(db, "later"), "deleted");
+    purgeDeletedSearchText(db);
+
+    expect(columnsHolding(db, tail(DELETED.prompt))).toEqual([]);
+    expect(db.query("SELECT * FROM session WHERE id = ?1").get(sessionId(db, "earlier"))).toEqual(
+      kept,
+    );
+    expect(db.query("SELECT status FROM ingest_source WHERE path = ?1").get(path)).toEqual({
+      status: "skipped_deleted",
+    });
+    sync(db, config);
+    expect(columnsHolding(db, tail(DELETED.prompt))).toEqual([]);
+    closeDb(db);
+  });
+
+  test("keeps its diagnostics when the other session is deleted", () => {
+    const { db } = shareFile();
+    const later = sessionId(db, "later");
+    const before = rowsOf(db, later);
+
+    setSessionUserState(db, sessionId(db, "earlier"), "deleted");
+    purgeDeletedSearchText(db);
+
+    expect(rowsOf(db, later)).toEqual(before);
+    expect(columnsHolding(db, tail(KEPT))).toEqual([]);
+    closeDb(db);
+  });
+});
+
+describe("recommendations about a deleted session", () => {
+  test("go once nothing left in the archive has the names they quote", () => {
+    const { config } = writeClaudeSources();
+    withArchive(config, (db) => {
+      sync(db, config);
+      const insert = db.prepare(
+        `INSERT INTO recommendation(key, kind, title, detail, status, status_source, note)
+         VALUES (?1, ?2, ?3, '', ?4, ?5, ?6)`,
+      );
+      const add = (
+        key: string,
+        title: string,
+        status = "open",
+        source: string | null = null,
+        note: string | null = null,
+        kind = "signal",
+      ): void => {
+        insert.run(key, kind, title, status, source, note);
+      };
+      const file = `${DELETED.file}.ts`;
+      add("file", `Agents re-read "${file}"`);
+      add("resolved", `Agents re-read "${file}"`, "implemented", "activity");
+      add("marked", `Agents re-read "${file}"`, "implemented", "user", "done");
+      add("tool", `"${DELETED.toolName}" on "${DELETED.server}" fails`);
+      add("project", `Work in the "${DELETED.folder}" repository`);
+      add("shared", 'Agents call "mcp__other__tool" in "kept"');
+      add("model", '40% of spend is on "claude-opus-4-7"', "implemented", "user", "done");
+      add("tip", `Try "${DELETED.folder}"`, "open", null, null, "practice");
+      insert.finalize();
+
+      setSessionUserState(db, sessionId(db, "doomed"), "deleted");
+
+      const left = db
+        .query(
+          "SELECT key FROM recommendation WHERE kind = 'signal' AND key NOT LIKE 'signal:%' ORDER BY key",
+        )
+        .all() as { key: string }[];
+      expect(left.map(({ key }) => key)).toEqual(["model", "shared"]);
+    });
+  });
+});
+
+describe("text an earlier release left behind", () => {
+  function deleteAsVersion36Did(db: Database, sourceSessionId: string): void {
+    const doomed = db
+      .query(
+        "SELECT id, source_path FROM session WHERE source_session_id = ?1 OR parent_session_id = ?2",
+      )
+      .all(sourceSessionId, sessionId(db, sourceSessionId)) as {
+      id: number;
+      source_path: string;
+    }[];
+    for (const { id, source_path } of doomed) {
+      db.query(
+        `INSERT INTO session_user_state(tool, source_session_id, state, updated_at)
+         SELECT tool, source_session_id, 'deleted', datetime('now') FROM session WHERE id = ?1`,
+      ).run(id);
+      db.query("UPDATE session SET parent_session_id = NULL WHERE parent_session_id = ?1").run(id);
+      db.query("DELETE FROM session WHERE id = ?1").run(id);
+      db.query(
+        "UPDATE ingest_source SET session_id = NULL, status = 'skipped_deleted' WHERE path = ?1",
+      ).run(source_path);
+    }
+    db.exec("DELETE FROM schema_migrations WHERE version > 36");
+  }
+
+  function upgradedArchive(): Sources & { kept: unknown } {
+    const sources = writeClaudeSources();
+    const kept = withArchive(sources.config, (db) => {
+      sync(db, sources.config);
+      db.exec(
+        `INSERT INTO recommendation(key, kind, title, status, status_source)
+         VALUES ('signal:old', 'signal', 'Agents re-read "${DELETED.file}.ts"', 'implemented', 'activity')`,
+      );
+      const before = rowsOf(db, sessionId(db, "kept"));
+      deleteAsVersion36Did(db, "doomed");
+      expect(Object.keys(leftovers(db))).toEqual(
+        expect.arrayContaining(["prompt", "badLine", "toolInput", "file", "folder"]),
+      );
+      return before;
+    });
+    rmSync(sources.deletedPath);
+    rmSync(sources.childPath);
+    return { ...sources, kept };
+  }
+
+  test("goes with the first sync after the upgrade, even when the source file is gone", () => {
+    const { config, kept } = upgradedArchive();
+    withArchive(config, (db) => {
+      expect(new Set(Object.values(leftovers(db)).flat())).toEqual(
+        new Set(["block_fts_data.block"]),
+      );
+      sync(db, config);
+      expect(leftovers(db)).toEqual({});
+      expect(rowsOf(db, sessionId(db, "kept"))).toEqual(kept);
+    });
+  });
+
+  test("goes when a server starts without syncing", async () => {
+    const { config } = upgradedArchive();
+    const server = serve({ config, port: 0 });
+    try {
+      const deadline = Date.now() + 10_000;
+      while (withArchive(config, searchPurgePending) && Date.now() < deadline) {
+        await Bun.sleep(25);
+      }
+      expect(withArchive(config, leftovers)).toEqual({});
+    } finally {
+      await server.stop(true);
+    }
+  });
+
+  test("is not looked for in an archive without deletions", () => {
+    const { config } = writeClaudeSources();
+    withArchive(config, (db) => {
+      sync(db, config);
+      db.exec("DELETE FROM schema_migrations WHERE version > 36");
+    });
+    withArchive(config, (db) => {
+      expect(searchPurgePending(db)).toBe(false);
+      expect(db.query("SELECT COUNT(*) AS n FROM ingest_checkpoint").get()).toEqual({ n: 3 });
+    });
+  });
+});
+
+describe("purging the search index", () => {
+  test("stops when cancelled and finishes on the next call", () => {
+    const { config } = writeClaudeSources();
+    withArchive(config, (db) => {
+      sync(db, config);
+      setSessionUserState(db, sessionId(db, "doomed"), "deleted");
+      expect(purgeDeletedSearchText(db, { aborted: true })).toBe(false);
+      expect(searchPurgePending(db)).toBe(true);
+      expect(purgeDeletedSearchText(db)).toBe(true);
+      expect(searchPurgePending(db)).toBe(false);
+      expect(leftovers(db)).toEqual({});
+    });
+  });
+
+  test("finishes when another writer adds sessions between its steps", () => {
+    const { config } = writeClaudeSources();
+    withArchive(config, (db) => {
+      sync(db, config);
+      const kept = sessionId(db, "kept");
+      const message = db
+        .query<{ id: number }, [number]>("SELECT id FROM message WHERE session_id = ?1 LIMIT 1")
+        .get(kept)?.id;
+      const addBlock = db.prepare(
+        `INSERT INTO block(message_id, session_id, ordinal, type, text)
+         VALUES (${message}, ${kept}, ?1, 'text', ?2)`,
+      );
+      const words = (from: number, count: number): string =>
+        Array.from({ length: count }, (_, n) => Bun.hash(`${from + n}`).toString(36)).join(" ");
+      db.transaction(() => {
+        for (let block = 0; block < 400; block += 1) {
+          addBlock.run(100 + block, words(block * 1000, 1000));
+        }
+      })();
+      db.exec("INSERT INTO block_fts(block_fts) VALUES ('optimize')");
+      setSessionUserState(db, sessionId(db, "doomed"), "deleted");
+
+      let steps = 0;
+      purgeDeletedSearchText(db, {
+        get aborted(): boolean {
+          steps += 1;
+          if (steps === 1) {
+            for (let block = 0; block < 3; block += 1) {
+              addBlock.run(1000 + block, words(block, 3));
+            }
+          }
+          return false;
+        },
+      });
+      addBlock.finalize();
+
+      expect(steps).toBeGreaterThan(2);
+      expect(leftovers(db)).toEqual({});
+    });
+  });
+});
+
+describe("db vacuum after a delete", () => {
+  function bytesHolding(config: Config): string[] {
+    return ["", "-wal"].flatMap((suffix) => {
+      const path = `${config.dbPath}${suffix}`;
+      const bytes = existsSync(path) ? readFileSync(path).toString("latin1").toLowerCase() : "";
+      return Object.entries(DELETED)
+        .filter(([, phrase]) => bytes.includes(tail(phrase)))
+        .map(([name]) => `${suffix}:${name}`);
+    });
+  }
+
+  for (const command of ["vacuum", "compact"]) {
+    test(`${command} removes the text from the file and its WAL while a server is open`, async () => {
+      const { config } = writeClaudeSources();
+      const reader = openDb(config.dbPath);
+      try {
+        const id = withArchive(config, (db) => {
+          sync(db, config);
+          return sessionId(db, "doomed");
+        });
+        expect(reader.query("SELECT COUNT(*) AS n FROM session").get()).toEqual({ n: 3 });
+        const db = ["--db", config.dbPath];
+        expect(await runCli([...db, "session", "rm", String(id), "--yes"])).toMatchObject({
+          code: 0,
+        });
+        expect(bytesHolding(config)).not.toEqual([]);
+
+        const result = await runCli([...db, "db", command]);
+
+        expect(result.code).toBe(0);
+        expect(result.stderr).not.toContain("warning:");
+        expect(bytesHolding(config)).toEqual([]);
+      } finally {
+        closeDb(reader);
+      }
+    });
+  }
+
+  test("warns when a reader keeps the old WAL alive", async () => {
+    const { config } = writeClaudeSources();
+    const reader = openDb(config.dbPath);
+    try {
+      withArchive(config, (db) => sync(db, config));
+      reader.exec("BEGIN");
+      reader.query("SELECT COUNT(*) FROM session").get();
+      const result = await runCli(["--db", config.dbPath, "db", "vacuum"]);
+      expect(result.code).toBe(0);
+      expect(result.stderr).toContain("may still hold deleted text");
+    } finally {
+      reader.exec("ROLLBACK");
+      closeDb(reader);
+    }
+  }, 15_000);
+});
+
+test("deleting every session clears the text of every source", () => {
+  const root = join(workDir, "all-sources");
+  const config: IngestConfig = stageFixtures(root, goldenMeta.fixtures);
+  const db = openDb(join(root, "archive.db"));
+  sync(db, config);
+  regenerate(db);
+  const tools = db.query("SELECT DISTINCT tool FROM session ORDER BY tool").all();
+  expect(tools).toHaveLength(10);
+  const sentences = (
+    db
+      .query("SELECT DISTINCT text FROM block WHERE type IN ('text', 'thinking') AND text != ''")
+      .all() as { text: string }[]
+  ).map(({ text }) => text.toLowerCase());
+  expect(sentences.length).toBeGreaterThan(50);
+
+  for (let next = nextSession(db); next != null; next = nextSession(db)) {
+    setSessionUserState(db, next, "deleted");
+  }
+  purgeDeletedSearchText(db);
+
+  const holding = [...archiveValues(db)].filter(({ text }) =>
+    sentences.some((sentence) => sentence.length > 8 && text.includes(sentence)),
+  );
+  expect(holding).toEqual([]);
+  expect(tablesWithRows(db)).toEqual(TABLES_KEPT_AFTER_DELETING_EVERYTHING);
+
+  sync(db, config);
+  expect(tablesWithRows(db)).toEqual(TABLES_KEPT_AFTER_DELETING_EVERYTHING);
+  closeDb(db);
+});
+
+const TABLES_KEPT_AFTER_DELETING_EVERYTHING = [
+  "block_fts_config",
+  "block_fts_data",
+  "ingest_source",
+  "model_pricing",
+  "recommendation",
+  "schema_migrations",
+  "session_user_state",
+  "sqlite_stat1",
+  "sync_state",
+];
+
+function nextSession(db: Database): number | null {
+  return (
+    db.query<{ id: number }, []>("SELECT id FROM session ORDER BY id LIMIT 1").get()?.id ?? null
+  );
+}
+
+function tablesWithRows(db: Database): string[] {
+  return [
+    ...new Set([...archiveValues(db)].map(({ column }) => column.slice(0, column.indexOf(".")))),
+  ].sort();
+}

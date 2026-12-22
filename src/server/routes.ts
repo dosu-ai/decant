@@ -31,6 +31,7 @@ import {
   compileRoutePath,
   type RouteMatcher,
 } from "../route-paths.ts";
+import { purgeDeletedSearchText } from "../search-purge.ts";
 import { DEFAULT_SERVE_PORT } from "../serve-defaults.ts";
 import {
   installService,
@@ -530,6 +531,11 @@ function sessionStateRoute({ config, context, params }: RouteContext, rawBody: u
     context.economics?.invalidate();
     publishServerEvent({ type: "archive_updated", reason: "session_state" });
     if (state === "deleted") {
+      if (context.purgeDeletedText == null) {
+        purgeDeletedSearchText(db);
+      } else {
+        context.purgeDeletedText();
+      }
       return json({ ok: true, id, state });
     }
     const summary = getSessionSummary(db, id);

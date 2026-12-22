@@ -5,6 +5,7 @@ import { ARCHIVE_DIR_MODE, closeDb, openDb, optimizeLongLivedConnection } from "
 import { EconomicsCache, type EconomicsCacheOptions } from "./economics-cache.ts";
 import { exceptionAttributes, logHttpRequest, type StructuredLogger } from "./logging.ts";
 import { UI_ROUTE_PATHS } from "./route-paths.ts";
+import { searchPurgePending } from "./search-purge.ts";
 import { DEFAULT_SERVE_HOST, DEFAULT_SERVE_PORT } from "./serve-defaults.ts";
 import { type Db, ensureDerivedMetadata } from "./server/context.ts";
 import { errorResponse, responseForError, serviceStartingResponse } from "./server/http.ts";
@@ -16,6 +17,7 @@ import {
   storedPlannerStatistics,
 } from "./server/reader-statistics.ts";
 import { handleRequest } from "./server/router.ts";
+import { SearchPurger } from "./server/search-purge.ts";
 import { publishServerEvent } from "./server/sse.ts";
 import {
   applyWatchEvent,
@@ -96,6 +98,17 @@ export function serve(options: ServeOptions): ReturnType<typeof Bun.serve> {
     },
   });
 
+  const searchPurger = new SearchPurger(options.config, {
+    onError: (error) =>
+      options.logger?.warning(
+        "Deleted text is still in the search index. The next sync tries again.",
+        {
+          "event.name": "http.server.search_purge.failed",
+          ...exceptionAttributes(error),
+        },
+      ),
+  });
+
   const ui = createUiFiles(uiBundle);
   const serveUiDocument = async (): Promise<Response> => {
     try {
@@ -159,6 +172,7 @@ export function serve(options: ServeOptions): ReturnType<typeof Bun.serve> {
           boundPort: bunServer.port,
           service: options.service,
           requestShutdown: options.onShutdownRequested,
+          purgeDeletedText: () => searchPurger.request(),
         });
         if (requestLogger != null) {
           logHttpRequest(requestLogger, request, response, performance.now() - startedAt);
@@ -208,6 +222,9 @@ export function serve(options: ServeOptions): ReturnType<typeof Bun.serve> {
     economics.prewarm();
     readPool = new ReadPool({ dbPath: options.config.dbPath, ...options.readPool });
     readPool.prewarm();
+    if (searchPurgePending(db)) {
+      searchPurger.request();
+    }
     if (options.watch != null) {
       const onEvent = options.watch.onEvent;
       watchHandle = startWatch({
@@ -237,6 +254,7 @@ export function serve(options: ServeOptions): ReturnType<typeof Bun.serve> {
     void Promise.allSettled([
       watchHandle?.stop() ?? Promise.resolve(),
       syncCoordinator.close(),
+      searchPurger.close(),
       economics?.settled() ?? Promise.resolve(),
       readPool?.close() ?? Promise.resolve(),
     ])
@@ -261,6 +279,7 @@ export function serve(options: ServeOptions): ReturnType<typeof Bun.serve> {
         readPool?.close() ?? Promise.resolve(),
         watchHandle?.stop() ?? Promise.resolve(),
         syncCoordinator.close(),
+        searchPurger.close(),
         economics?.settled() ?? Promise.resolve(),
       ]);
     } finally {

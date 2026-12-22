@@ -76,6 +76,7 @@ import {
 import { compareCodePoints } from "./order.ts";
 import { regenerate as regenerateRecommendations } from "./recommendations.ts";
 import { resolveProjectRemotes } from "./repo-remote.ts";
+import { purgeDeletedSearchText } from "./search-purge.ts";
 import { inheritDeletedSessionTombstone } from "./session-user-state.ts";
 import { parseAtifDocument } from "./sources/atif.ts";
 import { claudeSidecarMatchesSession, parseClaudeSession } from "./sources/claude.ts";
@@ -1167,9 +1168,21 @@ export function sync(
     if (!targeted && options?.deferDerivedRefresh !== true) {
       initializedSyncConnections.add(db);
     }
+    finishSearchPurge(db, cancel);
   }
 
   return report;
+}
+
+function finishSearchPurge(db: Database, cancel: { aborted: boolean } | undefined): void {
+  try {
+    purgeDeletedSearchText(db, cancel);
+  } catch (error) {
+    logger.warning("Deleted text is still in the search index. The next sync tries again.", {
+      "event.name": "decant.ingest.search_purge_failed",
+      "error.message": error instanceof Error ? error.message : String(error),
+    });
+  }
 }
 
 interface DerivedRefreshFlags {

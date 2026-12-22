@@ -180,6 +180,15 @@ merged segment, and every later merge would read the whole index. After each
 `PRAGMA optimize`, a recorded count under 1,000 rows is replaced with
 1,048,576, the estimate SQLite uses for a table it has never analyzed.
 
+FTS5 keeps a deleted row's words until it merges the segments that hold them,
+and `VACUUM` copies those segments as they are. Each user deletion therefore
+bumps `search_purge_pending` in `sync_state`, and `src/search-purge.ts` merges
+the whole index in short transactions, then records the matching
+`search_purge_cleared`. `session rm`, the end of a sync, and `db vacuum` run it
+directly. After a delete in the web UI, or at startup when a purge is still
+pending, the server runs it in a separate `src/sync-worker.ts` thread that stops
+when the server does.
+
 ## Serve, workers, and caches
 
 `decant serve` binds the HTTP listener before opening the archive. This makes a

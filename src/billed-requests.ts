@@ -4,7 +4,7 @@ import { asInteger, asString, get, isObject } from "./json.ts";
 import { decodeMessageRaw, MESSAGE_METADATA_SQL } from "./message-storage.ts";
 import { emptyUsage, type Json, type TokenUsage } from "./model.ts";
 import { materializeModelUsage, sessionCostParts, totalCost } from "./model-usage.ts";
-import { inferredReasoningTokens } from "./sources/claude.ts";
+import { inferredReasoningTokens, type StoredReply } from "./sources/claude.ts";
 import { queryRow, queryRows, runStatement } from "./sqlite-statements.ts";
 import { materializeSessionEconomics } from "./token-economics.ts";
 
@@ -784,18 +784,27 @@ function subtractFromTotals(db: Database, sessionId: number, removed: TokenUsage
   return true;
 }
 
+export function refreshForkReasoningEstimate(db: Database, sessionId: number): void {
+  const copy = queryRow(db, "SELECT 1 FROM unbilled_request WHERE session_id = ?1 LIMIT 1", [
+    sessionId,
+  ]);
+  if (copy != null && refreshReasoningEstimate(db, sessionId, false)) {
+    refreshDerivedUsage(db, sessionId);
+  }
+}
+
 export function refreshReasoningEstimate(
   db: Database,
   sessionId: number,
   lostTurns: boolean,
-): void {
+): boolean {
   const session = queryRow<{ output: number; estimate: number }>(
     db,
     "SELECT total_output_tokens AS output, est_reasoning_tokens AS estimate FROM session WHERE id = ?1",
     [sessionId],
   );
   if (session == null || (lostTurns && session.estimate === 0)) {
-    return;
+    return false;
   }
   const copied = new Set(
     queryRows<{ request_id: string }>(
@@ -804,8 +813,9 @@ export function refreshReasoningEstimate(
       [sessionId],
     ).map((row) => row.request_id),
   );
-  const replies = db.prepare<{ raw: string | Uint8Array; request_id: unknown }, [number]>(
-    `SELECT m.raw, json_extract(${MESSAGE_METADATA_SQL}, '$.message.id') AS request_id
+  const replies = db.prepare<StoredReplyRow, [number]>(
+    `SELECT m.raw, json_extract(${MESSAGE_METADATA_SQL}, '$.message.id') AS request_id,
+            ${BILLED} AS billed
        FROM message m
       WHERE m.session_id = ?1 AND m.role = 'assistant'
       ORDER BY m.seq`,
@@ -813,22 +823,32 @@ export function refreshReasoningEstimate(
   let estimate: number;
   try {
     estimate = inferredReasoningTokens(
-      storedRecords(replies.iterate(sessionId), copied),
+      storedReplies(replies.iterate(sessionId), copied),
       session.output,
     );
   } finally {
     replies.finalize();
   }
+  if (estimate === session.estimate) {
+    return false;
+  }
   runStatement(db, "UPDATE session SET est_reasoning_tokens = ?2 WHERE id = ?1", [
     sessionId,
     estimate,
   ]);
+  return true;
 }
 
-function* storedRecords(
-  rows: Iterable<{ raw: string | Uint8Array; request_id: unknown }>,
+interface StoredReplyRow {
+  raw: string | Uint8Array;
+  request_id: unknown;
+  billed: number;
+}
+
+function* storedReplies(
+  rows: Iterable<StoredReplyRow>,
   copied: ReadonlySet<string>,
-): Generator<Json> {
+): Generator<StoredReply> {
   for (const row of rows) {
     if (typeof row.request_id === "string" && copied.has(row.request_id)) {
       continue;
@@ -839,7 +859,7 @@ function* storedRecords(
     } catch {
       continue;
     }
-    yield record;
+    yield { record, billed: row.billed !== 0 };
   }
 }
 

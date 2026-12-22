@@ -25,6 +25,7 @@ import {
 import { StringDecoder } from "node:string_decoder";
 import {
   reconcileBilledRequests,
+  refreshForkReasoningEstimate,
   releaseBilledRequests,
   unsettledRequests,
 } from "./billed-requests.ts";
@@ -722,6 +723,7 @@ export function sync(
         refreshReconciledSession: true,
         unsettled: unsettledRequests(db, id),
       });
+      refreshForkReasoningEstimate(db, id);
     });
     if (reconciledBackfill) {
       options?.onEconomicsBulkChanged?.();

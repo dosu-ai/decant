@@ -234,6 +234,8 @@ describe("contextWindowForSession", () => {
       "claude-sonnet-4-6",
       "claude-haiku-5-5",
       "claude-haiku-5-5[1m]",
+      "claude-5.6-opus[1m]",
+      "openrouter/anthropic/claude-5.6-opus:nitro",
       "claude-haiku-5-5@20261007",
       "anthropic.claude-haiku-5-5-v1:0",
       "claude-opus-5-5@20260922",

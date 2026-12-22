@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { withImmediateTransaction } from "./db.ts";
 import { MESSAGE_METADATA_SQL } from "./message-storage.ts";
+import { canonicalModelId } from "./model-identity.ts";
 import { queryRow, queryRows, runStatement } from "./sqlite-statements.ts";
 
 const DEFAULT_WINDOW_TOKENS = 200_000;
@@ -25,7 +26,7 @@ export function inferClaudeContextWindowTokens(model: string | null, maxSeen: nu
   }
   // Drop the "[1m]" context suffix and a Vertex "@date" snapshot so every
   // spelling of one model reaches the same family pattern.
-  const normalized = model
+  const normalized = canonicalModelId(model)
     .toLowerCase()
     .replace(/[[@].*$/, "")
     .replace(/[._/:]/g, "-");

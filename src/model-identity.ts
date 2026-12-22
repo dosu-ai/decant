@@ -3,16 +3,17 @@ import { compareCodePoints } from "./order.ts";
 const CONTEXT_MARKER = /\[\d+[km]\]$/i;
 // OpenRouter's routing variants, and Ollama's tag for its hosted service. Any
 // other `:tag` names a local Ollama or LM Studio build.
-const HOSTED_ROUTE = /:(?:batch|free|nitro|floor|online|extended|beta|tee|thinking|exacto|cloud)$/;
+const HOSTED_ROUTE = /:(?:batch|free|nitro|floor|online|extended|beta|tee|thinking|exacto|cloud)$/i;
 const OLLAMA_CLOUD = /:cloud(?:\[\d+[km]\])?$/;
 const LOCAL_RUNTIME =
-  /(?:^|\/)(?:ollama|ollama_chat|lmstudio|lm-studio|lm_studio|llamafile|vllm|hosted_vllm)\//;
+  /(?:^|[/:])(?:ollama|ollama_chat|lmstudio|lm-studio|lm_studio|llamafile|llama\.cpp|llama-cpp|llamacpp|localai|mlx|sglang|vllm|hosted_vllm)\//;
 // Requesty's region suffix, such as `claude-haiku-5-5@eu`.
 const REGION = /@(?:eu|us|global|[a-z]+-[a-z]+-?\d+)$/;
 // Vercel AI Gateway publishes Batch and fast-mode requests under these suffixes.
 const BATCH = /-batch$/;
 const FAST = /-fast$/;
-const PROVIDER_SCHEME = /^(?:openai|anthropic|google(?:-[a-z]+)?|bedrock|openrouter):/;
+const PROVIDER_SCHEME =
+  /^(?:openai|anthropic|google(?:-(?:genai|gla|vertex))?|bedrock|openrouter):/;
 const ROUTE_NAME_PREFIX =
   /^(?:antigravity-|databricks-|system\.ai\.|(?:[a-z-]+\.)?(?:anthropic|openai)\.)+/;
 
@@ -30,6 +31,8 @@ const ROUTE_SEGMENTS: ReadonlySet<string> = new Set([
   "github-copilot",
   "github_copilot",
   "google",
+  "google-genai",
+  "google-gla",
   "google-vertex",
   "groq",
   "ifm",
@@ -86,8 +89,8 @@ function withoutRegion(id: string): string {
   return id.replace(REGION, "");
 }
 
-const SNAPSHOT_DATE = /[-@](?:(20\d{2})-(\d{2})-(\d{2})|(\d{4}|\d{2})(\d{2})(\d{2}))(?=$|[-@])/;
-const GEMINI_MONTH_DAY = /-(?:preview|exp)-(\d{2})-(\d{2})(?=$|-)/;
+const SNAPSHOT_DATE = /[-@](?:(\d{4})-(\d{2})-(\d{2})|(\d{4}|\d{2})(\d{2})(\d{2}))(?=$|[-@])/;
+const GEMINI_MONTH_DAY = /^gemini-.*-(\d{2})-(\d{2})(?=$|-)/;
 const LEAP_YEAR = 2024;
 
 function namesImpossibleDate(name: string): boolean {
@@ -176,11 +179,11 @@ function claudeId(
   return `claude-${tier}-${major}${minor == null || minor === "0" ? "" : `-${minor}`}`;
 }
 
-const OPENAI_FAMILY = /^(?:gpt-|o\d(?:$|-)|codex-)/;
+const OPENAI_FAMILY = /^(?:gpt-|o\d(?:$|-)|codex-|(?:davinci|babbage)-002$)/;
 const OPENAI_REASONING_LEVEL = /^((?:gpt-[5-9]|o\d).*)-(?:minimal|low|medium|high|xhigh)$/;
 // OpenAI publishes no dated GPT-6 snapshots.
 const OPENAI_SNAPSHOT = /^((?:gpt-[345]|o\d).*)-20\d{2}-\d{2}-\d{2}$/;
-const OPENAI_SHORT_SNAPSHOT = /^(gpt-4-32k|gpt-3\.5-turbo-instruct)-\d{4}$/;
+const OPENAI_SHORT_SNAPSHOT = /^(?:(gpt-4-32k)-(?:0314|0613)|(gpt-3\.5-turbo-instruct)-0914)$/;
 // OpenAI bills these snapshots at their own rates.
 const OPENAI_SEPARATE_SNAPSHOTS: ReadonlySet<string> = new Set([
   "gpt-4o-2024-05-13",
@@ -210,7 +213,7 @@ function openAiModelId(name: string): string | null {
   if (OPENAI_SEPARATE_SNAPSHOTS.has(model)) {
     return model;
   }
-  const undated = model.replace(OPENAI_SNAPSHOT, "$1").replace(OPENAI_SHORT_SNAPSHOT, "$1");
+  const undated = model.replace(OPENAI_SNAPSHOT, "$1").replace(OPENAI_SHORT_SNAPSHOT, "$1$2");
   return OPENAI_ALIASES.get(undated) ?? undated;
 }
 
@@ -258,7 +261,7 @@ function labModelId(name: string): string | null {
 const OPENROUTER_ROUTER = /^openrouter\/[^/]+$/i;
 
 function withoutRoute(id: string): string {
-  let rest = id;
+  let rest = PROVIDER_SCHEME.test(id.toLowerCase()) ? id.replace(":", "/") : id;
   while (!OPENROUTER_ROUTER.test(rest)) {
     const slash = rest.indexOf("/");
     if (slash < 0 || !ROUTE_SEGMENTS.has(rest.slice(0, slash).toLowerCase())) {

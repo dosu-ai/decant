@@ -18,11 +18,14 @@ import {
 } from "./schema-manifest.ts";
 import {
   beginEconomicsTransaction,
+  bumpSyncStateGeneration,
   commitEconomicsTransaction,
   rollbackEconomicsTransaction,
+  SYNC_STATE_DERIVED_PENDING,
+  SYNC_STATE_RECOMMENDATIONS_PENDING,
 } from "./sync-state.ts";
 
-export const LATEST_SCHEMA_VERSION = 35;
+export const LATEST_SCHEMA_VERSION = 36;
 
 const logger = getDecantLogger("db");
 let expectedSchemaManifest: SchemaManifest | null = null;
@@ -976,6 +979,22 @@ function migrate(db: Database, current: number): void {
         "INSERT INTO schema_migrations (version, applied_at) VALUES (35, datetime('now'))",
       ).run();
     }
+    if (current < 36) {
+      const repairedColumns: Record<string, string[]> = {
+        session: ["id", "tool", "source_path", "raw_meta", "is_subagent", "peak_context_tokens"],
+        ingest_source: ["path", "ingest_revision"],
+        sync_state: ["key", "value"],
+      };
+      const canRepairContextWindows = Object.entries(repairedColumns).every(([table, columns]) =>
+        columns.every((column) => hasColumn(db, table, column)),
+      );
+      if (canRepairContextWindows) {
+        repairClaudeSubagentContextWindows(db);
+      }
+      db.query(
+        "INSERT INTO schema_migrations (version, applied_at) VALUES (36, datetime('now'))",
+      ).run();
+    }
     assertSchemaMatchesBaseline(db);
     assertContiguousMigrationHistory(db, LATEST_SCHEMA_VERSION);
     db.exec("COMMIT;");
@@ -987,6 +1006,46 @@ function migrate(db: Database, current: number): void {
       // the transaction, or if rollback itself encounters a secondary error.
     }
     throw error;
+  }
+}
+
+function repairClaudeSubagentContextWindows(db: Database): void {
+  const parsedAsMain = db
+    .query<{ id: number; source_path: string | null; is_subagent: number }, []>(
+      `SELECT id, source_path, is_subagent FROM session
+        WHERE tool = 'claude_code'
+          AND CASE WHEN json_valid(raw_meta)
+                   THEN json_extract(raw_meta, '$.isSubagent') = 0 END`,
+    )
+    .all();
+  const clearPeak = db.prepare("UPDATE session SET peak_context_tokens = NULL WHERE id = ?1");
+  const markSubagent = db.prepare(
+    `UPDATE session SET is_subagent = 1,
+                        raw_meta = json_set(raw_meta, '$.isSubagent', json('true'))
+      WHERE id = ?1`,
+  );
+  const rereadSource = db.prepare("UPDATE ingest_source SET ingest_revision = 0 WHERE path = ?1");
+  let reclassifiedAny = false;
+  try {
+    for (const session of parsedAsMain) {
+      const isAgentFile = /(?:^|\/)agent-[^/]*\.jsonl$/.test(session.source_path ?? "");
+      if (isAgentFile) {
+        markSubagent.run(session.id);
+        rereadSource.run(session.source_path);
+        reclassifiedAny = true;
+      }
+      if (isAgentFile || session.is_subagent === 1) {
+        clearPeak.run(session.id);
+      }
+    }
+  } finally {
+    clearPeak.finalize();
+    markSubagent.finalize();
+    rereadSource.finalize();
+  }
+  if (reclassifiedAny) {
+    bumpSyncStateGeneration(db, SYNC_STATE_DERIVED_PENDING);
+    bumpSyncStateGeneration(db, SYNC_STATE_RECOMMENDATIONS_PENDING);
   }
 }
 

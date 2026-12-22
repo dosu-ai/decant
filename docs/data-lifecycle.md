@@ -887,7 +887,8 @@ extensions, are derived from the source file at ingest. Corrections reach
 existing sessions through a pipeline-revision re-ingest, which requires the
 source to still exist. A session whose source is gone keeps the totals it was
 stored with. Stored context peaks are the exception: when their rules change, a
-migration clears them and the next sync recomputes them from retained rows. Persisted
+migration clears them and the next sync recomputes them, with the window size,
+turn count, and compaction count, from retained rows. Persisted
 economics vectors are versioned separately and recompute from the archive's
 own rows, so they refresh even when the source is gone.
 

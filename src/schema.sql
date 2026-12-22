@@ -1,4 +1,4 @@
--- decant:schema_version=35
+-- decant:schema_version=36
 CREATE TABLE schema_migrations(
             version INTEGER PRIMARY KEY,
             applied_at TEXT NOT NULL

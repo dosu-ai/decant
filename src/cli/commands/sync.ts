@@ -412,6 +412,7 @@ export function registerSyncCommands(ctx: CliContext): void {
           } finally {
             signal.cancel();
             stopBinaryWatch?.();
+            ctx.serverStopped = true;
             const forceExit = supervised
               ? setTimeout(() => {
                   serverLogger.warning("Shutdown is stuck; exiting so the service can restart.", {

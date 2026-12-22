@@ -20,6 +20,7 @@ import {
   toCliError,
   usageError,
 } from "./cli/errors.ts";
+import { exitOnceIdleOrAfterGrace } from "./cli/exit.ts";
 import { installHelp } from "./cli/help.ts";
 import { assertFormatSupported, installValueValidation, parseOutputFormat } from "./cli/parse.ts";
 import {
@@ -166,7 +167,8 @@ export async function runCli(argv: string[], options: CliRunOptions = {}): Promi
       setCode(commanderExitCode(error));
     }
   }
-  return { code, stdout: io.stdout, stderr: io.stderr };
+  const result: CliResult = { code, stdout: io.stdout, stderr: io.stderr };
+  return ctx.serverStopped ? { ...result, serverStopped: true } : result;
 }
 
 interface CommanderExit {
@@ -220,5 +222,9 @@ function commanderExitCode(error: { exitCode: number; code?: string }): number {
 if (import.meta.main) {
   configureLogging({ level: process.env.DECANT_LOG_LEVEL });
   const result = await runCli(process.argv.slice(2), { liveOutput: true });
-  process.exitCode = result.code;
+  if (result.serverStopped === true) {
+    exitOnceIdleOrAfterGrace(result.code);
+  } else {
+    process.exitCode = result.code;
+  }
 }

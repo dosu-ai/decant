@@ -638,9 +638,14 @@ Deleting from the CLI or the web UI removes:
 - the saved parser state and the diagnostics of the source files they were read
   from, unless another archived session now owns the file
 - projects that have no session left
-- recommendations that name a file, tool, MCP server, model, or project no
-  remaining session has, including ones you marked as done
+- recommendations Decant generated from your sessions that name a file, tool,
+  MCP server, model, or project no remaining session has, including ones you
+  marked as done
 - the deleted words in the full-text index
+
+A note you wrote on a recommendation that stays is not changed, even if it
+mentions something only the deleted session had. Catalog recommendations, which
+are the same for everyone, also stay.
 
 SQLite marks a deleted row in the full-text index and drops its words only when
 it merges that part of the index. Decant runs the merge as part of the delete,

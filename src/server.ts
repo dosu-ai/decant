@@ -17,7 +17,7 @@ import {
   storedPlannerStatistics,
 } from "./server/reader-statistics.ts";
 import { handleRequest } from "./server/router.ts";
-import { SearchPurger } from "./server/search-purge.ts";
+import { SearchPurger, warnSearchPurgeFailed } from "./server/search-purge.ts";
 import { publishServerEvent } from "./server/sse.ts";
 import {
   applyWatchEvent,
@@ -99,14 +99,7 @@ export function serve(options: ServeOptions): ReturnType<typeof Bun.serve> {
   });
 
   const searchPurger = new SearchPurger(options.config, {
-    onError: (error) =>
-      options.logger?.warning(
-        "Deleted text is still in the search index. The next sync tries again.",
-        {
-          "event.name": "http.server.search_purge.failed",
-          ...exceptionAttributes(error),
-        },
-      ),
+    onError: (error) => warnSearchPurgeFailed(options.logger, error),
   });
 
   const ui = createUiFiles(uiBundle);

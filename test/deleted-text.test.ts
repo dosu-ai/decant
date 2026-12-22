@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import {
   appendFileSync,
   existsSync,
@@ -12,10 +12,12 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { resetSync } from "@logtape/logtape";
 import { runCli } from "../src/cli.ts";
 import type { Config } from "../src/config.ts";
 import { closeDb, openDb } from "../src/db.ts";
 import { type IngestConfig, sync } from "../src/ingest.ts";
+import { configureLogging, getDecantLogger } from "../src/logging.ts";
 import { regenerate } from "../src/recommendations.ts";
 import { purgeDeletedSearchText, searchPurgePending } from "../src/search-purge.ts";
 import { handleRequest, serve } from "../src/server.ts";
@@ -231,20 +233,20 @@ function rowsOf(db: Database, id: number): unknown {
   };
 }
 
+const deleteRequest = (id: number): Request =>
+  new Request(`http://127.0.0.1:3000/api/sessions/${id}/state`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ state: "deleted" }),
+  });
+
 const deleteWith: Record<string, (config: Config, id: number) => Promise<void>> = {
   CLI: async (config, id) => {
     const result = await runCli(["--db", config.dbPath, "session", "rm", String(id), "--yes"]);
     expect(result).toMatchObject({ code: 0, stderr: "" });
   },
   "web UI": async (config, id) => {
-    const response = await handleRequest(
-      new Request(`http://127.0.0.1:3000/api/sessions/${id}/state`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ state: "deleted" }),
-      }),
-      config,
-    );
+    const response = await handleRequest(deleteRequest(id), config);
     expect(response.status).toBe(200);
   },
 };
@@ -898,6 +900,42 @@ describe("text an earlier release left behind", () => {
 });
 
 describe("purging the search index", () => {
+  test("a failed purge does not turn a finished delete into an error", async () => {
+    const { config } = writeClaudeSources();
+    const db = openDb(config.dbPath);
+    const logged: string[] = [];
+    configureLogging({ write: (line) => logged.push(line) });
+    try {
+      sync(db, config);
+      const id = sessionId(db, "doomed");
+      const query = db.query.bind(db);
+      const lockedIndex = spyOn(db, "query").mockImplementation(((sql: string) => {
+        if (sql.startsWith("INSERT INTO block_fts(block_fts, rank)")) {
+          throw new Error("database is locked");
+        }
+        return query(sql);
+      }) as typeof db.query);
+      const response = await handleRequest(deleteRequest(id), config, {
+        db,
+        logger: getDecantLogger("test"),
+      });
+      lockedIndex.mockRestore();
+
+      expect({ status: response.status, body: await response.json() }).toEqual({
+        status: 200,
+        body: { ok: true, id, state: "deleted" },
+      });
+      expect(logged.join("")).toContain("http.server.search_purge.failed");
+      expect(searchPurgePending(db)).toBe(true);
+      sync(db, config);
+      expect(searchPurgePending(db)).toBe(false);
+      expect(leftovers(db)).toEqual({});
+    } finally {
+      resetSync();
+      closeDb(db);
+    }
+  });
+
   test("stops when cancelled and finishes on the next call", () => {
     const { config } = writeClaudeSources();
     withArchive(config, (db) => {

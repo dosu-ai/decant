@@ -1,4 +1,5 @@
 import type { Config } from "../config.ts";
+import { exceptionAttributes, type StructuredLogger } from "../logging.ts";
 import { workerError, workerUrl } from "../worker-runtime.ts";
 
 const CLOSE_TIMEOUT_MS = 2_000;
@@ -6,6 +7,13 @@ const CLOSE_TIMEOUT_MS = 2_000;
 export interface SearchPurgeOptions {
   spawn?: () => Worker;
   onError?: (error: Error) => void;
+}
+
+export function warnSearchPurgeFailed(logger: StructuredLogger | undefined, error: unknown): void {
+  logger?.warning("Deleted text is still in the search index. The next sync tries again.", {
+    "event.name": "http.server.search_purge.failed",
+    ...exceptionAttributes(error),
+  });
 }
 
 /** Runs the search-index purge off the request thread, one worker at a time. */

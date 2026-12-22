@@ -177,11 +177,12 @@ sessions. Deletion creates a tombstone keyed to source identity, so a later sync
 does not restore the session. Neither operation modifies the source JSONL file.
 Deletion removes the live rows, including descendants, and clears saved parser
 state and diagnostics for source files no remaining session owns. It also
-removes recommendations that reference names no remaining session uses. The
-server purges deleted words from the full-text index in the background, so a
-successful response does not mean the purge has finished. SQLite may leave
-deleted text recoverable in freed pages until `decant db vacuum` rewrites the
-archive. See
+removes generated recommendations that name a file, tool, MCP server, model, or
+project no remaining session uses. Catalog recommendations, and notes on
+recommendations that stay, are not changed. The server purges deleted words from
+the full-text index in the background, so a successful response does not mean
+the purge has finished. SQLite may leave deleted text recoverable in freed pages
+until `decant db vacuum` rewrites the archive. See
 [What the archive stores](../data-lifecycle.md#what-the-archive-stores).
 
 Session visibility also excludes sessions that hold no conversation. Claude Code

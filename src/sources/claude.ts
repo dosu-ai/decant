@@ -496,18 +496,33 @@ function reasoningEstimate(turns: Iterable<TurnAcc>): number {
   return tokens;
 }
 
+export interface StoredReply {
+  record: Json;
+  billed: boolean;
+}
+
 export function inferredReasoningTokens(
-  records: Iterable<Json>,
+  replies: Iterable<StoredReply>,
   resultRecordOutputTokens: number,
 ): number {
   const turns: ReasoningTurns = new Map();
+  const billedTurns = new Set<string>();
   let index = 0;
-  for (const record of records) {
+  for (const { record, billed } of replies) {
     const key = assistantRequestId(record) ?? `\0record${index}`;
     turns.set(key, accumulateReasoning(turns.get(key), parseAssistant(record, index)));
+    if (billed) {
+      billedTurns.add(key);
+    }
     index += 1;
   }
-  return Math.min(reasoningEstimate(turns.values()), resultRecordOutputTokens);
+  let tokens = 0;
+  for (const [key, turn] of turns) {
+    if (billedTurns.has(key)) {
+      tokens += turnReasoningTokens(turn);
+    }
+  }
+  return Math.min(tokens, resultRecordOutputTokens);
 }
 
 function truncate(value: string, max: number): string {

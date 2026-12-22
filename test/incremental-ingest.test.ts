@@ -30,8 +30,11 @@ import {
   extendPrefixSamples,
   MAX_CHECKPOINT_ORPHAN_RESULT_IDS,
   MAX_CHECKPOINT_UNMATCHED_CALLS,
+  parseFullForCheckpoint,
+  parseFullForCheckpointFromFd,
   readSourceBuffer,
   scanLinesFromBuffer,
+  scanLinesFromFd,
   sourceFileStats,
   tryIncrementalIngest,
 } from "../src/incremental-ingest.ts";
@@ -4746,6 +4749,326 @@ describe("forked Claude sessions with unbilled_request stay incremental", () => 
       expect(attemptClaudeIncremental(db, forkFile).kind).toBe("fallback");
       expect(sync(db, config).ingested).toBe(1);
       expect(sync(freshDb, config).ingested).toBe(2);
+      assertDatabaseIntegrity(db);
+      expect(captureCanonicalSnapshot(db)).toEqual(captureCanonicalSnapshot(freshDb));
+    } finally {
+      closeDb(db);
+      closeDb(freshDb);
+    }
+  });
+});
+
+describe("bounded full-parse memory and per-row diff writes", () => {
+  test("streaming full parse reads in bounded chunks without retaining scanned lines", () => {
+    const { dbPath, config } = freshCase();
+    const file = join(config.claudeDir, "proj", "c-stream-large.jsonl");
+    const unicodePad = "αβγδεζηθ🚀".repeat(500);
+    const lines: string[] = [];
+    for (let i = 1; i <= 140; i += 1) {
+      const min = String(Math.floor(i / 60)).padStart(2, "0");
+      const sec = String(i % 60).padStart(2, "0");
+      lines.push(
+        JSON.stringify({
+          type: "user",
+          uuid: `u-stream-${i}`,
+          sessionId: "c-stream-large",
+          cwd: "/home/dev/work/app",
+          timestamp: `2026-11-01T10:${min}:${sec}.000Z`,
+          message: { role: "user", content: `Prompt ${i} ${unicodePad}` },
+        }),
+      );
+      lines.push(
+        JSON.stringify({
+          type: "assistant",
+          uuid: `a-stream-${i}`,
+          parentUuid: `u-stream-${i}`,
+          requestId: `req_stream_${i}`,
+          sessionId: "c-stream-large",
+          cwd: "/home/dev/work/app",
+          timestamp: `2026-11-01T10:${min}:${sec}.500Z`,
+          message: {
+            id: `msg_stream_${i}`,
+            role: "assistant",
+            model: "claude-sonnet-4-6",
+            stop_reason: "end_turn",
+            usage: {
+              input_tokens: 500 + i,
+              output_tokens: 100,
+              cache_read_input_tokens: 0,
+              cache_creation_input_tokens: 0,
+            },
+            content: [{ type: "text", text: `Reply ${i} ${unicodePad}` }],
+          },
+        }),
+      );
+    }
+    const content = Buffer.from(`${lines.join("\n")}\n`);
+    writeFileSync(file, content);
+    const fileSize = content.byteLength;
+    expect(fileSize).toBeGreaterThan(2_500_000);
+
+    const fd = openSync(file, "r");
+    let streamed: ReturnType<typeof parseFullForCheckpointFromFd>;
+    const readSpy = spyOn(fs, "readSync");
+    try {
+      streamed = parseFullForCheckpointFromFd({
+        tool: "claude_code",
+        fd,
+        size: fileSize,
+        sourcePath: file,
+        stem: "c-stream-large",
+        archived: false,
+        sidecarMeta: null,
+        codexTitles: new Map(),
+      });
+      const requestedLengths = readSpy.mock.calls.map((call) =>
+        Number((call as readonly unknown[])[3] ?? 0),
+      );
+      expect(requestedLengths.length).toBeGreaterThanOrEqual(3);
+      expect(Math.max(...requestedLengths)).toBeLessThanOrEqual(1024 * 1024);
+    } finally {
+      readSpy.mockRestore();
+      closeSync(fd);
+    }
+
+    expect(streamed.kind).toBe("ok");
+    if (streamed.kind !== "ok") throw new Error("expected ok result");
+    expect("lines" in streamed.result.scanned).toBe(false);
+
+    const inMemory = parseFullForCheckpoint({
+      tool: "claude_code",
+      sourcePath: file,
+      stem: "c-stream-large",
+      rawBuffer: content,
+      archived: false,
+      sidecarMeta: null,
+      codexTitles: new Map(),
+    });
+    expect(streamed.result.prefixHash).toBe(inMemory.prefixHash);
+    expect(streamed.result.scanned).toEqual(inMemory.scanned);
+    expect(streamed.result.parsed).toEqual(inMemory.parsed);
+
+    const db = openDb(dbPath);
+    try {
+      const syncReadSpy = spyOn(fs, "readSync");
+      try {
+        expect(sync(db, config).ingested).toBe(1);
+        const maxReadDuringSync = Math.max(
+          0,
+          ...syncReadSpy.mock.calls.map((call) => Number((call as readonly unknown[])[3] ?? 0)),
+        );
+        expect(maxReadDuringSync).toBeGreaterThan(0);
+        expect(maxReadDuringSync).toBeLessThanOrEqual(1024 * 1024);
+      } finally {
+        syncReadSpy.mockRestore();
+      }
+      assertDatabaseIntegrity(db);
+    } finally {
+      closeDb(db);
+    }
+  });
+
+  test("scanLinesFromFd matches scanLinesFromBuffer across empty, no-newline, and torn-tail inputs", () => {
+    const { dir } = freshCase();
+    const cases: { name: string; bytes: Buffer }[] = [
+      { name: "empty", bytes: Buffer.alloc(0) },
+      { name: "single-lf", bytes: Buffer.from("\n") },
+      { name: "two-lines-lf", bytes: Buffer.from('{"a":1}\n{"b":2}\n') },
+      { name: "valid-tail-no-lf", bytes: Buffer.from('{"a":1}\n{"b":2}') },
+      { name: "blank-tail", bytes: Buffer.from('{"a":1}\n   ') },
+      { name: "torn-json-tail", bytes: Buffer.from('{"a":1}\n{"b":') },
+      {
+        name: "torn-utf8-tail",
+        bytes: Buffer.concat([Buffer.from('{"a":1}\n'), Buffer.from([0xf0, 0x9f])]),
+      },
+      {
+        name: "records-longer-than-a-chunk",
+        bytes: Buffer.from(
+          `{"a":1}\n{"b":"${"é🚀".repeat(500_000)}"}\n\n{"c":"${"z".repeat(2_500_000)}"}\n{"d":4}\n`,
+        ),
+      },
+      {
+        name: "long-valid-tail-no-lf",
+        bytes: Buffer.from(`{"a":1}\n{"b":"${"é🚀".repeat(500_000)}"}`),
+      },
+      {
+        name: "newline-is-first-byte-of-a-chunk",
+        bytes: Buffer.from(`"${"x".repeat(1024 * 1024 - 2)}"\n{"b":2}\n`),
+      },
+    ];
+    for (const c of cases) {
+      const path = join(dir, `${c.name}.jsonl`);
+      writeFileSync(path, c.bytes);
+      const fd = openSync(path, "r");
+      const gotLines: { line: string; lineNo: number }[] = [];
+      let fdMeta: ReturnType<typeof scanLinesFromFd>;
+      try {
+        fdMeta = scanLinesFromFd(fd, c.bytes.length, (line, lineNo) => {
+          gotLines.push({ line, lineNo });
+        });
+      } finally {
+        closeSync(fd);
+      }
+      const bufScanned = scanLinesFromBuffer(c.bytes, 0, 1);
+      const { lines: expectedLines, ...expectedMeta } = bufScanned;
+      expect(fdMeta).toEqual(expectedMeta);
+      expect(gotLines).toEqual(expectedLines);
+    }
+  });
+
+  test.each([
+    ["finished", "\n"],
+    ["unfinished", ""],
+  ])("copies a long %s record once, however many chunks it spans", (name, ending) => {
+    const { dir } = freshCase();
+    const path = join(dir, `long-${name}.jsonl`);
+    const content = Buffer.from(`"${"x".repeat(8 * 1024 * 1024)}"${ending}`);
+    writeFileSync(path, content);
+    const fd = openSync(path, "r");
+    const concat = spyOn(Buffer, "concat");
+    try {
+      const lengths: number[] = [];
+      scanLinesFromFd(fd, content.byteLength, (line) => {
+        lengths.push(line.length);
+      });
+      expect(lengths).toEqual([content.byteLength - ending.length]);
+      const joinedBytes = concat.mock.results.reduce(
+        (total, result) => total + (result.value as Buffer).byteLength,
+        0,
+      );
+      expect(joinedBytes).toBeLessThanOrEqual(content.byteLength);
+    } finally {
+      concat.mockRestore();
+      closeSync(fd);
+    }
+  });
+
+  test("in-place diff write streams message, block, and tool_call payloads per row instead of loading whole sessions", () => {
+    const { dir, dbPath, config } = freshCase();
+    const file = join(config.claudeDir, "proj", "c-per-row-diff.jsonl");
+    const bigResult = `tool-output-${"payload-line-".repeat(300)}`;
+    const makeToolTurn = (idx: number, toolName: string, resultSuffix: string) =>
+      `${JSON.stringify({
+        type: "user",
+        uuid: `u-diff-${idx}`,
+        sessionId: "c-per-row-diff",
+        cwd: "/home/dev/work/app",
+        timestamp: `2026-11-01T10:0${idx}:00.000Z`,
+        message: { role: "user", content: `Run tool ${idx} ${"q".repeat(1500)}` },
+      })}\n${JSON.stringify({
+        type: "assistant",
+        uuid: `a-diff-${idx}`,
+        parentUuid: `u-diff-${idx}`,
+        requestId: `req_diff_${idx}`,
+        sessionId: "c-per-row-diff",
+        cwd: "/home/dev/work/app",
+        timestamp: `2026-11-01T10:0${idx}:01.000Z`,
+        message: {
+          id: `msg_diff_${idx}`,
+          role: "assistant",
+          model: "claude-sonnet-4-6",
+          stop_reason: "tool_use",
+          usage: {
+            input_tokens: 1000,
+            output_tokens: 120,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+          },
+          content: [
+            {
+              type: "tool_use",
+              id: `tu_${idx}`,
+              name: toolName,
+              input: { file_path: `/home/dev/work/app/f${idx}.ts`, content: "z".repeat(1500) },
+            },
+          ],
+        },
+      })}\n${JSON.stringify({
+        type: "user",
+        uuid: `tr-diff-${idx}`,
+        parentUuid: `a-diff-${idx}`,
+        sessionId: "c-per-row-diff",
+        cwd: "/home/dev/work/app",
+        timestamp: `2026-11-01T10:0${idx}:02.000Z`,
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: `tu_${idx}`,
+              content: `${bigResult}${resultSuffix}`,
+            },
+          ],
+        },
+      })}\n`;
+
+    writeFileSync(
+      file,
+      makeToolTurn(1, "Read", "-v1") +
+        makeToolTurn(2, "Edit", "-v1") +
+        makeToolTurn(3, "Bash", "-v1"),
+    );
+
+    const db = openDb(dbPath);
+    const freshDb = openDb(join(dir, "fresh.db"));
+    try {
+      expect(sync(db, config).ingested).toBe(1);
+      const session = db
+        .query("SELECT id FROM session WHERE source_session_id = 'c-per-row-diff'")
+        .get() as { id: number };
+      const turn1MsgIdsBefore = (
+        db
+          .query("SELECT id FROM message WHERE session_id = ?1 ORDER BY seq LIMIT 3")
+          .all(session.id) as { id: number }[]
+      ).map((r) => r.id);
+
+      writeFileSync(file, makeToolTurn(1, "Read", "-v1") + makeToolTurn(2, "Edit", "-v2"));
+      utimesSync(file, Date.now() / 1000 + 10, Date.now() / 1000 + 10);
+      db.query("UPDATE ingest_source SET ingest_revision = 0 WHERE path = ?1").run(file);
+      db.query("DELETE FROM ingest_checkpoint WHERE path = ?1").run(file);
+
+      const preparedSql: string[] = [];
+      const prepSpy = spyOn(db, "prepare");
+      try {
+        expect(
+          sync(db, config, undefined, undefined, {
+            candidatePaths: [file],
+            deferDerivedRefresh: true,
+          }).ingested,
+        ).toBe(1);
+        for (const call of prepSpy.mock.calls) {
+          if (typeof call[0] === "string") {
+            preparedSql.push(call[0].replace(/\s+/g, " ").trim());
+          }
+        }
+      } finally {
+        prepSpy.mockRestore();
+      }
+
+      expect(
+        preparedSql.some((sql) =>
+          /SELECT[^;]*\braw\b[^;]*FROM message WHERE session_id/i.test(sql),
+        ),
+      ).toBe(false);
+      expect(
+        preparedSql.some((sql) =>
+          /SELECT[^;]*\btool_result\b[^;]*FROM block WHERE session_id/i.test(sql),
+        ),
+      ).toBe(false);
+      expect(
+        preparedSql.some((sql) =>
+          /SELECT[^;]*\binput\b[^;]*FROM tool_call WHERE session_id/i.test(sql),
+        ),
+      ).toBe(false);
+
+      const turn1MsgIdsAfter = (
+        db
+          .query("SELECT id FROM message WHERE session_id = ?1 ORDER BY seq LIMIT 3")
+          .all(session.id) as { id: number }[]
+      ).map((r) => r.id);
+      expect(turn1MsgIdsAfter).toEqual(turn1MsgIdsBefore);
+
+      expect(sync(freshDb, config).ingested).toBe(1);
       assertDatabaseIntegrity(db);
       expect(captureCanonicalSnapshot(db)).toEqual(captureCanonicalSnapshot(freshDb));
     } finally {

@@ -728,6 +728,8 @@ describe("isPriceable", () => {
       "gemini-4-carbon-preview-lite",
       "gemini-helium-preview-lite",
       "gemini-helium-20261218-lite",
+      "gemini-helium-2026--",
+      "gemini-helium-2026",
       "gemini-4-helium",
       "gemini-4.3-flash",
     ]) {
@@ -1272,6 +1274,8 @@ describe("December 2026 rates", () => {
       ["anthropic/claude-opus-5.6", "claude-opus-5-6"],
       ["anthropic/claude-opus-5.6:nitro", "claude-opus-5-6"],
       ["anthropic/claude-opus-5.6:floor", "claude-opus-5-6"],
+      ["anthropic/claude-opus-5.6:nitro[1m]", "claude-opus-5-6"],
+      ["anthropic/claude-opus-5.6[1m]:nitro", "claude-opus-5-6"],
       ["anthropic/claude-opus-5.5:nitro", "claude-opus-5-5"],
       ["claude-opus-5", "claude-opus"],
       ["claude-sonnet-5-6", "claude-sonnet-5-6"],
@@ -1283,6 +1287,10 @@ describe("December 2026 rates", () => {
       ["gpt-6.2-cyber", "gpt-6.2-cyber"],
       ["gemini-helium-high", "gemini-helium"],
       ["gemini-helium-20261218", "gemini-helium"],
+      ["gemini-helium-001", "gemini-helium"],
+      ["gemini-helium-preview-12-18", "gemini-helium"],
+      ["gemini-helium-preview-12-2026", "gemini-helium"],
+      ["google/gemini-helium:nitro[1m]", "gemini-helium"],
       ["gemini-4-hydrogen-high", "gemini-4-hydrogen"],
       ["qwen4-max-preview", "qwen4-max"],
       ["deepseek-v4.1-flash-1214", "deepseek-flash"],
@@ -1299,6 +1307,7 @@ describe("December 2026 rates", () => {
       "step-5",
     ]) {
       cases.push([key, key], [`${key}-20261215`, key], [`router/${key}:nitro`, key]);
+      cases.push([`router/${key}:nitro[1m]`, key]);
     }
     for (const [model, key] of cases) {
       expect(resolved(model), model).toBe(key);
@@ -1310,6 +1319,7 @@ describe("December 2026 rates", () => {
       "claude-opus-5-6",
       "claude-opus-5.6",
       "anthropic/claude-opus-5.6:nitro",
+      "anthropic/claude-opus-5.6:nitro[1m]",
       "anthropic/claude-opus-5.5:floor",
     ]) {
       expect(requestPriceTier(model, emptyUsage(), "fast"), model).toBe("fast");

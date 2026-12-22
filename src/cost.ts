@@ -215,7 +215,9 @@ const EXACT_ID_KEYS: ReadonlySet<string> = new Set(EXACT_ID_PRICES.map(([model])
 // prefix such as `kimi-proxy/claude-opus-5-5` still reaches the Claude rates.
 const EXACT_ID_FAMILY =
   /^(?:glm-|muse-|deepseek-|kimi-|minimax-|mimo-|qwen\d|step-\d|hy\d|beam-|grok-)/;
-const HOSTED_ROUTE_SUFFIX = /:(?:free|nitro|floor|online|extended|beta|thinking|exacto|cloud)$/;
+// Claude Code appends `[1m]` after the route, so the route may not come last.
+const HOSTED_ROUTE_SUFFIX =
+  /:(?:free|nitro|floor|online|extended|beta|thinking|exacto|cloud)(?=(?:\[[^\]]*\])?$)/;
 // OpenRouter's unversioned `meta/muse-wonder` bills exactly at Muse Wonder
 // 1.0's rates (verified against recorded costs on 2026-10-12).
 // OpenRouter names DeepSeek models by the version DeepSeek serves behind its
@@ -557,7 +559,7 @@ function canonicalModel(raw: string): string | null {
     const routed = model.replace(/\[[^\]]*\]$/, "").replace(HOSTED_ROUTE_SUFFIX, "");
     // Antigravity appends the reasoning level to the ID; the rate is the same.
     const named =
-      /(?:^|\/)gemini-(4-(?:argon|carbon|hydrogen|neon)|helium)(?:-(?:latest|low|medium|high|xhigh|preview(?:-\d[\d-]*)?|\d[\d-]*))?$/.exec(
+      /(?:^|\/)gemini-(4-(?:argon|carbon|hydrogen|neon)|helium)(?:-(?:latest|low|medium|high|xhigh|preview|(?:preview-)?(?:\d{3}|\d{8}|\d{2}-\d{2}(?:\d{2})?|\d{4}-\d{2}-\d{2})))?$/.exec(
         routed,
       );
     if (named != null) {

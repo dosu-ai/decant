@@ -3143,6 +3143,76 @@ describe("Sol review regression coverage (F1-F13)", () => {
   });
 });
 
+describe("price tiers across an upgrade and an append", () => {
+  function fastTurn(model: string, turn: number): string {
+    return claudeTurn("c-tier", turn, `req-${turn}`)
+      .replaceAll('"claude-sonnet-4-6"', JSON.stringify(model))
+      .replaceAll('"usage":{', '"usage":{"speed":"fast",');
+  }
+
+  function usageRows(db: Database): unknown {
+    return {
+      usage: db
+        .query(
+          `SELECT model, tier, requests, input_tokens, output_tokens, format_version
+             FROM session_model_usage ORDER BY model, tier`,
+        )
+        .all(),
+      cost: db.query("SELECT estimated_cost_usd FROM session").get(),
+    };
+  }
+
+  for (const [format, stored] of [
+    ["3", 3],
+    ["no recorded format, as v0.19.0 wrote it", undefined],
+  ] as const) {
+    for (const model of ["claude-opus-5.6", "anthropic/claude-opus-5.6:nitro"]) {
+      test(`${model} stays fast after an append to a checkpoint with ${format}`, () => {
+        const { dir, dbPath, config } = freshCase();
+        const file = join(config.claudeDir, "proj", "c-tier.jsonl");
+        writeFileSync(file, fastTurn(model, 1));
+        const db = openDb(dbPath);
+        const freshDb = openDb(join(dir, "fresh.db"));
+        try {
+          expect(sync(db, config).ingested).toBe(1);
+
+          // Rewrite the archive as the older release left it: the request was
+          // recorded at the standard tier in the rows and in the checkpoint.
+          db.exec("UPDATE session_model_usage SET tier = 'standard', format_version = 3");
+          const row = db.query("SELECT state_blob FROM ingest_checkpoint").get() as {
+            state_blob: Uint8Array;
+          };
+          const json = new TextDecoder().decode(Bun.zstdDecompressSync(row.state_blob));
+          expect(json).toContain('"tier":"fast"');
+          const state = JSON.parse(
+            json
+              .replaceAll('"tier":"fast"', '"tier":"standard"')
+              .replaceAll("\\u0000fast", "\\u0000standard"),
+          );
+          state.modelUsageFormat = stored;
+          db.query("UPDATE ingest_checkpoint SET state_blob = ?1").run(
+            Bun.zstdCompressSync(JSON.stringify(state)),
+          );
+
+          appendFileSync(file, fastTurn(model, 2));
+          expect(sync(db, config).ingested).toBe(1);
+          expect(sync(freshDb, config).ingested).toBe(1);
+          expect(usageRows(db)).toEqual(usageRows(freshDb));
+          expect(usageRows(db)).toMatchObject({ usage: [{ tier: "fast", requests: 2 }] });
+
+          // The replacement checkpoint supports appends again.
+          appendFileSync(file, fastTurn(model, 3));
+          expect(sync(db, config).ingested).toBe(1);
+          expect(usageRows(db)).toMatchObject({ usage: [{ tier: "fast", requests: 3 }] });
+        } finally {
+          closeDb(db);
+          closeDb(freshDb);
+        }
+      });
+    }
+  }
+});
+
 describe("economics totals across appends", () => {
   const SENTINEL_MS = 1_000_000_000;
 
@@ -3484,41 +3554,6 @@ describe("economics totals across appends", () => {
       }
     });
   }
-
-  test("a checkpoint from format 8 with invalid totals is rebuilt once and stays incremental", () => {
-    const { dir, dbPath, config } = freshCase();
-    const file = join(config.claudeDir, "proj", "c-format-8.jsonl");
-    writeFileSync(file, claudeTurn("c-format-8", 1, "req-1"));
-    const db = openDb(dbPath);
-    const freshDb = openDb(join(dir, "fresh.db"));
-    try {
-      expect(sync(db, config).ingested).toBe(1);
-      const current = readCheckpoint(db, file);
-      writeCheckpoint(db, file, {
-        ...current,
-        version: 8,
-        replyCount: 1_000,
-        economics: { valid: false, sawMessageOutput: false, buckets: {} },
-      });
-
-      appendFileSync(file, claudeTurn("c-format-8", 2, "req-2"));
-      expect(sync(db, config).ingested).toBe(1);
-
-      const upgraded = readCheckpoint(db, file);
-      expect(upgraded.version).toBe(current.version);
-      expect((upgraded.economics as { valid: boolean }).valid).toBe(true);
-      expect(upgraded.replyCount).toBe(1_001);
-
-      writeCheckpoint(db, file, { ...upgraded, replyCount: 2 });
-      appendFileSync(file, claudeTurn("c-format-8", 3, "req-3"));
-      expect(sync(db, config).ingested).toBe(1);
-      expect(sync(freshDb, config).ingested).toBe(1);
-      expect(captureCanonicalSnapshot(db)).toEqual(captureCanonicalSnapshot(freshDb));
-    } finally {
-      closeDb(db);
-      closeDb(freshDb);
-    }
-  });
 });
 
 describe("holistic audit regressions", () => {

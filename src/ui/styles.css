@@ -3141,7 +3141,7 @@ td .model-label {
   white-space: normal;
 }
 
-.model-routes tbody tr:hover :where(th, td) {
+.model-routes tbody tr:hover {
   background: transparent;
 }
 

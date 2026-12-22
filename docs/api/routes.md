@@ -175,8 +175,13 @@ parameter on session-list and statistics operations opts it back into those
 operations; full-text and command-palette search remain limited to visible
 sessions. Deletion creates a tombstone keyed to source identity, so a later sync
 does not restore the session. Neither operation modifies the source JSONL file.
-Deletion removes the live rows. SQLite may leave deleted text recoverable in
-freed pages until `decant db vacuum` rewrites the archive. See
+Deletion removes the live rows, including descendants, and clears saved parser
+state and diagnostics for source files no remaining session owns. It also
+removes recommendations that reference names no remaining session uses. The
+server purges deleted words from the full-text index in the background, so a
+successful response does not mean the purge has finished. SQLite may leave
+deleted text recoverable in freed pages until `decant db vacuum` rewrites the
+archive. See
 [What the archive stores](../data-lifecycle.md#what-the-archive-stores).
 
 Session visibility also excludes sessions that hold no conversation. Claude Code

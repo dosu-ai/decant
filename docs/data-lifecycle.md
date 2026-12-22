@@ -660,20 +660,26 @@ log path, its session ID, the IDs of the tool calls that started its subagents,
 the paths of the ATIF files it names as its subagents', and the time you deleted
 it.
 
-A deleted session's log stays deleted even if it is rewritten and gives another
-session ID, for example because it lost the header that named it. These count as
-a new session and are imported:
+A deleted session's log stays deleted when it grows, is emptied, or is rewritten
+and gives another session ID, for example because it lost the header that named
+it. A Claude Code log that was copied or renamed to a new file name counts as a
+new session and is imported.
 
-- a Claude Code log that was copied or renamed to a new file name
-- an ATIF file whose `trajectory_id` and `session_id` are both new, because a
-  new run can write to the same file. An ATIF file that keeps its `session_id`,
-  or that loses its IDs, stays deleted.
-- a copy of an ATIF file that has no IDs. Moving the file is not a copy, and it
-  stays deleted.
+ATIF files are different, because a new run can write to the same file. Decant
+recognizes a deleted trajectory by its IDs. It stays deleted when:
 
-A trajectory embedded in an ATIF file without a `trajectory_id` is known only by
-its position in the file. If the file is rewritten with its trajectories in a
-different order, Decant cannot tell which one you deleted.
+- the file keeps its `trajectory_id`, or keeps its `session_id` at the same path
+- the file loses both IDs at the same path
+- the file is moved or renamed, if a sync sees it before its content changes
+
+A subagent stored in its own file stays deleted with the session that started
+it, even if the file arrives later. This needs both files to be in the same
+folder or below it, and the reference to give the subagent's `trajectory_id` or
+`session_id`, as Harbor does.
+
+Decant imports any other ATIF content as new. That includes a copy without IDs,
+and an embedded trajectory that you deleted on its own and that later appears
+under another `trajectory_id` or at another position.
 
 SQLite can leave deleted transcript text recoverable in freed pages until
 `decant db vacuum` rewrites the archive. The command merges the full-text index,

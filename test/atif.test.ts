@@ -103,6 +103,7 @@ describe("parseAtifDocument", () => {
       {
         path: join(trialDir, "trajectory.summarization-1-summary.json"),
         spawnToolUseId: "call_2",
+        ids: ["synthetic-trial-1-summarization-1-summary"],
       },
     ]);
   });
@@ -312,7 +313,7 @@ describe("parseAtifDocument", () => {
       (root(document).rawMeta as { subagentFileRefs?: Json }).subagentFileRefs;
     expect(
       refs(parse(trajectory([step({ trajectory_id: "missing", trajectory_path: "child.json" })]))),
-    ).toEqual([{ path: "/tmp/example/child.json", spawnToolUseId: "spawn" }]);
+    ).toEqual([{ path: "/tmp/example/child.json", spawnToolUseId: "spawn", ids: ["missing"] }]);
     const embedded = trajectory([step({ trajectory_id: "kid", trajectory_path: "child.json" })], {
       subagent_trajectories: [
         {

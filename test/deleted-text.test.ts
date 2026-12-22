@@ -8,6 +8,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -507,7 +508,7 @@ describe("deleting a session", () => {
               {
                 source_call_id: "call-1",
                 content: "done",
-                subagent_trajectory_ref: [{ trajectory_path: path }],
+                subagent_trajectory_ref: [{ trajectory_path: path, session_id: "summary-run" }],
               },
             ],
           },
@@ -602,16 +603,41 @@ describe("deleting a session", () => {
       });
     });
 
-    test("an embedded subagent stays away when it loses its ID", () => {
-      withAtif(({ db, write, remove, ids }) => {
-        const parent = (child: object): object =>
-          trajectory("kept", { trajectory_id: "kept", subagent_trajectories: [child] });
-        write("kept.json", parent(trajectory(DELETED.childPrompt, { trajectory_id: "child" })));
-        remove("kept:child");
-        write("kept.json", parent(trajectory(DELETED.childPrompt)));
-        expect({ left: leftovers(db), ids: ids() }).toEqual({ left: {}, ids: ["kept"] });
-        write("kept.json", parent(trajectory(`${DELETED.childPrompt} again`)));
-        expect({ left: leftovers(db), ids: ids() }).toEqual({ left: {}, ids: ["kept"] });
+    test("stays away when the file moves under another name", () => {
+      withAtif(({ db, dir, write, remove, ids, resync }) => {
+        write("trajectory.json", trajectory(DELETED.prompt, { session_id: "run-1" }));
+        remove("run-1");
+        renameSync(join(dir, "trajectory.json"), join(dir, "trial-1.json"));
+        resync();
+        expect({ left: leftovers(db), ids: ids() }).toEqual({ left: {}, ids: [] });
+      });
+    });
+
+    test("another file with the same size and time is imported", () => {
+      withAtif(({ dir, write, ids, db, resync }) => {
+        const deleted = join(dir, "trajectory.json");
+        const other = join(dir, "other.json");
+        const time = new Date("2026-01-01T00:00:00Z");
+        writeFileSync(deleted, JSON.stringify(trajectory("one")));
+        utimesSync(deleted, time, time);
+        resync();
+        const [deletedId = ""] = ids();
+        setSessionUserState(db, sessionId(db, deletedId), "deleted");
+        writeFileSync(other, JSON.stringify(trajectory("two")));
+        utimesSync(other, time, time);
+        write("unrelated.json", trajectory("three", { trajectory_id: "unrelated" }));
+        expect(ids()).toEqual([expect.stringMatching(/^other-/), "unrelated"]);
+      });
+    });
+
+    test("a new run in the same file brings its unnamed embedded subagents with it", () => {
+      withAtif(({ write, remove, ids }) => {
+        const run = (id: string, child: object): object =>
+          trajectory(id, { trajectory_id: id, session_id: id, subagent_trajectories: [child] });
+        write("trajectory.json", run("one", trajectory("a", { trajectory_id: "child" })));
+        remove("one");
+        write("trajectory.json", run("two", trajectory("b")));
+        expect(ids()).toEqual(["two", "two:subagent-1"]);
       });
     });
 
@@ -632,7 +658,10 @@ describe("deleting a session", () => {
       });
     });
 
-    const subagent = trajectory(DELETED.childPrompt, { trajectory_id: "summary" });
+    const subagent = trajectory(DELETED.childPrompt, {
+      trajectory_id: "summary",
+      session_id: "summary-run",
+    });
     const parentOf = (path: string, fields: object = {}): object =>
       trajectory("", { trajectory_id: "doomed", ...refersTo(path), ...fields });
 
@@ -664,13 +693,14 @@ describe("deleting a session", () => {
           mkdirSync(join(dir, "job"));
           write("job/doomed.json", trajectory(DELETED.prompt, { trajectory_id: "doomed" }));
           remove("doomed");
-          write("other/kept.json", trajectory("kept", { trajectory_id: "kept" }));
+          const kept = { trajectory_id: "kept", session_id: "summary-run" };
+          write("other/kept.json", trajectory("kept", kept));
           const path = join("other", "kept.json");
           write(
             "job/doomed.json",
             parentOf(kind === "absolute" ? join(dir, path) : join("..", path)),
           );
-          write("other/kept.json", trajectory("kept again", { trajectory_id: "kept" }));
+          write("other/kept.json", trajectory("kept again", kept));
           expect(ids()).toEqual(["kept"]);
         });
       },
@@ -683,18 +713,74 @@ describe("deleting a session", () => {
         write("summary.json", subagent);
         remove("doomed");
         write("doomed.json", parentOf("summary.json", { extra: { title: "again" } }));
-        write("summary.json", trajectory("more", { trajectory_id: "summary" }));
+        write(
+          "summary.json",
+          trajectory("more", { trajectory_id: "summary", session_id: "summary-run" }),
+        );
         expect(ids()).toEqual(["kept", "summary"]);
       });
     });
 
-    test("a new run brings its own subagent file with it", () => {
+    test.each(["before", "after"])(
+      "a new run brings its own subagent file, read %s the run itself",
+      (order) => {
+        withAtif(({ write, remove, ids }) => {
+          write("trajectory.json", parentOf("summary.json"));
+          remove("doomed");
+          const files: [string, object][] = [
+            ["trajectory.json", parentOf("summary.json", { trajectory_id: "new" })],
+            ["summary.json", trajectory("new", { trajectory_id: "s", session_id: "new-run" })],
+          ];
+          for (const [name, document] of order === "after" ? files : files.reverse()) {
+            write(name, document);
+          }
+          expect(ids()).toEqual(["new", "s"]);
+        });
+      },
+    );
+
+    test("a remaining session stays when the deleted file names its path for another one", () => {
       withAtif(({ write, remove, ids }) => {
-        write("trajectory.json", parentOf("summary.json"));
+        write("doomed.json", trajectory(DELETED.prompt, { trajectory_id: "doomed" }));
         remove("doomed");
-        write("trajectory.json", parentOf("summary.json", { trajectory_id: "new" }));
-        write("summary.json", trajectory("new", { trajectory_id: "new-summary" }));
-        expect(ids()).toEqual(["new", "new-summary"]);
+        write(
+          "summary.json",
+          trajectory("kept", {
+            trajectory_id: "kept",
+            session_id: "another-run",
+            subagent_trajectories: [trajectory("kept", { trajectory_id: "child" })],
+          }),
+        );
+        write("doomed.json", parentOf("summary.json"));
+        expect(ids()).toEqual(["kept", "kept:child"]);
+      });
+    });
+
+    test("the subagent file of a deleted embedded trajectory stays away", () => {
+      withAtif(({ db, write, remove, ids }) => {
+        const root = (text: string): object =>
+          trajectory(text, {
+            trajectory_id: "kept",
+            subagent_trajectories: [parentOf("summary.json", { trajectory_id: "with/slash" })],
+          });
+        write("kept.json", root("kept"));
+        remove("kept:with/slash");
+        write("kept.json", root("kept again"));
+        write("summary.json", subagent);
+        expect({ left: leftovers(db), ids: ids() }).toEqual({ left: {}, ids: ["kept"] });
+      });
+    });
+
+    test("a delete made by an earlier release also covers a lost trajectory ID", () => {
+      withAtif(({ db, write, remove, ids, resync }) => {
+        const run = { session_id: "run-1" };
+        write("trajectory.json", trajectory(DELETED.prompt, { trajectory_id: "one", ...run }));
+        remove("one");
+        db.exec("DELETE FROM session_user_state WHERE tool != 'atif'");
+        db.exec("UPDATE ingest_source SET ingest_revision = ingest_revision - 1");
+        resync();
+        write("trajectory.json", trajectory(DELETED.prompt, run));
+        expect({ left: leftovers(db), ids: ids() }).toEqual({ left: {}, ids: [] });
       });
     });
   });
@@ -911,6 +997,30 @@ describe("recommendations about a deleted session", () => {
     );
     expect(marked).toHaveLength(1);
     expect(left).toEqual(marked);
+  });
+
+  test.each([
+    ["stay", "claude-sonnet-4-5"],
+    ["go", "claude-opus-4-1"],
+  ])("about a model %s when the remaining session is stored as %s", (outcome, storedModel) => {
+    const config = freshConfig();
+    mkdirSync(dirname(config.dbPath), { recursive: true });
+    withArchive(config, (db) => {
+      db.query(
+        `INSERT INTO session(id, tool, source_session_id, model)
+         VALUES (1, 'claude_code', 'kept', ?1), (2, 'claude_code', 'deleted', NULL)`,
+      ).run(storedModel);
+      db.exec(
+        `INSERT INTO recommendation(key, kind, title, status, status_source, note)
+         VALUES ('signal:cost-concentration', 'signal',
+                 '60% of spend is on "anthropic/claude-sonnet-4-5-20250929"',
+                 'implemented', 'user', 'mine')`,
+      );
+      setSessionUserState(db, 2, "deleted");
+      expect(db.query("SELECT key FROM recommendation").all()).toHaveLength(
+        outcome === "stay" ? 1 : 0,
+      );
+    });
   });
 
   test("go once nothing left in the archive has the names they quote", () => {

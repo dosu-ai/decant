@@ -81,13 +81,13 @@ import { purgeDeletedSearchText } from "./search-purge.ts";
 import {
   atifSubagentFiles,
   extendTombstoneToPathIdentity,
-  forgetDeletedAtifSubagentFiles,
   inheritDeletedSessionTombstone,
   isDeletedAtifFile,
   isRenamedDeletedSession,
+  tombstoneAtifRun,
   tombstoneUnusedIdentity,
 } from "./session-user-state.ts";
-import { type ParsedAtifDocument, parseAtifDocument } from "./sources/atif.ts";
+import { parseAtifDocument } from "./sources/atif.ts";
 import {
   claudeSidecarFromSession,
   claudeSidecarMatchesSession,
@@ -167,7 +167,7 @@ export interface IngestConfig {
   sourcePaths?: string[];
 }
 
-export const INGEST_PIPELINE_REVISION = 25;
+export const INGEST_PIPELINE_REVISION = 26;
 
 export interface SyncReport {
   repriced?: number;
@@ -1805,7 +1805,8 @@ function syncAtifFile(db: Database, file: SourceFile): SessionSyncOutcome {
     size: stats.size,
     hash: changeKey,
   };
-  if (rootId != null && !tombstoneDeletedAtifIds(db, preparedRoot, rootId, document)) {
+  const rootSession = document.sessions.find((session) => session.key == null)?.parsed.session;
+  if (rootSession != null && !tombstoneDeletedAtifId(db, preparedRoot, rootSession)) {
     writeIngestSource(db, preparedRoot, null, "skipped_deleted");
     return { kind: "tombstoned" };
   }
@@ -1848,14 +1849,11 @@ function syncAtifFile(db: Database, file: SourceFile): SessionSyncOutcome {
   }
   const rootOutcome = writeIngestedFile(db, preparedRoot, root);
   if (rootOutcome.kind === "tombstoned") {
+    tombstoneAtifRun(db, file.path, root.session.rawMeta);
     return subSessionIds.length > 0
       ? { kind: "tombstoned", sessionIds: subSessionIds }
       : { kind: "tombstoned" };
   }
-  forgetDeletedAtifSubagentFiles(
-    db,
-    document.sessions.flatMap(({ parsed }) => atifSubagentFiles(parsed.session.rawMeta, file.path)),
-  );
   return {
     kind: "ingested",
     issues: [...root.issues, ...issues],
@@ -1865,62 +1863,26 @@ function syncAtifFile(db: Database, file: SourceFile): SessionSyncOutcome {
 }
 
 /**
- * Marks the IDs a deleted trajectory now has as deleted too. Returns false when
- * a session in the archive has the document's ID, which the document must then
- * not replace.
+ * Marks the ID that a deleted trajectory's file now gives as deleted too.
+ * Returns false when a session in the archive has that ID, which the file must
+ * then not replace.
  */
-function tombstoneDeletedAtifIds(
+function tombstoneDeletedAtifId(
   db: Database,
   { file, size, hash }: Prepared,
-  rootId: string,
-  document: ParsedAtifDocument,
+  { sourceSessionId, rawMeta }: ParsedSession["session"],
 ): boolean {
-  const recordedId = (session: ParsedSession | undefined, key: string): string | null =>
-    asString(get(session?.session.rawMeta, key)) || null;
-  const root = document.sessions.find((session) => session.key == null)?.parsed;
-  return withImmediateTransaction(db, () => {
-    const isDeleted = isDeletedAtifFile(db, {
-      path: file.path,
-      size,
-      hash: hash ?? "",
-      sourceSessionId: rootId,
-      fallbackSessionId: sessionIdFromPath("atif", file.path),
-      runSessionId: recordedId(root, "session_id"),
-    });
-    if (isDeleted) {
-      return tombstoneUnusedIdentity(db, { tool: "atif", source_session_id: rootId });
-    }
-    const recorded = atifSubagentSources(db, file.path);
-    const current = new Set(document.sessions.map(({ key }) => `${file.path}#${key}`));
-    const lostDeletedSubagent = recorded.some(
-      ({ path, status }) => status === "skipped_deleted" && !current.has(path),
-    );
-    if (lostDeletedSubagent) {
-      for (const { key, parsed } of document.sessions) {
-        const isNew = !recorded.some(({ path }) => path === `${file.path}#${key}`);
-        if (key != null && isNew && recordedId(parsed, "trajectory_id") == null) {
-          const { sourceSessionId } = parsed.session;
-          tombstoneUnusedIdentity(db, { tool: "atif", source_session_id: sourceSessionId });
-        }
-      }
-    }
-    return true;
-  });
-}
-
-function atifSubagentSources(
-  db: Database,
-  path: string,
-): { path: string; session_id: number | null; status: string }[] {
-  const prefix = `${path}#`;
-  const escaped = prefix.replace(/[\\%_]/g, (char) => `\\${char}`);
-  // LIKE ignores ASCII case, so the prefix is checked again exactly.
-  return queryRows<{ path: string; session_id: number | null; status: string }>(
+  return withImmediateTransaction(
     db,
-    `SELECT path, session_id, status FROM ingest_source
-      WHERE tool = 'atif' AND path LIKE ?1 ESCAPE '\\'`,
-    [`${escaped}%`],
-  ).filter((row) => row.path.startsWith(prefix));
+    () =>
+      !isDeletedAtifFile(db, {
+        path: file.path,
+        size,
+        hash: hash ?? "",
+        hasOwnId: sourceSessionId !== sessionIdFromPath("atif", file.path),
+        rawMeta,
+      }) || tombstoneUnusedIdentity(db, { tool: "atif", source_session_id: sourceSessionId }),
+  );
 }
 
 function releaseRemovedAtifSubagents(
@@ -1929,7 +1891,14 @@ function releaseRemovedAtifSubagents(
   current: Set<string>,
   affectedOut?: number[],
 ): void {
-  const stale = atifSubagentSources(db, path).filter((row) => !current.has(row.path));
+  const prefix = `${path}#`;
+  const escaped = prefix.replace(/[\\%_]/g, (char) => `\\${char}`);
+  // LIKE ignores ASCII case, so the prefix is checked again exactly.
+  const stale = queryRows<{ path: string; session_id: number | null }>(
+    db,
+    "SELECT path, session_id FROM ingest_source WHERE tool = 'atif' AND path LIKE ?1 ESCAPE '\\'",
+    [`${escaped}%`],
+  ).filter((row) => row.path.startsWith(prefix) && !current.has(row.path));
   if (stale.length === 0) {
     return;
   }

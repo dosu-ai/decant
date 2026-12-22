@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { formatMcpServer, mcpServerOrigin } from "./mcp-names.ts";
+import { canonicalModelId } from "./model-identity.ts";
 import { RECOMMENDATION_KEY_CHARS } from "./recommendation-key.ts";
 import { basename } from "./worktree.ts";
 
@@ -46,6 +47,8 @@ export function digest(value: string): string {
   return createHash("sha256").update(value, "utf16le").digest("hex").slice(0, 16);
 }
 
+const MODEL_SIGNAL_KEY = "signal:cost-concentration";
+
 interface ArchivedNames {
   printed: Set<string>;
   inKeys: Set<string>;
@@ -83,7 +86,7 @@ function archivedNames(db: Database): ArchivedNames {
     `SELECT model AS name FROM session_model_usage
      UNION SELECT model FROM session WHERE model IS NOT NULL`,
   )) {
-    printed.add(label(name));
+    printed.add(label(name)).add(label(canonicalModelId(name)));
   }
   for (const { path, root } of read<{ path: string; root: string }>(
     `SELECT DISTINCT p.path AS path, COALESCE(p.root_path, p.path) AS root
@@ -122,8 +125,11 @@ export function deleteSignalsWithoutSource(db: Database): void {
 
 function hasSource(key: string, text: string, { printed, inKeys }: ArchivedNames): boolean {
   const name = NAME_IN_KEY.exec(key)?.[1];
+  const isArchived = (quotedName: string): boolean =>
+    printed.has(quotedName) ||
+    (key === MODEL_SIGNAL_KEY && printed.has(canonicalModelId(quotedName)));
   return (
     (name == null || inKeys.has(name) || inKeys.has(name.replace(KEY_SCOPE_SUFFIX, ""))) &&
-    [...text.matchAll(/"([^"]*)"/g)].every(([, quotedName = ""]) => printed.has(quotedName))
+    [...text.matchAll(/"([^"]*)"/g)].every(([, quotedName = ""]) => isArchived(quotedName))
   );
 }

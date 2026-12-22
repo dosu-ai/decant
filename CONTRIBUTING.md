@@ -78,8 +78,8 @@ architecture, invariants, and documentation map.
 Useful contribution paths:
 
 - New source parser, following [Add a source](docs/adding-a-source.md).
-- Model pricing, which requires updating `src/cost.ts`, normalizing model
-  names, adding focused tests, and citing dated first-party rates in
+- Model pricing, which requires updating `src/cost.ts`, resolving new model ID
+  spellings in `src/model-identity.ts`, adding focused tests, and citing dated first-party rates in
   [Pricing estimates](docs/pricing.md).
 - Local API: update the implementation, `docs/api/openapi.yaml`,
   `docs/api/routes.md`, and contract tests together.

@@ -332,7 +332,7 @@ describe("estimateCost", () => {
       expect(parts.cacheCreation).toBeCloseTo(0.45, 9);
     }
     expect(estimateCost("claude-haiku-4-5", usage1m(), pricing)).toBeCloseTo(6.0, 6);
-    expect(estimateCost("claude-haiku-5-50", usage1m(), pricing)).toBeCloseTo(6.0, 6);
+    expect(isPriceable("claude-haiku-5-50")).toBe(false);
   });
 
   test("tiers multiply every token category", () => {
@@ -398,6 +398,12 @@ describe("estimateCost", () => {
       expect(requestPriceTier(model, small, "fast")).toBe("standard");
     }
     // The threshold counts uncached input plus cache reads and writes.
+    for (const model of ["anthropic/claude-opus-5.5-fast", "azure/claude-opus-5-5-fast"]) {
+      expect(requestPriceTier(model, small, null)).toBe("fast");
+    }
+    expect(requestPriceTier("claude-opus-4-6-fast", small, null)).toBe("standard");
+    expect(requestPriceTier("system.ai.claude-opus-5-6", small, "fast")).toBe("fast");
+    expect(requestPriceTier("claude-haiku-5-5@eu", large, null)).toBe("long_prompt");
     expect(requestPriceTier("claude-haiku-5-5", small, null)).toBe("standard");
     expect(requestPriceTier("claude-haiku-5-5", large, null)).toBe("long_prompt");
     expect(requestPriceTier("claude-haiku-5-5-20261007", large, "standard")).toBe("long_prompt");
@@ -589,7 +595,7 @@ describe("estimateCost", () => {
     }
     expect(estimateCost("claude-fable-5", cacheRead, pricing)).toBeCloseTo(1.0, 6);
     expect(estimateCost("claude-mythos-5", cacheRead, pricing)).toBeCloseTo(1.0, 6);
-    expect(estimateCost("claude-fable-5-10", cacheRead, pricing)).toBeCloseTo(1.0, 6);
+    expect(isPriceable("claude-fable-5-10")).toBe(false);
   });
 
   test("fable 5.2 and mythos 5.2 use their published rates", () => {
@@ -611,7 +617,7 @@ describe("estimateCost", () => {
     ]) {
       expect(estimateCost(model, usage1m(), pricing)).toBeCloseTo(48.0, 6);
     }
-    expect(estimateCost("claude-fable-5-20", usage1m(), pricing)).toBeCloseTo(60.0, 6);
+    expect(isPriceable("claude-fable-5-20")).toBe(false);
   });
 
   test("fable input+output costs add up", () => {
@@ -1328,5 +1334,107 @@ describe("December 2026 rates", () => {
     expect(requestPriceTier("anthropic/claude-opus-4.6:nitro", emptyUsage(), "fast")).toBe(
       "standard",
     );
+  });
+});
+
+describe("one rate per model, whatever the route", () => {
+  const pricing = defaultPricing();
+
+  test("prices every spelling of a model at the model's rate", () => {
+    const cases: Array<[number, string[]]> = [
+      [
+        35,
+        [
+          "gpt-5.6-sol",
+          "openai/gpt-5.6-sol",
+          "openrouter/openai/gpt-5.6-sol",
+          "openrouter/openai/gpt-5.6-sol:nitro",
+          "azure/gpt-5.6-sol",
+          "gpt-5.6-sol:nitro",
+          "gpt-5.6-sol[1m]",
+          "gpt-5.6-sol-high",
+        ],
+      ],
+      [24, ["claude-opus-5-6[1m]", "openrouter/anthropic/claude-opus-5.6:nitro"]],
+      [5.8, ["glm-5.4", "openrouter/z-ai/glm-5.4"]],
+      [17.5, ["gpt-5.4-2026-03-05", "openrouter/openai/gpt-5.4-2026-03-05"]],
+    ];
+    for (const [expected, models] of cases) {
+      for (const model of models) {
+        expect(estimateCost(model, usage1m(), pricing), model).toBeCloseTo(expected, 6);
+      }
+    }
+  });
+
+  test("leaves an ID no provider documents unpriced instead of using a neighbor's rate", () => {
+    for (const model of [
+      "gpt-5.6-latest",
+      "openrouter/openai/gpt-5.6-latest",
+      "gpt-5.3",
+      "gpt-5.7",
+      "gpt-3.5-turbo-16k",
+      "gpt-4o-transcribe",
+      "gpt-4o-mini-tts",
+      "claude-opus-6",
+      "claude-opus-5-7",
+      "claude-sonnet-6",
+      "claude-opus-3",
+      "claude-mythos-preview",
+      "gemini-3.8-ultra",
+      "gemini-3.8-flash-cyber",
+    ]) {
+      expect(isPriceable(model), model).toBe(false);
+      expect(estimateCost(model, usage1m(), pricing), model).toBe(0);
+    }
+  });
+
+  test("leaves local builds of any family unpriced", () => {
+    for (const model of [
+      "gpt-5.4-mini:q4_K_M",
+      "claude-sonnet-4-5:q4_K_M",
+      "gemini-3.5-flash:q8_0",
+      "ollama/glm-5.4",
+      "hosted_vllm/qwen3.8-27b",
+    ]) {
+      expect(isPriceable(model), model).toBe(false);
+    }
+    expect(isPriceable("ollama/glm-5.4:cloud")).toBe(true);
+    expect(isPriceable("ollama/glm-5.4:cloud[1m]")).toBe(true);
+  });
+
+  test("prices OpenAI's chat, search, and deep-research models at their own published rates", () => {
+    const usage = { ...usage1m(), cacheRead: 1_000_000 };
+    const cases: Array<[string, number, number, number]> = [
+      ["gpt-5.3-chat-latest", 1.75, 14, 0.175],
+      ["gpt-5.2-chat-latest", 1.75, 14, 0.175],
+      ["gpt-5.1-chat-latest", 1.25, 10, 0.125],
+      ["gpt-5-chat-latest", 1.25, 10, 0.125],
+      ["gpt-5-search-api", 1.25, 10, 0.125],
+      ["gpt-4o-search-preview", 2.5, 10, 2.5],
+      ["gpt-4o-mini-search-preview", 0.15, 0.6, 0.15],
+      ["o1-preview", 15, 60, 7.5],
+      ["o3-deep-research", 10, 40, 2.5],
+      ["o4-mini-deep-research", 2, 8, 0.5],
+    ];
+    for (const [model, input, output, cacheRead] of cases) {
+      const parts = estimateCostParts(model, usage, pricing);
+      expect(parts.input, model).toBeCloseTo(input, 9);
+      expect(parts.output, model).toBeCloseTo(output, 9);
+      expect(parts.cacheRead, model).toBeCloseTo(cacheRead, 9);
+    }
+  });
+
+  test("reaches every rate in the table from some model ID", () => {
+    const viaAnotherId = new Map([
+      ["claude-fable", "claude-fable-5"],
+      ["claude-opus-4.1", "claude-opus-4-1"],
+      ["claude-haiku-3.5", "claude-haiku-3-5"],
+      ["gemini-2.5-pro", "gemini-2.5-pro-preview"],
+    ]);
+    for (const [key, price] of pricing) {
+      const only = new Map([[key, { ...price, inputPerMtok: 7 }]]);
+      const model = viaAnotherId.get(key) ?? key;
+      expect(estimateCostParts(model, usage1m(), only).input, key).toBe(7);
+    }
   });
 });

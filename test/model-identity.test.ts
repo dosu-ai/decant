@@ -1,0 +1,134 @@
+import { describe, expect, test } from "bun:test";
+import { canonicalModelId } from "../src/model-identity.ts";
+
+describe("canonicalModelId", () => {
+  const SPELLINGS: Record<string, string[]> = {
+    "gpt-5.6-sol": [
+      "gpt-5.6-sol",
+      " GPT-5.6-Sol ",
+      "gpt-5.6",
+      "openai/gpt-5.6-sol",
+      "openai:gpt-5.6-sol",
+      "openrouter/openai/gpt-5.6-sol",
+      "openrouter:openai/gpt-5.6-sol",
+      "openrouter/openai/gpt-5.6-sol:nitro[1m]",
+      "gpt-5.6-sol:nitro",
+      "gpt-5.6-sol[1m]:floor",
+      "gpt-5.6-sol-xhigh",
+    ],
+    "gpt-5.5": ["gpt-5.5-2026-04-23", "openrouter/openai/gpt-5.5-2026-04-23-high"],
+    "gpt-4-32k": ["gpt-4-32k-0613"],
+    "claude-opus-5-6": [
+      "claude-opus-5-6",
+      "claude-opus-5.6",
+      "claude-opus-5-6[1m]",
+      "claude-opus-5.6-1m",
+      "claude-opus-5-6-20261221",
+      "claude-opus-5-6@20261221",
+      "claude-5.6-opus-high-thinking",
+      "anthropic:claude-opus-5-6",
+      "openrouter/anthropic/claude-opus-5.6:nitro",
+      "us.anthropic.claude-opus-5-6-v1:0",
+      "arn:aws:bedrock:us-east-1:1:inference-profile/us.anthropic.claude-opus-5-6-v1:0",
+      "databricks-claude-opus-5-6",
+    ],
+    "claude-opus-4": ["claude-opus-4-20250514", "claude-opus-4-0", "claude-4-opus"],
+    "claude-haiku-3-5": [
+      "claude-3-5-haiku-20241022",
+      "claude-3-5-haiku-latest",
+      "claude-haiku-3.5",
+    ],
+    "claude-opus": ["opus", "claude-opus"],
+    "gemini-3.1-pro": [
+      "gemini-3.1-pro-preview",
+      "gemini-3.1-pro-preview-customtools",
+      "models/gemini-3.1-pro",
+      "google/antigravity-gemini-3.1-pro-high",
+    ],
+    "gemini-2.5-pro-preview": ["gemini-2.5-pro-preview-06-05", "gemini-2.5-pro-exp-03-25"],
+    "glm-5.4": ["GLM-5.4", "openrouter/z-ai/glm-5.4", "opencode/glm-5.4-free", "glm-5.4-20261215"],
+    "deepseek-flash": ["deepseek/deepseek-v4.1-flash-1214", "deepseek-v4.1-flash"],
+    "nemotron-3.5-super-vl": [
+      "nvidia/nemotron-3.5-super-vl:free",
+      "openrouter/nvidia/nemotron-3.5-super-vl",
+    ],
+  };
+
+  test("resolves every spelling of a model to one ID", () => {
+    for (const [id, spellings] of Object.entries(SPELLINGS)) {
+      for (const spelling of spellings) {
+        expect(canonicalModelId(spelling), spelling).toBe(id);
+      }
+    }
+  });
+
+  test("returns the same ID when given its own output", () => {
+    for (const id of Object.keys(SPELLINGS)) {
+      expect(canonicalModelId(id)).toBe(id);
+    }
+  });
+
+  test("keeps different models apart", () => {
+    const models = [
+      "gpt-5.6-sol",
+      "gpt-5.6-latest",
+      "gpt-5.6-cyber",
+      "gpt-daybreak-blue-latest",
+      "gpt-5.4",
+      "gpt-5.4-mini",
+      "gpt-5.4-fast",
+      "gpt-5.1-codex",
+      "gpt-5.1-codex-max",
+      "gpt-5.1-codex-mini",
+      "gpt-4o",
+      "gpt-4o-2024-05-13",
+      "claude-opus-5",
+      "claude-opus-5-6",
+      "claude-opus-5-60",
+      "claude-opus-5-6-fast",
+      "claude-fable-5-2",
+      "claude-mythos-5-2",
+      "gemini-2.5-pro",
+      "gemini-2.5-pro-preview",
+      "gemini-3.5-flash",
+      "gemini-3.5-flash-lite",
+      "glm-5.3",
+      "glm-5.3-flash",
+      "glm-5.3-flashx",
+      "kimi-k3.1-pro",
+      "kimi-k3.1-pro-highspeed",
+      "qwen4-max",
+      "qwen4-max-preview",
+      "deepseek-flash",
+      "deepseek-v4-flash",
+    ];
+    expect(new Set(models.map(canonicalModelId)).size).toBe(models.length);
+  });
+
+  test("never merges a local build with the hosted model", () => {
+    for (const model of [
+      "gpt-5.6-sol:q4_K_M",
+      "claude-opus-5-6:q4_K_M",
+      "qwen3.8:27b",
+      "ollama/glm-5.4",
+      "lmstudio/qwen3.8-27b",
+      "hf.co/example/GLM-5.4-GGUF:Q4_K_M",
+    ]) {
+      expect(canonicalModelId(model)).toBe(model);
+    }
+  });
+
+  test("keeps the recorded form of an ID it cannot identify", () => {
+    for (const model of [
+      "openrouter/auto",
+      "someone/Custom-Model-7B",
+      "example-model",
+      "<synthetic>",
+      "composer-2",
+      "codex-auto-review",
+      "",
+    ]) {
+      expect(canonicalModelId(model)).toBe(model);
+    }
+  });
+});

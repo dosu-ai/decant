@@ -86,7 +86,11 @@ import {
   SYNC_STATE_RECOMMENDATIONS_PENDING,
   SYNC_STATE_RECOMMENDATIONS_REFRESH_SEQ,
 } from "../src/sync-state.ts";
-import { computeSessionEconomicsVectors, tokenEconomics } from "../src/token-economics.ts";
+import {
+  computeSessionEconomicsVectors,
+  tokenEconomics,
+  tokenEconomicsForSession,
+} from "../src/token-economics.ts";
 import { SyncStatusStore } from "../src/watch.ts";
 import { assertDatabaseIntegrity, captureCanonicalSnapshot } from "./helpers/ingest-oracle.ts";
 
@@ -3215,6 +3219,136 @@ describe("price tiers across an upgrade and an append", () => {
         }
       });
     }
+  }
+});
+
+describe("model rates across an upgrade and an append", () => {
+  function piSession(model: string): string {
+    const start = { type: "session", version: 3, id: "pi-rate", cwd: "/home/dev/work/app" };
+    return `${JSON.stringify({ ...start, timestamp: "2026-11-01T10:00:00.000Z" })}\n${piTurn(model, 1)}`;
+  }
+
+  function piTurn(model: string, turn: number): string {
+    const timestamp = `2026-11-01T10:0${turn}:00.000Z`;
+    const user = { role: "user", content: [{ type: "text", text: `Prompt ${turn}` }] };
+    const assistant = {
+      role: "assistant",
+      model,
+      stopReason: "stop",
+      usage: {
+        input: 1_000_000,
+        output: 1_000_000,
+        cacheRead: 0,
+        cacheWrite: 0,
+        cost: { total: 2.5 },
+      },
+      content: [{ type: "text", text: `Reply ${turn}` }],
+    };
+    return [
+      { type: "message", id: `u${turn}`, parentId: `a${turn - 1}`, timestamp, message: user },
+      { type: "message", id: `a${turn}`, parentId: `u${turn}`, timestamp, message: assistant },
+    ]
+      .map((line) => `${JSON.stringify(line)}\n`)
+      .join("");
+  }
+
+  function costs(db: Database): unknown {
+    return {
+      session: db.query("SELECT estimated_cost_usd FROM session").get(),
+      usage: db
+        .query(
+          `SELECT model, tier, requests, input_tokens, reported_cost_usd, format_version
+             FROM session_model_usage`,
+        )
+        .all(),
+      totals: tokenEconomicsForSession(db, 1)?.totals,
+    };
+  }
+
+  function leaveAsUsageFormat4(
+    db: Database,
+    old: { cost: number; reported: number | null },
+    ingestRevision: number,
+  ): void {
+    db.query(
+      "UPDATE session_model_usage SET reported_cost_usd = ?1, format_version = 4 WHERE session_id = 1",
+    ).run(old.reported);
+    db.query("UPDATE session SET estimated_cost_usd = ?1").run(old.cost);
+    db.query("UPDATE ingest_source SET ingest_revision = ?1").run(ingestRevision);
+    const row = db.query("SELECT state_blob FROM ingest_checkpoint").get() as {
+      state_blob: Uint8Array;
+    };
+    const state = JSON.parse(new TextDecoder().decode(Bun.zstdDecompressSync(row.state_blob)));
+    expect(state.modelUsage.unpricedReportedTotal).toBeNumber();
+    state.modelUsageFormat = 4;
+    state.modelUsage.unpricedReportedTotal = old.reported ?? 0;
+    db.query("UPDATE ingest_checkpoint SET state_blob = ?1").run(
+      Bun.zstdCompressSync(JSON.stringify(state)),
+    );
+  }
+
+  for (const { model, old, costPerTurn } of [
+    // Format 4 billed this ID at GPT-5's rate and dropped the cost Pi recorded.
+    { model: "gpt-5.6-latest", old: { cost: 11.25, reported: null }, costPerTurn: 2.5 },
+    // Format 4 had no rate for this route and showed the cost Pi recorded.
+    {
+      model: "openrouter/openai/gpt-5.6-sol",
+      old: { cost: 2.5, reported: 2.5 },
+      costPerTurn: 35,
+    },
+  ]) {
+    for (const revision of [INGEST_PIPELINE_REVISION - 1, INGEST_PIPELINE_REVISION]) {
+      test(`${model} is repriced on upgrade from ingest revision ${revision} and after appends`, () => {
+        const { dir, dbPath, config } = freshCase();
+        const file = join(config.piDir ?? "", "--work--", "2026-11-01T10-00-00-000Z_pi-rate.jsonl");
+        writeFileSync(file, piSession(model));
+        const db = openDb(dbPath);
+        const freshDb = openDb(join(dir, "fresh.db"));
+        try {
+          expect(sync(db, config).ingested).toBe(1);
+          leaveAsUsageFormat4(db, old, revision);
+
+          sync(db, config);
+          expect(costs(db)).toMatchObject({ session: { estimated_cost_usd: costPerTurn } });
+
+          leaveAsUsageFormat4(db, old, revision);
+          appendFileSync(file, piTurn(model, 2));
+          expect(sync(db, config).ingested).toBe(1);
+          expect(sync(freshDb, config).ingested).toBe(1);
+          expect(costs(db)).toEqual(costs(freshDb));
+          expect(costs(db)).toMatchObject({
+            session: { estimated_cost_usd: costPerTurn * 2 },
+            usage: [{ model, requests: 2 }],
+          });
+
+          appendFileSync(file, piTurn(model, 3));
+          expect(sync(db, config).ingested).toBe(1);
+          expect(costs(db)).toMatchObject({ session: { estimated_cost_usd: costPerTurn * 3 } });
+        } finally {
+          closeDb(db);
+          closeDb(freshDb);
+        }
+      });
+    }
+
+    test(`${model} is repriced on upgrade when its source file is gone`, () => {
+      const { dbPath, config } = freshCase();
+      const file = join(config.piDir ?? "", "--work--", "2026-11-01T10-00-00-000Z_pi-rate.jsonl");
+      writeFileSync(file, piSession(model));
+      const db = openDb(dbPath);
+      try {
+        expect(sync(db, config).ingested).toBe(1);
+        leaveAsUsageFormat4(db, old, INGEST_PIPELINE_REVISION - 1);
+        rmSync(file);
+        sync(db, config);
+        expect(costs(db)).toMatchObject({
+          session: { estimated_cost_usd: costPerTurn },
+          usage: [{ model, requests: 1, format_version: MODEL_USAGE_FORMAT_VERSION }],
+        });
+      } finally {
+        closeDb(db);
+      }
+    });
   }
 });
 

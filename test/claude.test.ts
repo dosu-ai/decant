@@ -442,7 +442,7 @@ describe("parseClaudeSession", () => {
     expect(second?.toolResult).toBe("");
   });
 
-  test("primary model prefers priceable then frequency", () => {
+  test("primary model prefers a served model over a locally generated record", () => {
     const content = [
       '{"type":"assistant","uuid":"a1","timestamp":"2026-05-01T10:00:00.000Z","message":{"role":"assistant","model":"<synthetic>","content":[]}}',
       '{"type":"assistant","uuid":"a2","timestamp":"2026-05-01T10:00:01.000Z","message":{"role":"assistant","model":"<synthetic>","content":[]}}',
@@ -450,6 +450,21 @@ describe("parseClaudeSession", () => {
     ].join("\n");
     const parsed = parseClaudeSession("s", `${content}\n`);
     expect(parsed.session.model).toBe("claude-opus-4-7");
+  });
+
+  test("primary model is the most used one even when Decant has no rate for it", () => {
+    const models = ["claude-haiku-5-5", "claude-opus-9", "claude-opus-9"];
+    const content = models
+      .map((model, index) =>
+        JSON.stringify({
+          type: "assistant",
+          uuid: `a${index}`,
+          timestamp: `2026-05-01T10:00:0${index}.000Z`,
+          message: { role: "assistant", model, content: [] },
+        }),
+      )
+      .join("\n");
+    expect(parseClaudeSession("s", `${content}\n`).session.model).toBe("claude-opus-9");
   });
 
   test("primary model of a Z.ai-routed session is its GLM model once GLM is priced", () => {

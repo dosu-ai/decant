@@ -13,13 +13,14 @@ import { withImmediateTransaction } from "./db.ts";
 import { asInteger, asString, isObject } from "./json.ts";
 import { MESSAGE_METADATA_SQL } from "./message-storage.ts";
 import { type CostSource, emptyUsage, type Json, type TokenUsage } from "./model.ts";
+import { isRecordedModel } from "./model-identity.ts";
 import { compareCodePoints } from "./order.ts";
 import { queryRow, queryRows, runStatement } from "./sqlite-statements.ts";
 
 // Bump when a rate is removed or when requestPriceTier assigns a different tier
 // to a recorded request. Repricing reuses the stored rows, tier included, and
 // incremental checkpoints written under another version are discarded.
-export const MODEL_USAGE_FORMAT_VERSION = 4;
+export const MODEL_USAGE_FORMAT_VERSION = 5;
 
 export interface ModelUsageRow {
   model: string;
@@ -382,12 +383,6 @@ function sessionTotals(session: SessionTotalsRow): TokenUsage {
     cacheCreation1h: session.total_cache_creation_1h_tokens,
     reasoning: 0,
   };
-}
-
-// Claude Code writes "<synthetic>" on locally generated assistant records,
-// which no model served.
-function isRecordedModel(model: string | null): model is string {
-  return model != null && model !== "" && !/^<.*>$/.test(model);
 }
 
 function atifRunCost(rawMeta: string | null): number {

@@ -1,4 +1,3 @@
-import { isPriceable } from "../cost.ts";
 import { linkageIssues } from "../diagnostics.ts";
 import {
   asBoolean,
@@ -23,6 +22,7 @@ import {
   summarizeReasoningEfforts,
   type TokenUsage,
 } from "../model.ts";
+import { isRecordedModel } from "../model-identity.ts";
 import { compareCodePoints } from "../order.ts";
 import { preview } from "../tools.ts";
 import {
@@ -534,9 +534,9 @@ function compareModelCandidate(
   otherModel: string,
   otherCount: number,
 ): number {
-  const priceable = Number(isPriceable(model)) - Number(isPriceable(otherModel));
-  if (priceable !== 0) {
-    return priceable;
+  const recorded = Number(isRecordedModel(model)) - Number(isRecordedModel(otherModel));
+  if (recorded !== 0) {
+    return recorded;
   }
   const frequency = count - otherCount;
   if (frequency !== 0) {

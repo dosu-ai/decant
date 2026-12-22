@@ -5664,9 +5664,9 @@ describe("bounded full-parse memory and per-row diff writes", () => {
       writeFileSync(path, c.bytes);
       const fd = openSync(path, "r");
       const gotLines: { line: string; lineNo: number }[] = [];
-      let fdMeta: ReturnType<typeof scanLinesFromFd>;
+      let fdScan: ReturnType<typeof scanLinesFromFd>;
       try {
-        fdMeta = scanLinesFromFd(fd, c.bytes.length, (line, lineNo) => {
+        fdScan = scanLinesFromFd(fd, c.bytes.length, (line, lineNo) => {
           gotLines.push({ line, lineNo });
         });
       } finally {
@@ -5674,7 +5674,11 @@ describe("bounded full-parse memory and per-row diff writes", () => {
       }
       const bufScanned = scanLinesFromBuffer(c.bytes, 0, 1);
       const { lines: expectedLines, ...expectedMeta } = bufScanned;
-      expect(fdMeta).toEqual(expectedMeta);
+      expect(fdScan).toEqual({
+        kind: "ok",
+        scanned: expectedMeta,
+        prefixHash: computePrefixHashFromBuffer(c.bytes, expectedMeta.parsedOffset),
+      });
       expect(gotLines).toEqual(expectedLines);
     }
   });
@@ -5699,10 +5703,145 @@ describe("bounded full-parse memory and per-row diff writes", () => {
         (total, result) => total + (result.value as Buffer).byteLength,
         0,
       );
-      expect(joinedBytes).toBeLessThanOrEqual(content.byteLength);
+      const checkpointSampleBytes = 2 * ANCHOR_SAMPLE_BYTES * (content.byteLength / 1024 ** 2 + 1);
+      expect(joinedBytes).toBeLessThanOrEqual(content.byteLength + checkpointSampleBytes);
     } finally {
       concat.mockRestore();
       closeSync(fd);
+    }
+  });
+
+  const racePrompt = (n: number) =>
+    `${JSON.stringify({
+      type: "user",
+      uuid: `u-race-${n}`,
+      sessionId: "c-race",
+      cwd: "/home/dev/work/app",
+      timestamp: `2026-11-01T10:00:0${n}.000Z`,
+      message: { role: "user", content: `Prompt ${n}` },
+    })}\n`;
+
+  const positionOf = (args: readonly unknown[]) => args[4];
+
+  test("a file rewritten while it is being read is read again by the next sync", () => {
+    const { dir, dbPath, config } = freshCase();
+    const file = join(config.claudeDir, "proj", "c-race.jsonl");
+    let content = racePrompt(1);
+    writeFileSync(file, content);
+
+    const db = openDb(dbPath);
+    const freshDb = openDb(join(dir, "fresh.db"));
+    try {
+      const readSync = fs.readSync;
+      let wholeFileReads = 0;
+      const readSpy = spyOn(fs, "readSync").mockImplementation(((
+        ...args: Parameters<typeof readSync>
+      ) => {
+        const count = readSync(...args);
+        const readWholeFile = positionOf(args) === 0 && count === Buffer.byteLength(content);
+        if (readWholeFile && wholeFileReads < 4) {
+          wholeFileReads += 1;
+          if (wholeFileReads === 4) content = content.replace("Prompt 1", "Prompt 9");
+          content += racePrompt(wholeFileReads + 1);
+          const fd = openSync(file, "r+");
+          writeSync(fd, content);
+          closeSync(fd);
+        }
+        return count;
+      }) as typeof readSync);
+      try {
+        expect(sync(db, config).ingested).toBe(1);
+      } finally {
+        readSpy.mockRestore();
+      }
+      expect(wholeFileReads).toBe(4);
+
+      expect(sync(db, config).ingested).toBe(1);
+      expect(sync(freshDb, config).ingested).toBe(1);
+      assertDatabaseIntegrity(db);
+      expect(captureCanonicalSnapshot(db)).toEqual(captureCanonicalSnapshot(freshDb));
+    } finally {
+      closeDb(db);
+      closeDb(freshDb);
+    }
+  });
+
+  test("a read that ends before the recorded file size is retried, not archived as complete", () => {
+    const { dir, dbPath, config } = freshCase();
+    const file = join(config.claudeDir, "proj", "c-race.jsonl");
+    const firstRecord = racePrompt(1);
+    writeFileSync(file, firstRecord + racePrompt(2));
+
+    const db = openDb(dbPath);
+    const freshDb = openDb(join(dir, "fresh.db"));
+    try {
+      const readSync = fs.readSync;
+      let shortReads = 0;
+      const readSpy = spyOn(fs, "readSync").mockImplementation(((
+        ...args: Parameters<typeof readSync>
+      ) => {
+        if (shortReads === 2) return readSync(...args);
+        shortReads += 1;
+        if (positionOf(args) !== 0) return 0;
+        return readSync(args[0], args[1] as Buffer, 0, Buffer.byteLength(firstRecord), 0);
+      }) as typeof readSync);
+      try {
+        expect(sync(db, config).ingested).toBe(1);
+      } finally {
+        readSpy.mockRestore();
+      }
+      expect(shortReads).toBe(2);
+
+      expect(sync(freshDb, config).ingested).toBe(1);
+      assertDatabaseIntegrity(db);
+      expect(captureCanonicalSnapshot(db)).toEqual(captureCanonicalSnapshot(freshDb));
+    } finally {
+      closeDb(db);
+      closeDb(freshDb);
+    }
+  });
+
+  test("an appended range that ends early is retried, not recorded at the full size", () => {
+    const { dir, dbPath, config } = freshCase();
+    const file = join(config.claudeDir, "proj", "c-race.jsonl");
+    writeFileSync(file, racePrompt(1));
+
+    const db = openDb(dbPath);
+    const freshDb = openDb(join(dir, "fresh.db"));
+    try {
+      expect(sync(db, config).ingested).toBe(1);
+      const appendedAt = Buffer.byteLength(racePrompt(1));
+      appendFileSync(file, racePrompt(2) + racePrompt(3));
+
+      const readSync = fs.readSync;
+      let shortReads = 0;
+      const readSpy = spyOn(fs, "readSync").mockImplementation(((
+        ...args: Parameters<typeof readSync>
+      ) => {
+        if (shortReads === 2 || Number(positionOf(args)) < appendedAt) return readSync(...args);
+        shortReads += 1;
+        if (positionOf(args) !== appendedAt) return 0;
+        return readSync(
+          args[0],
+          args[1] as Buffer,
+          0,
+          Buffer.byteLength(racePrompt(2)),
+          appendedAt,
+        );
+      }) as typeof readSync);
+      try {
+        expect(sync(db, config).ingested).toBe(1);
+      } finally {
+        readSpy.mockRestore();
+      }
+      expect(shortReads).toBe(2);
+
+      expect(sync(freshDb, config).ingested).toBe(1);
+      assertDatabaseIntegrity(db);
+      expect(captureCanonicalSnapshot(db)).toEqual(captureCanonicalSnapshot(freshDb));
+    } finally {
+      closeDb(db);
+      closeDb(freshDb);
     }
   });
 

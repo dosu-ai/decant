@@ -170,7 +170,10 @@ and updates with the tool that owns the running binary:
 
 A running background service (`decant service install`) notices the replaced
 binary within about a minute and restarts on the new version, whichever row above
-replaced it. The formula has no `brew services` block. Use
+replaced it. If an older service stops but stays running after an upgrade
+because a project directory has not answered, restart the service by hand once.
+
+The formula has no `brew services` block. Use
 `decant service install`, which registers the stable `opt` path, rather than
 adding one, or two copies would compete for the same port.
 

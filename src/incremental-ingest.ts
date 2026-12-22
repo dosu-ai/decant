@@ -112,7 +112,9 @@ import {
   SYNC_STATE_RECOMMENDATIONS_PENDING,
 } from "./sync-state.ts";
 import {
-  materializeSessionEconomics,
+  emptyGenerationWeights,
+  type GenerationWeights,
+  generationByWeight,
   type Phase,
   type SessionEconomicsVector,
   storeEconomicsVector,
@@ -121,7 +123,8 @@ import { classifyTool, previewHeadTail } from "./tools.ts";
 
 export type IncrementalTool = "claude_code" | "codex" | "pi";
 
-const CHECKPOINT_VERSION = 8;
+const CHECKPOINT_VERSION = 9;
+const CHECKPOINT_VERSION_WITH_REBUILDABLE_ECONOMICS = 8;
 export const ANCHOR_SAMPLE_BYTES = 32_768;
 const CHARS_PER_TOKEN = 4;
 const ACTIVE_GAP_CAP_MS = ACTIVE_GAP_CAP_SECONDS * 1000;
@@ -130,7 +133,7 @@ const COMMAND_MARKER = "<command-name>";
 const MODEL_INPUT_KINDS = new Set(["agent_message", "compaction"]);
 const CLAUDE_RECENT_REQUEST_WINDOW = 64;
 const MAX_PI_TOOL_USES_WINDOW = 64;
-const MAX_CODEX_ECON_BLOCKS = 256;
+const OPEN_RESPONSE_WINDOW = CLAUDE_RECENT_REQUEST_WINDOW;
 export const MAX_CHECKPOINT_UNMATCHED_CALLS = 512;
 export const MAX_CHECKPOINT_ORPHAN_RESULT_IDS = 512;
 export const MAX_CHECKPOINT_PENDING_TOOL_BYTES = 256 * 1024;
@@ -646,20 +649,25 @@ interface EconomicsBucketState {
   activeMsOrientation: number;
 }
 
+interface OpenResponse {
+  key: string;
+  firstSeq: number;
+  phase: Phase;
+  hasThinking: boolean;
+  visibleBlocks: [bucket: ActivityBucket, size: number][];
+  billedOutputs: { messageId: number; seq: number; tokens: number }[];
+}
+
 interface EconomicsFoldState {
   valid: boolean;
   firstEditSeq: number | null;
   previousLatencyMs: number | null;
   waitingOnUserMs: number;
-  sawMessageOutput: boolean;
+  settledMessageOutput: boolean;
   seenResponseKeys: CompactKeySet;
+  openResponses: OpenResponse[];
   buckets: Record<ActivityBucket, EconomicsBucketState>;
-  codexWeights?: {
-    blocks: [number, 0 | 1, number][];
-    orientationTotal: number;
-    total: number;
-    hasAssistantBlocks: boolean;
-  };
+  weights: GenerationWeights;
 }
 
 interface DiagnosticsFoldState {
@@ -852,25 +860,17 @@ function emptyEconomicsBuckets(): Record<ActivityBucket, EconomicsBucketState> {
   return out;
 }
 
-function createEmptyEconomics(tool: IncrementalTool): EconomicsFoldState {
+function createEmptyEconomics(): EconomicsFoldState {
   return {
     valid: true,
     firstEditSeq: null,
     previousLatencyMs: null,
     waitingOnUserMs: 0,
-    sawMessageOutput: false,
-    seenResponseKeys: buildCompactSet([], 0),
+    settledMessageOutput: false,
+    seenResponseKeys: { exact: [] },
+    openResponses: [],
     buckets: emptyEconomicsBuckets(),
-    ...(tool === "codex"
-      ? {
-          codexWeights: {
-            blocks: [],
-            orientationTotal: 0,
-            total: 0,
-            hasAssistantBlocks: false,
-          },
-        }
-      : {}),
+    weights: emptyGenerationWeights(),
   };
 }
 
@@ -1412,6 +1412,24 @@ function messageHasRealTextForContext(message: NormalizedMessage): boolean {
   return false;
 }
 
+function countedContextTokens(
+  message: NormalizedMessage,
+  tool: IncrementalTool,
+  isSubagent: boolean,
+): number | null {
+  if (
+    message.usage == null ||
+    (messageRawMetaForContext(message.raw, tool).isSidechain && !isSubagent)
+  ) {
+    return null;
+  }
+  return contextTokensFromUsage({
+    input_tokens: message.usage.input,
+    cache_read_tokens: message.usage.cacheRead,
+    cache_creation_tokens: message.usage.cacheCreation,
+  });
+}
+
 function foldContextWindowMessage(
   cw: ContextWindowFoldState,
   tool: IncrementalTool,
@@ -1442,14 +1460,7 @@ function foldContextWindowMessage(
     }
     return;
   }
-  if (message.usage == null) {
-    return;
-  }
-  const ctx = contextTokensFromUsage({
-    input_tokens: message.usage.input,
-    cache_read_tokens: message.usage.cacheRead,
-    cache_creation_tokens: message.usage.cacheCreation,
-  });
+  const ctx = countedContextTokens(message, tool, isSubagent);
   if (ctx == null) {
     return;
   }
@@ -1589,8 +1600,16 @@ function econPhase(firstEditSeq: number | null, seq: number | null | undefined):
   return seq < boundary ? "orientation" : "implementation";
 }
 
+const RESPONSE_ID_KEY_PREFIX = "id:";
+
 function econResponseKey(blk: EconBlockInput): string {
-  return blk.responseId == null ? `#${blk.messageId}` : `id:${blk.responseId}`;
+  return blk.responseId == null
+    ? `#${blk.messageId}`
+    : `${RESPONSE_ID_KEY_PREFIX}${blk.responseId}`;
+}
+
+function isResponseIdKey(key: string): boolean {
+  return key.startsWith(RESPONSE_ID_KEY_PREFIX);
 }
 
 function addEconGen(
@@ -1608,6 +1627,106 @@ function addEconGen(
   entry.touched = true;
 }
 
+function responseOrder(response: OpenResponse): number {
+  return response.billedOutputs[0]?.seq ?? response.firstSeq;
+}
+
+function addResponseGeneration(
+  buckets: Record<ActivityBucket, EconomicsBucketState>,
+  response: OpenResponse,
+): void {
+  if (response.billedOutputs.length === 0) return;
+  const outputTokens = Math.max(...response.billedOutputs.map((billed) => billed.tokens));
+  const visible = response.visibleBlocks.reduce((sum, [, size]) => sum + size, 0);
+  const planning = response.hasThinking ? Math.max(0, outputTokens - visible / CHARS_PER_TOKEN) : 0;
+  addEconGen(buckets, "planning", planning, response.phase);
+  const rest = Math.max(0, outputTokens - planning);
+  const totalWeight = response.visibleBlocks.reduce((sum, [, size]) => sum + Math.max(1, size), 0);
+  for (const [bucket, size] of response.visibleBlocks) {
+    addEconGen(buckets, bucket, rest * (Math.max(1, size) / totalWeight), response.phase);
+  }
+}
+
+function addKeysToCompactSet(stored: CompactKeySet, keys: readonly string[]): CompactKeySet {
+  const set = openCompactSet(stored);
+  if (set.exact != null && set.exact.size + keys.length > COMPACT_SET_EXACT_LIMIT) {
+    const union = new Set([...set.exact, ...keys]);
+    return buildCompactSet(union, Math.max(union.size, 2_048));
+  }
+  for (const key of keys) {
+    compactSetAdd(set, key);
+  }
+  return sealCompactSet(set);
+}
+
+function continuesSettledResponse(
+  econ: EconomicsFoldState,
+  newBlocks: readonly EconBlockInput[],
+): boolean {
+  const open = new Set(econ.openResponses.map((response) => response.key));
+  const settled = openCompactSet(econ.seenResponseKeys);
+  return newBlocks.some((blk) => {
+    const key = econResponseKey(blk);
+    return blk.responseId != null && !open.has(key) && compactSetHas(settled, key);
+  });
+}
+
+function dropBilledOutput(econ: EconomicsFoldState, messageId: number): boolean {
+  for (const response of econ.openResponses) {
+    const at = response.billedOutputs.findIndex((billed) => billed.messageId === messageId);
+    if (at >= 0) {
+      response.billedOutputs.splice(at, 1);
+      return true;
+    }
+  }
+  return false;
+}
+
+function foldResponses(econ: EconomicsFoldState, active: readonly EconBlockInput[]): void {
+  const open = new Map(econ.openResponses.map((response) => [response.key, response]));
+  for (const blk of active) {
+    const tokens = blk.outputTokens ?? 0;
+    if (blk.responseId == null && tokens <= 0) continue;
+    const key = econResponseKey(blk);
+    let response = open.get(key);
+    if (response == null) {
+      response = {
+        key,
+        firstSeq: blk.seq,
+        phase: econPhase(econ.firstEditSeq, blk.seq),
+        hasThinking: false,
+        visibleBlocks: [],
+        billedOutputs: [],
+      };
+      open.set(key, response);
+    }
+    if (blk.type === "thinking") {
+      response.hasThinking = true;
+    } else {
+      response.visibleBlocks.push([
+        blockBucket(blk.type, blk.toolName, blk.toolInput),
+        econBlockSize(blk),
+      ]);
+    }
+    if (tokens > 0 && response.billedOutputs.at(-1)?.messageId !== blk.messageId) {
+      response.billedOutputs.push({ messageId: blk.messageId, seq: blk.seq, tokens });
+    }
+  }
+  const ordered = [...open.values()].sort((a, b) => responseOrder(a) - responseOrder(b));
+  const settled = ordered.slice(0, Math.max(0, ordered.length - OPEN_RESPONSE_WINDOW));
+  econ.openResponses = ordered.slice(settled.length);
+  for (const response of settled) {
+    addResponseGeneration(econ.buckets, response);
+    econ.settledMessageOutput ||= response.billedOutputs.length > 0;
+  }
+  if (settled.length > 0) {
+    econ.seenResponseKeys = addKeysToCompactSet(
+      econ.seenResponseKeys,
+      settled.map((response) => response.key).filter(isResponseIdKey),
+    );
+  }
+}
+
 function foldEconomicsDelta(
   econ: EconomicsFoldState,
   tool: IncrementalTool,
@@ -1617,18 +1736,15 @@ function foldEconomicsDelta(
     toolName: string;
     input: string | null;
     outputBytes: number;
-    callSeq: number;
+    callSeq: number | null;
   }[],
   matchedResults: readonly {
     toolName: string;
     input: string | null;
     outputBytes: number;
-    callSeq: number;
+    callSeq: number | null;
   }[],
-): boolean {
-  if (!econ.valid) {
-    return false;
-  }
+): void {
   const active = newBlocks.filter((blk) => econBlockActivity(blk) !== "skip");
   let newFirstEdit = econ.firstEditSeq;
   for (const blk of active) {
@@ -1655,106 +1771,15 @@ function foldEconomicsDelta(
     entry.blocks.push(blk);
   }
 
-  if (tool === "codex" && econ.codexWeights != null) {
-    for (const blk of active) {
-      if (blk.role === "assistant" && blk.type !== "thinking") {
-        if (econ.codexWeights.blocks.length >= MAX_CODEX_ECON_BLOCKS) {
-          econ.codexWeights.blocks = [];
-          return false;
-        }
-        const w = Math.max(1, econBlockSize(blk));
-        const b = blockBucket(blk.type, blk.toolName, blk.toolInput);
-        const bIdx = ACTIVITY_BUCKETS.indexOf(b);
-        const phase = econPhase(econ.firstEditSeq, blk.seq);
-        const isOrient: 0 | 1 = phase === "orientation" ? 1 : 0;
-        econ.codexWeights.total += w;
-        econ.codexWeights.hasAssistantBlocks = true;
-        if (isOrient === 1) {
-          econ.codexWeights.orientationTotal += w;
-        }
-        econ.codexWeights.blocks.push([bIdx, isOrient, w]);
-      }
+  for (const blk of active) {
+    if (blk.role === "assistant" && blk.type !== "thinking") {
+      const bucket = blockBucket(blk.type, blk.toolName, blk.toolInput);
+      const phase = econPhase(econ.firstEditSeq, blk.seq);
+      econ.weights[bucket][phase] += Math.max(1, econBlockSize(blk));
     }
-  } else {
-    const isEmptyInitial =
-      econ.seenResponseKeys == null ||
-      ("exact" in econ.seenResponseKeys && econ.seenResponseKeys.exact.length === 0);
-    const seenResponses = isEmptyInitial ? null : openCompactSet(econ.seenResponseKeys);
-    const deltaRespKeys = new Set<string>();
-    const byResp = new Map<string, EconBlockInput[]>();
-    const respOutput = new Map<string, number>();
-    for (const blk of active) {
-      const rk = econResponseKey(blk);
-      if (blk.responseId != null) {
-        if (seenResponses != null && compactSetHas(seenResponses, rk)) {
-          return false;
-        }
-        deltaRespKeys.add(rk);
-      }
-      const list = byResp.get(rk) ?? [];
-      list.push(blk);
-      byResp.set(rk, list);
-      if (blk.outputTokens != null && blk.outputTokens > 0) {
-        respOutput.set(rk, Math.max(respOutput.get(rk) ?? 0, blk.outputTokens));
-      }
-    }
-    if (respOutput.size > 0) {
-      if (!econ.sawMessageOutput && econ.previousLatencyMs != null) {
-        return false;
-      }
-      econ.sawMessageOutput = true;
-      for (const [rk, outputTokens] of respOutput) {
-        const rows = byResp.get(rk) ?? [];
-        const phase = econPhase(econ.firstEditSeq, rows[0]?.seq);
-        const visibleBlocks = rows.filter((r) => r.type !== "thinking");
-        const hasThinking = rows.length > visibleBlocks.length;
-        const visible = visibleBlocks.reduce((sum, r) => sum + econBlockSize(r), 0);
-        const planning = hasThinking ? Math.max(0, outputTokens - visible / CHARS_PER_TOKEN) : 0;
-        addEconGen(econ.buckets, "planning", planning, phase);
-        const rest = Math.max(0, outputTokens - planning);
-        if (rest > 0 && visibleBlocks.length > 0) {
-          const weighted = visibleBlocks.map((r) => ({ r, w: Math.max(1, econBlockSize(r)) }));
-          const totalW = weighted.reduce((sum, item) => sum + item.w, 0);
-          for (const item of weighted) {
-            addEconGen(
-              econ.buckets,
-              blockBucket(item.r.type, item.r.toolName, item.r.toolInput),
-              rest * (item.w / totalW),
-              phase,
-            );
-          }
-        }
-      }
-    } else if (!econ.sawMessageOutput && active.length > 0) {
-      return false;
-    }
-    if (seenResponses == null) {
-      if (deltaRespKeys.size > 0) {
-        const expected =
-          deltaRespKeys.size > COMPACT_SET_EXACT_LIMIT
-            ? Math.max(deltaRespKeys.size, 2_048)
-            : deltaRespKeys.size;
-        econ.seenResponseKeys = buildCompactSet(deltaRespKeys, expected);
-      }
-    } else if (deltaRespKeys.size > 0) {
-      if (
-        seenResponses.exact != null &&
-        seenResponses.exact.size + deltaRespKeys.size > COMPACT_SET_EXACT_LIMIT
-      ) {
-        for (const rk of deltaRespKeys) {
-          seenResponses.exact.add(rk);
-        }
-        econ.seenResponseKeys = buildCompactSet(
-          seenResponses.exact,
-          Math.max(seenResponses.exact.size, 2_048),
-        );
-      } else {
-        for (const rk of deltaRespKeys) {
-          compactSetAdd(seenResponses, rk);
-        }
-        econ.seenResponseKeys = sealCompactSet(seenResponses);
-      }
-    }
+  }
+  if (tool !== "codex") {
+    foldResponses(econ, active);
   }
 
   for (const id of msgOrder) {
@@ -1821,8 +1846,6 @@ function foldEconomicsDelta(
       entry.windowOrientation += tokens;
     }
   }
-
-  return true;
 }
 
 function rebuildEconomicsFoldFromDb(
@@ -1830,7 +1853,7 @@ function rebuildEconomicsFoldFromDb(
   sessionId: number,
   tool: IncrementalTool,
   startedAt: string | null,
-): EconomicsFoldState | null {
+): EconomicsFoldState {
   const blocks = queryRows<{
     message_id: number;
     seq: number;
@@ -1903,10 +1926,11 @@ function rebuildEconomicsFoldFromDb(
     toolName: row.tool_name ?? "",
     input: row.input,
     outputBytes: row.bytes,
-    callSeq: row.call_seq ?? 0,
+    callSeq: row.call_seq,
   }));
-  const rebuilt = createEmptyEconomics(tool);
-  return foldEconomicsDelta(rebuilt, tool, startedAt, econBlocks, toolCalls, []) ? rebuilt : null;
+  const rebuilt = createEmptyEconomics();
+  foldEconomicsDelta(rebuilt, tool, startedAt, econBlocks, toolCalls, []);
+  return rebuilt;
 }
 
 function buildEconomicsVector(
@@ -1920,76 +1944,43 @@ function buildEconomicsVector(
     usage: session.totals,
   });
   const buckets = {} as SessionEconomicsVector["buckets"];
-  if (session.tool === "codex" && econ.codexWeights != null) {
-    const cw = econ.codexWeights;
-    const totalOut = session.totals.output;
-    const planning = Math.min(totalOut, session.totals.reasoning || session.estReasoningTokens);
-    const totalW = cw.total || 1;
-    const planOrient = planning * (cw.orientationTotal / totalW);
-    const planImpl = planning * (1 - cw.orientationTotal / totalW);
-    const rest = Math.max(0, totalOut - planning);
-    const genTotalByBucket = {} as Record<ActivityBucket, number>;
-    const genOrientByBucket = {} as Record<ActivityBucket, number>;
-    const genTouchedByBucket = {} as Record<ActivityBucket, boolean>;
-    for (const bucket of ACTIVITY_BUCKETS) {
-      genTotalByBucket[bucket] = 0;
-      genOrientByBucket[bucket] = 0;
-      genTouchedByBucket[bucket] = false;
-    }
-    if (planOrient > 0) {
-      genTotalByBucket.planning += planOrient;
-      genOrientByBucket.planning += planOrient;
-      genTouchedByBucket.planning = true;
-    }
-    if (planImpl > 0) {
-      genTotalByBucket.planning += planImpl;
-      genTouchedByBucket.planning = true;
-    }
-    if (rest > 0) {
-      if (!cw.hasAssistantBlocks) {
-        const phase = econ.firstEditSeq != null ? "implementation" : "orientation";
-        genTotalByBucket.communicating += rest;
-        if (phase === "orientation") genOrientByBucket.communicating += rest;
-        genTouchedByBucket.communicating = true;
-      } else {
-        for (const [bIdx, isOrient, w] of cw.blocks) {
-          const bucket = ACTIVITY_BUCKETS[bIdx];
-          if (bucket == null) continue;
-          const share = rest * (w / totalW);
-          if (share <= 0) continue;
-          genTotalByBucket[bucket] += share;
-          if (isOrient === 1) genOrientByBucket[bucket] += share;
-          genTouchedByBucket[bucket] = true;
-        }
-      }
-    }
-    for (const bucket of ACTIVITY_BUCKETS) {
-      const b = econ.buckets[bucket];
-      buckets[bucket] = {
-        generation: genTotalByBucket[bucket],
-        context_window: b.contextWindow,
-        tool_calls: b.toolCalls,
-        touched: b.touched || genTouchedByBucket[bucket] || b.activeMs > 0,
-        generation_orientation: genOrientByBucket[bucket],
-        context_window_orientation: b.windowOrientation,
-        active_ms: b.activeMs,
-        active_ms_orientation: b.activeMsOrientation,
-      };
+  const withGeneration = structuredClone(econ.buckets);
+  const billedByResponse =
+    session.tool !== "codex" &&
+    (econ.settledMessageOutput ||
+      econ.openResponses.some((response) => response.billedOutputs.length > 0));
+  if (billedByResponse) {
+    for (const response of econ.openResponses) {
+      addResponseGeneration(withGeneration, response);
     }
   } else {
+    const planning = Math.min(
+      session.totals.output,
+      session.totals.reasoning || session.estReasoningTokens,
+    );
+    const generated = generationByWeight(
+      session.totals.output,
+      planning,
+      econ.weights,
+      econ.firstEditSeq != null,
+    );
     for (const bucket of ACTIVITY_BUCKETS) {
-      const b = econ.buckets[bucket];
-      buckets[bucket] = {
-        generation: b.generation,
-        context_window: b.contextWindow,
-        tool_calls: b.toolCalls,
-        touched: b.touched || b.activeMs > 0,
-        generation_orientation: b.genOrientation,
-        context_window_orientation: b.windowOrientation,
-        active_ms: b.activeMs,
-        active_ms_orientation: b.activeMsOrientation,
-      };
+      addEconGen(withGeneration, bucket, generated[bucket].orientation, "orientation");
+      addEconGen(withGeneration, bucket, generated[bucket].implementation, "implementation");
     }
+  }
+  for (const bucket of ACTIVITY_BUCKETS) {
+    const b = withGeneration[bucket];
+    buckets[bucket] = {
+      generation: b.generation,
+      context_window: b.contextWindow,
+      tool_calls: b.toolCalls,
+      touched: b.touched || b.activeMs > 0,
+      generation_orientation: b.genOrientation,
+      context_window_orientation: b.windowOrientation,
+      active_ms: b.activeMs,
+      active_ms_orientation: b.activeMsOrientation,
+    };
   }
   return {
     id: sessionId,
@@ -2158,6 +2149,10 @@ function loadCheckpoint(
   try {
     const json = zstdDecompressSync(row.state_blob).toString("utf8");
     const state = JSON.parse(json) as IncrementalCheckpointState;
+    if (Number(state.version) === CHECKPOINT_VERSION_WITH_REBUILDABLE_ECONOMICS) {
+      state.version = CHECKPOINT_VERSION;
+      state.economics = { ...createEmptyEconomics(), valid: false };
+    }
     if (state.version !== CHECKPOINT_VERSION) {
       return null;
     }
@@ -2442,7 +2437,7 @@ export function buildAndPersistCheckpointAfterFullWrite(
   const enrich = createEmptyEnrich();
   const modelUsage = createEmptyModelUsage();
   const contextWindow = createEmptyContextWindow();
-  const economics = createEmptyEconomics(tool);
+  const economics = createEmptyEconomics();
   const claudeBilledRuntime: Record<string, ClaudeBilledRuntime> | undefined =
     tool === "claude_code" ? nullRecord<ClaudeBilledRuntime>() : undefined;
   const piToolUses: Record<string, PiToolUseAnchor> | undefined =
@@ -2582,8 +2577,7 @@ export function buildAndPersistCheckpointAfterFullWrite(
   }
   compactPiToolUses(piToolUses, MAX_PI_TOOL_USES_WINDOW);
 
-  const ok = foldEconomicsDelta(economics, tool, s.startedAt, econBlocks, econToolCalls, []);
-  economics.valid = ok;
+  foldEconomicsDelta(economics, tool, s.startedAt, econBlocks, econToolCalls, []);
 
   let codexLatestAssistantMessageId: number | null | undefined;
   if (tool === "codex") {
@@ -3227,7 +3221,7 @@ export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAtt
         unbilledChangedExternally ||
         (modelChanged && (state.modelUsage.hasUnrecordedModelMessage || tool === "codex"));
       let needsContextWindowFallback = unbilledChangedExternally;
-      let needsEconomicsFallback = unbilledChangedExternally || !state.economics.valid;
+      let needsEconomicsRebuild = unbilledChangedExternally || !state.economics.valid;
 
       const replacedOldMessageIds = new Set<number>();
       if (
@@ -3247,7 +3241,7 @@ export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAtt
             if (runtime == null) {
               needsModelUsageFallback = true;
               needsContextWindowFallback = true;
-              needsEconomicsFallback = true;
+              needsEconomicsRebuild = true;
               continue;
             }
             clearUsage.run(runtime.messageId);
@@ -3255,7 +3249,7 @@ export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAtt
             if (unbilledMsgIdsBefore.has(runtime.messageId)) {
               needsModelUsageFallback = true;
               needsContextWindowFallback = true;
-              needsEconomicsFallback = true;
+              needsEconomicsRebuild = true;
             } else {
               applyModelUsageResolved(
                 state.modelUsage,
@@ -3270,11 +3264,25 @@ export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAtt
                 cache_read_tokens: runtime.usage.cacheRead,
                 cache_creation_tokens: runtime.usage.cacheCreation,
               });
-              if (oldCtx != null && oldCtx >= state.contextWindow.peakTokens) {
+              const replacement = newMessages.find(
+                (message) =>
+                  message.usage != null && claudeRequestId(message.raw) === unbilled.requestId,
+              );
+              const newCtx =
+                replacement == null
+                  ? null
+                  : countedContextTokens(replacement, tool, nextSummary.isSubagent);
+              const peakMayDrop = newCtx == null || (oldCtx != null && newCtx < oldCtx);
+              if (oldCtx != null && oldCtx >= state.contextWindow.peakTokens && peakMayDrop) {
                 needsContextWindowFallback = true;
               }
               state.contextWindow.pointCount = Math.max(0, state.contextWindow.pointCount - 1);
-              needsEconomicsFallback = true;
+              if (
+                runtime.usage.output > 0 &&
+                !dropBilledOutput(state.economics, runtime.messageId)
+              ) {
+                needsEconomicsRebuild = true;
+              }
             }
             delete state.claudeBilledRuntime[unbilled.requestId];
           }
@@ -3678,7 +3686,7 @@ export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAtt
                 outputBytes: 0,
                 callSeq: startSeq,
               });
-              needsEconomicsFallback = true;
+              needsEconomicsRebuild = true;
             }
           }
         }
@@ -3823,7 +3831,7 @@ export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAtt
         if (ownBilledModified) {
           needsModelUsageFallback = true;
           needsContextWindowFallback = true;
-          needsEconomicsFallback = true;
+          needsEconomicsRebuild = true;
         } else if (touchedExistingUnbilled) {
           refreshReasoningEstimate(db, sessionId, false);
         }
@@ -3889,16 +3897,12 @@ export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAtt
         );
       }
 
-      const shouldRecoverEconomicsFold =
-        tool === "claude_code" &&
-        (unbilledChangedExternally ||
-          ownBilledModified ||
-          touchedExistingUnbilled ||
-          (unbilledRowsBefore.length > 0 && !state.economics.valid));
       const effectiveSummary =
         costUsage === nextSummary.totals ? nextSummary : { ...nextSummary, totals: costUsage };
-      if (!needsEconomicsFallback) {
-        const econOk = foldEconomicsDelta(
+      if (needsEconomicsRebuild || continuesSettledResponse(state.economics, econBlocks)) {
+        state.economics = rebuildEconomicsFoldFromDb(db, sessionId, tool, nextSummary.startedAt);
+      } else {
+        foldEconomicsDelta(
           state.economics,
           tool,
           nextSummary.startedAt,
@@ -3906,30 +3910,11 @@ export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAtt
           econNewCalls,
           econMatchedResults,
         );
-        if (econOk) {
-          storeEconomicsVector(
-            db,
-            buildEconomicsVector(state.economics, sessionId, effectiveSummary, usageRows),
-          );
-        } else {
-          needsEconomicsFallback = true;
-        }
       }
-      if (needsEconomicsFallback) {
-        const rebuilt = shouldRecoverEconomicsFold
-          ? rebuildEconomicsFoldFromDb(db, sessionId, tool, nextSummary.startedAt)
-          : null;
-        if (rebuilt != null) {
-          state.economics = rebuilt;
-          storeEconomicsVector(
-            db,
-            buildEconomicsVector(state.economics, sessionId, effectiveSummary, usageRows),
-          );
-        } else {
-          materializeSessionEconomics(db, sessionId);
-          state.economics.valid = false;
-        }
-      }
+      storeEconomicsVector(
+        db,
+        buildEconomicsVector(state.economics, sessionId, effectiveSummary, usageRows),
+      );
 
       runStatement(
         db,

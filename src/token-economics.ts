@@ -69,6 +69,46 @@ export interface TokenEconomics {
   };
 }
 
+export type GenerationWeights = Record<ActivityBucket, Record<Phase, number>>;
+
+export function emptyGenerationWeights(): GenerationWeights {
+  return {
+    context: { orientation: 0, implementation: 0 },
+    planning: { orientation: 0, implementation: 0 },
+    code: { orientation: 0, implementation: 0 },
+    communicating: { orientation: 0, implementation: 0 },
+  };
+}
+
+export function generationByWeight(
+  outputTokens: number,
+  planningTokens: number,
+  weights: GenerationWeights,
+  hasCodeEdit: boolean,
+): GenerationWeights {
+  let orientationWeight = 0;
+  let totalWeight = 0;
+  for (const bucket of ACTIVITY_BUCKETS) {
+    orientationWeight += weights[bucket].orientation;
+    totalWeight += weights[bucket].orientation + weights[bucket].implementation;
+  }
+  const generated = emptyGenerationWeights();
+  const orientationShare = orientationWeight / (totalWeight || 1);
+  generated.planning.orientation += planningTokens * orientationShare;
+  generated.planning.implementation += planningTokens * (1 - orientationShare);
+  const visibleTokens = Math.max(0, outputTokens - planningTokens);
+  if (totalWeight === 0) {
+    generated.communicating[hasCodeEdit ? "implementation" : "orientation"] += visibleTokens;
+    return generated;
+  }
+  for (const bucket of ACTIVITY_BUCKETS) {
+    for (const phase of ["orientation", "implementation"] as const) {
+      generated[bucket][phase] += visibleTokens * (weights[bucket][phase] / totalWeight);
+    }
+  }
+  return generated;
+}
+
 interface SessionRow {
   id: number;
   tool: string;
@@ -843,35 +883,25 @@ function allocateGeneration(
       session.total_output_tokens,
       session.total_reasoning_tokens || session.est_reasoning_tokens,
     );
-    const assistantBlocks = sessionBlocks.filter(
-      (block) => block.role === "assistant" && block.type !== "thinking",
+    const weights = emptyGenerationWeights();
+    for (const block of sessionBlocks) {
+      if (block.role === "assistant" && block.type !== "thinking") {
+        const bucket = blockBucket(block.type, block.tool_name, block.tool_input);
+        const phase = phaseOf(boundaries, session.id, block.seq);
+        weights[bucket][phase] += Math.max(1, blockSize(block));
+      }
+    }
+    const generated = generationByWeight(
+      session.total_output_tokens,
+      planning,
+      weights,
+      boundaries.has(session.id),
     );
-    const orientationWeight = assistantBlocks
-      .filter((block) => phaseOf(boundaries, session.id, block.seq) === "orientation")
-      .reduce((sum, block) => sum + Math.max(1, blockSize(block)), 0);
-    const totalWeight =
-      assistantBlocks.reduce((sum, block) => sum + Math.max(1, blockSize(block)), 0) || 1;
-    addBucket(
-      buckets,
-      "planning",
-      planning * (orientationWeight / totalWeight),
-      session.id,
-      "orientation",
-    );
-    addBucket(
-      buckets,
-      "planning",
-      planning * (1 - orientationWeight / totalWeight),
-      session.id,
-      "implementation",
-    );
-    distribute(
-      session.id,
-      Math.max(0, session.total_output_tokens - planning),
-      assistantBlocks,
-      buckets,
-      boundaries,
-    );
+    for (const bucket of ACTIVITY_BUCKETS) {
+      const { orientation, implementation } = generated[bucket];
+      addBucket(buckets, bucket, orientation, session.id, "orientation");
+      addBucket(buckets, bucket, implementation, session.id, "implementation");
+    }
   }
 }
 
@@ -1123,42 +1153,6 @@ function distributeVisible(
       tokens * (item.weight / totalWeight),
       sessionId,
       phase,
-    );
-  }
-}
-
-function distribute(
-  sessionId: number,
-  tokens: number,
-  blocks: BlockRow[],
-  buckets: Map<ActivityBucket, MutableBucket>,
-  boundaries: Map<number, number>,
-): void {
-  if (tokens <= 0) {
-    return;
-  }
-  if (blocks.length === 0) {
-    addBucket(
-      buckets,
-      "communicating",
-      tokens,
-      sessionId,
-      boundaries.has(sessionId) ? "implementation" : "orientation",
-    );
-    return;
-  }
-  const weighted = blocks.map((block) => ({
-    block,
-    weight: Math.max(1, blockSize(block)),
-  }));
-  const totalWeight = weighted.reduce((sum, item) => sum + item.weight, 0);
-  for (const item of weighted) {
-    addBucket(
-      buckets,
-      blockBucket(item.block.type, item.block.tool_name, item.block.tool_input),
-      tokens * (item.weight / totalWeight),
-      sessionId,
-      phaseOf(boundaries, sessionId, item.block.seq),
     );
   }
 }

@@ -127,6 +127,27 @@ function at(minute: number, second = 0): string {
   return `2026-11-01T10:${String(minute).padStart(2, "0")}:${String(second).padStart(2, "0")}.000Z`;
 }
 
+function expectValidEconomicsTotals(db: Database): undefined {
+  const checkpoints = db.query("SELECT state_blob FROM ingest_checkpoint").all() as {
+    state_blob: Uint8Array;
+  }[];
+  expect(checkpoints.length).toBeGreaterThan(0);
+  for (const { state_blob } of checkpoints) {
+    const state = JSON.parse(new TextDecoder().decode(Bun.zstdDecompressSync(state_blob))) as {
+      economics: { valid: boolean };
+    };
+    expect(state.economics.valid).toBe(true);
+  }
+}
+
+function oneSyncPerRecord(path: string, records: Rec[]): ScenarioStep[] {
+  return records.map((record, i) => ({
+    label: `record ${i}`,
+    mutations: [i === 0 ? write(path, [record]) : append(path, [record])],
+    afterSync: expectValidEconomicsTotals,
+  }));
+}
+
 function append(path: string, records: Rec[]): FileMutation {
   return { op: "append", path, content: jsonl(records) };
 }
@@ -968,6 +989,93 @@ describe("incremental ingest matches a fresh ingest: Claude Code", () => {
       ["msg_shared_a", `claude_code:${FORK}`],
     ]);
   });
+
+  test("a replaced chunk lowers the context peak when its replacement is smaller or on a sidechain", () => {
+    for (const [name, input, extra] of [
+      ["smaller", 40, {}],
+      ["sidechain", 9000, { isSidechain: true }],
+    ] as const) {
+      const S = "c1e00000-0000-4000-8000-000000000032";
+      const response = (uuid: string, second: number, tokens: Rec, more: Rec = {}): Rec =>
+        cAssistant(S, uuid, null, at(40, second), {
+          requestId: "req_peak",
+          messageId: "msg_peak",
+          usage: tokens,
+          content: [{ type: "text", text: `Chunk ${uuid}` }],
+          extra: more,
+        });
+      const { snapshot } = runDifferentialScenario({
+        name: `claude-context-peak-${name}`,
+        steps: oneSyncPerRecord(claudePath(S), [
+          cUser(S, "u1", null, at(40), "Track the context peak"),
+          cAssistant(S, "a1", null, at(40, 1), {
+            requestId: "req_first",
+            messageId: "msg_first",
+            usage: usage(500, 20),
+            content: [{ type: "text", text: "First" }],
+          }),
+          response("a2", 2, usage(9000, 5)),
+          response("a3", 3, usage(input, 60), extra),
+        ]),
+        queries: [],
+      });
+      expect(sessionRow(snapshot, `claude_code:${S}`).peak_context_tokens).toBe(500);
+    }
+  });
+
+  test("responses split across syncs keep economics totals valid from the first prompt on", () => {
+    const S = "c1d00000-0000-4000-8000-000000000031";
+    const chunk = (
+      uuid: string,
+      second: number,
+      response: string,
+      output: number,
+      content: unknown[],
+      extra: Rec = {},
+    ): Rec =>
+      cAssistant(S, uuid, null, at(30, second), {
+        requestId: `req_${response}`,
+        messageId: `msg_${response}`,
+        usage: usage(1100, output, 700),
+        content,
+        extra,
+      });
+    const thinking = (text: string): unknown => ({ type: "thinking", thinking: text });
+    const text = (value: string): unknown => ({ type: "text", text: value });
+    const tool = (id: string, name: string, input: Rec): unknown => ({
+      type: "tool_use",
+      id,
+      name,
+      input,
+    });
+    const sidechain = { isSidechain: true };
+    const { snapshot } = runDifferentialScenario({
+      name: "claude-split-responses",
+      steps: oneSyncPerRecord(claudePath(S), [
+        cUser(S, "u1", null, at(30), "Split every response"),
+        chunk("a1", 1, "same", 307, [thinking("The usage repeats on every chunk.")]),
+        chunk("a2", 2, "same", 307, [text("Reading the module.")]),
+        chunk("a3", 3, "same", 307, [tool("toolu_1", "Read", { file_path: `${CWD}/a.ts` })]),
+        cUser(S, "u2", null, at(30, 4), [toolResult("toolu_1", "export const a = 1;")]),
+        chunk("b1", 5, "grows", 3, [thinking("The usage grows on every chunk.")]),
+        chunk("b2", 6, "grows", 111, [text("Editing the module now.")]),
+        chunk("c1", 7, "between", 53, [thinking("A sidechain replies in between.")], sidechain),
+        chunk("b3", 8, "grows", 419, [
+          tool("toolu_2", "Edit", { file_path: `${CWD}/a.ts`, old_string: "1", new_string: "2" }),
+        ]),
+        chunk("c2", 9, "between", 71, [text("The sidechain is done.")], sidechain),
+        cUser(S, "u3", null, at(30, 10), [toolResult("toolu_2", "File updated")]),
+        chunk("d1", 11, "last", 0, [thinking("No output is billed yet.")]),
+        chunk("d2", 12, "last", 97, [text("Changed the constant to two.")]),
+      ]),
+      queries: ["module", "sidechain"],
+    });
+    expect(
+      rowsOf(snapshot, "message", `claude_code:${S}`)
+        .filter((m) => m.output_tokens != null)
+        .map((m) => m.output_tokens),
+    ).toEqual([307, 419, 71, 97]);
+  });
 });
 
 function codexLine(ts: string, type: string, payload: unknown, ordinal?: number): Rec {
@@ -990,6 +1098,84 @@ function tokenCount(total: Rec, last: Rec): Rec {
 }
 
 describe("incremental ingest matches a fresh ingest: Codex", () => {
+  test("a rollout that grows past 256 assistant blocks keeps economics totals valid", () => {
+    const SESSION = "019a0000-0000-7000-8000-00000000c0f0";
+    const path = `${SOURCE_ROOTS.codex}/sessions/2026/11/01/rollout-2026-11-01T09-00-00-${SESSION}.jsonl`;
+    const start = Date.UTC(2026, 10, 1, 9);
+    let elapsed = 0;
+    let output = 0;
+    const line = (type: string, payload: unknown): Rec => {
+      elapsed += 1_700;
+      return codexLine(new Date(start + elapsed).toISOString(), type, payload);
+    };
+    const turn = (n: number): Rec[] => {
+      output += 137 + n;
+      const patch = `*** Begin Patch\n*** Add File: f${n}.ts\n+${"x".repeat(n % 13)}\n*** End Patch`;
+      const edits = n >= 40 && n % 3 === 0;
+      const totals = { input_tokens: 900 * n, cached_input_tokens: 700 * n, output_tokens: output };
+      return [
+        line("response_item", cxMessage("assistant", `Step ${n} ${"detail ".repeat(n % 7)}`)),
+        line("response_item", {
+          type: "function_call",
+          name: edits ? "apply_patch" : "exec_command",
+          call_id: `call_${n}`,
+          arguments: JSON.stringify(edits ? { input: patch } : { cmd: `rg step${n}` }),
+        }),
+        line("response_item", {
+          type: "function_call_output",
+          call_id: `call_${n}`,
+          output: `result ${n}`,
+        }),
+        line(
+          "event_msg",
+          tokenCount(
+            { ...totals, reasoning_output_tokens: 31 * n },
+            {
+              input_tokens: 900,
+              cached_input_tokens: 700,
+              output_tokens: 137 + n,
+              reasoning_output_tokens: 31,
+            },
+          ),
+        ),
+      ];
+    };
+    const turns = (from: number, to: number): Rec[] =>
+      Array.from({ length: to - from }, (_, i) => turn(from + i)).flat();
+    const { snapshot } = runDifferentialScenario({
+      name: "codex-over-256-blocks",
+      steps: [
+        {
+          label: "below the old limit, before the first edit",
+          mutations: [
+            write(path, [
+              line("session_meta", { id: SESSION, cwd: CWD, cli_version: "0.120.0" }),
+              line("turn_context", { cwd: CWD, model: "gpt-5.4", effort: "high" }),
+              line("response_item", cxMessage("user", "Work through every step")),
+              ...turns(1, 30),
+            ]),
+          ],
+          afterSync: expectValidEconomicsTotals,
+        },
+        ...[60, 120, 127, 129, 131, 200].map((to, i, ends) => ({
+          label: `up to turn ${to}`,
+          mutations: [append(path, turns(ends[i - 1] ?? 30, to))],
+          afterSync: expectValidEconomicsTotals,
+        })),
+      ],
+      queries: ["Step 199"],
+    });
+    const key = `codex:${SESSION}`;
+    const assistantBlocks = rowsOf(snapshot, "message", key).filter((m) => m.role === "assistant");
+    expect(assistantBlocks.length).toBeGreaterThan(256);
+    const [economics] = rowsOf(snapshot, "session_economics", key);
+    const vector = economics?.vector as
+      | { buckets: Record<string, { generation: number; generation_orientation: number }> }
+      | undefined;
+    expect(vector?.buckets.code?.generation).toBeGreaterThan(0);
+    expect(vector?.buckets.planning?.generation_orientation).toBeGreaterThan(0);
+  });
+
   test("a rollout appended across token counts, MCP events, compaction, and a forked subagent", () => {
     const PARENT = "019a0000-0000-7000-8000-00000000c0de";
     const CHILD = "019a0000-0000-7000-8000-00000000c0df";

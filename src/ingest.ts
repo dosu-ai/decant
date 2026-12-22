@@ -41,6 +41,7 @@ import {
   asBoolean,
   asInteger,
   asString,
+  assertJsonDepth,
   byteLength,
   canonicalJson,
   get,
@@ -313,7 +314,9 @@ function discoverConfiguredCandidatePaths(
       isSessionJsonl(pathBasename(transcriptPath))
     ) {
       out.push({ tool: "claude_code", path: transcriptPath, archived: false });
-      continue;
+      if (transcriptPath === rawPath) {
+        continue;
+      }
     }
     if (isRegularFileNoSymlinks(codexSessionsDir, rawPath) && isCodexRollout(name)) {
       out.push({ tool: "codex", path: rawPath, archived: false });
@@ -879,7 +882,9 @@ export function sync(
               fileAction = "done";
             } else if (isIncrementalTool(file.tool)) {
               if (file.tool === "claude_code") {
-                sidecarMeta = readClaudeSidecarMeta(file.path) ?? changedSidecar;
+                sidecarMeta = transcriptUnchanged
+                  ? changedSidecar
+                  : (readClaudeSidecarMeta(file.path) ?? changedSidecar);
               }
               if (
                 prior != null &&
@@ -4410,6 +4415,10 @@ function claudeTranscriptPath(path: string): string {
     : path;
 }
 
+/** Linux stamps files from a coarse clock that runs behind `Date.now()`, and
+ * exFAT rounds to two seconds. */
+const FILE_CLOCK_LAG_SECS = 2;
+
 function changedClaudeSidecar(
   db: Database,
   path: string,
@@ -4428,7 +4437,8 @@ function changedClaudeSidecar(
   }
   if (
     stats?.isFile() !== true ||
-    (!namedPaths.has(sidecarPath) && mtimeSecs(stats) < (prior.ingested_at ?? 0))
+    (!namedPaths.has(sidecarPath) &&
+      mtimeSecs(stats) < (prior.ingested_at ?? 0) - FILE_CLOCK_LAG_SECS)
   ) {
     return null;
   }
@@ -4458,7 +4468,9 @@ function readClaudeSidecarMeta(path: string): Json | null {
     return null;
   }
   try {
-    return JSON.parse(content) as Json;
+    const meta = JSON.parse(content) as Json;
+    assertJsonDepth(meta);
+    return meta;
   } catch {
     return null;
   }

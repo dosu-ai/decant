@@ -198,6 +198,7 @@ export function reconcileBilledRequestsIncremental(
       if (owner.session_id === sessionId) {
         if (replacedOldMessageIds.has(owner.message_id) && owner.message_id !== entry.messageId) {
           claim.run(entry.requestId, sessionId, entry.messageId);
+          settle(db, entry.requestId, null, NO_SESSIONS, changes);
         }
         continue;
       }

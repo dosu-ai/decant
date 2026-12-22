@@ -676,6 +676,62 @@ describe("a file whose session ID changes", () => {
     });
   });
 
+  describe.each(WITHOUT_RECORDS)("a Codex rollout holding $name", ({ content }) => {
+    const original = fixture("codex", "sample.jsonl");
+    function emptyThenMove(db: Database, roots: Required<Roots>, beforeMove?: () => void): string {
+      const path = join(roots.codexDir, "sessions", "rollout-sample.jsonl");
+      write(path, original);
+      sync(db, roots);
+      write(path, content(original));
+      sync(db, roots);
+      beforeMove?.();
+      const target = join(roots.codexDir, "archived_sessions", "rollout-sample.jsonl");
+      mkdirSync(dirname(target), { recursive: true });
+      renameSync(path, target);
+      sync(db, roots);
+      return target;
+    }
+
+    test("keeps its one session when it moves to the archive", () => {
+      withArchive((db, roots) => {
+        const target = emptyThenMove(db, roots);
+        expect(
+          db
+            .query("SELECT source_session_id, message_count, source_path, is_archived FROM session")
+            .all(),
+        ).toEqual([
+          {
+            source_session_id: "sess-codex-1",
+            message_count: 4,
+            source_path: target,
+            is_archived: 1,
+          },
+        ]);
+        expect(db.query("SELECT path FROM ingest_source").all()).toEqual([{ path: target }]);
+        expect(sync(db, roots)).toMatchObject({ ingested: 0, skipped: 1, issues: 0 });
+
+        const { id } = db.query("SELECT id FROM session").get() as { id: number };
+        setSessionUserState(db, id, "deleted");
+        expect(count(db, "session")).toBe(0);
+        expect(count(db, "ingest_issue")).toBe(0);
+      });
+    });
+
+    test("stays deleted when it moves to the archive", () => {
+      withArchive((db, roots) => {
+        const target = emptyThenMove(db, roots, () => {
+          const { id } = db.query("SELECT id FROM session").get() as { id: number };
+          setSessionUserState(db, id, "deleted");
+        });
+        expect(count(db, "session")).toBe(0);
+        expect(count(db, "ingest_issue")).toBe(0);
+        write(target, original);
+        sync(db, roots);
+        expect(count(db, "session")).toBe(0);
+      });
+    });
+  });
+
   test("a Codex rollout first seen empty and then archived is one session", () => {
     withArchive((db, roots) => {
       const path = join(roots.codexDir, "sessions", "rollout-sample.jsonl");

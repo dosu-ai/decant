@@ -2721,6 +2721,7 @@ function keepArchivedSessionInTx(
   parsed: ParsedSession,
 ): KeptOutcome | null {
   const { path, tool } = prepared.file;
+  const moved = followCodexArchiveMove(db, prepared.file);
   const source = queryRow<{
     session_id: number | null;
     status: IngestStatus | null;
@@ -2758,8 +2759,39 @@ function keepArchivedSessionInTx(
     sessionId,
     source?.status === "skipped_deleted" ? "skipped_deleted" : hasIssues ? "ok_with_issues" : "ok",
   );
-  const diagnosticsChanged = issues.length > 0 || source?.unparsed === 1;
-  return { kind: "kept", changedSessionId: diagnosticsChanged ? sessionId : null, issues };
+  const changed = moved || issues.length > 0 || source?.unparsed === 1;
+  return { kind: "kept", changedSessionId: changed ? sessionId : null, issues };
+}
+
+function followCodexArchiveMove(db: Database, file: SourceFile): boolean {
+  if (
+    file.tool !== "codex" ||
+    !file.archived ||
+    queryRow(db, "SELECT 1 FROM ingest_source WHERE path = ?1", [file.path]) != null
+  ) {
+    return false;
+  }
+  const name = pathBasename(file.path);
+  const origins = queryRows<{ path: string; session_id: number | null }>(
+    db,
+    `SELECT path, session_id FROM ingest_source
+      WHERE tool = 'codex' AND (session_id IS NOT NULL OR status = 'skipped_deleted')`,
+  ).filter((row) => pathBasename(row.path) === name && movedToCodexArchive(row.path, file));
+  const origin = origins[0];
+  if (origin == null || origins.length > 1) {
+    return false;
+  }
+  runStatement(db, "UPDATE ingest_source SET path = ?2 WHERE path = ?1", [origin.path, file.path]);
+  runStatement(db, "UPDATE ingest_issue SET source_path = ?2 WHERE source_path = ?1", [
+    origin.path,
+    file.path,
+  ]);
+  runStatement(db, "DELETE FROM ingest_checkpoint WHERE path = ?1", [origin.path]);
+  runStatement(db, "UPDATE session SET source_path = ?2, is_archived = 1 WHERE id = ?1", [
+    origin.session_id,
+    file.path,
+  ]);
+  return true;
 }
 
 function insertIngestIssues(db: Database, path: string, issues: readonly Issue[]): void {

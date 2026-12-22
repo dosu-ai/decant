@@ -1,8 +1,5 @@
 export type StructuredTranscriptKind =
-  | "collaboration"
-  | "collaboration-mode"
-  | "realtime-ended"
-  | "realtime-handoff";
+  "collaboration" | "collaboration-mode" | "realtime-ended" | "realtime-handoff";
 
 export type StructuredTranscriptSpeaker = "assistant" | "user";
 

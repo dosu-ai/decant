@@ -377,15 +377,7 @@ export type BadgeTone =
   | "meta";
 
 export type BrandIconName =
-  | "anthropic"
-  | "claude"
-  | "openai"
-  | "gemini"
-  | "opencode"
-  | "cursor"
-  | "copilot"
-  | "zai"
-  | "meta";
+  "anthropic" | "claude" | "openai" | "gemini" | "opencode" | "cursor" | "copilot" | "zai" | "meta";
 
 export type IconName =
   | "archive"

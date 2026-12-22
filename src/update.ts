@@ -103,14 +103,7 @@ export function isNewerVersion(candidate: string, current: string): boolean {
 }
 
 export type InstallChannel =
-  | "npm"
-  | "npx"
-  | "npm-local"
-  | "homebrew"
-  | "installer"
-  | "standalone"
-  | "docker"
-  | "source";
+  "npm" | "npx" | "npm-local" | "homebrew" | "installer" | "standalone" | "docker" | "source";
 
 export interface InstallInfo {
   channel: InstallChannel;

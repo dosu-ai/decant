@@ -2,8 +2,7 @@ import type { Database } from "bun:sqlite";
 import { findSessionsByRef, type SessionRefMatch } from "../query.ts";
 
 export type SessionRefResolution =
-  | { ok: true; id: number }
-  | { ok: false; code: 1 | 2; message: string };
+  { ok: true; id: number } | { ok: false; code: 1 | 2; message: string };
 
 export function resolveSessionRef(db: Database, ref: string): SessionRefResolution {
   const { byId, bySourceId } = findSessionsByRef(db, ref);

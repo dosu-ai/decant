@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { withImmediateTransaction } from "./db.ts";
 import { MESSAGE_METADATA_SQL } from "./message-storage.ts";
+import { canonicalModelId } from "./model-identity.ts";
 import { queryRow, queryRows, runStatement } from "./sqlite-statements.ts";
 
 const DEFAULT_WINDOW_TOKENS = 200_000;
@@ -16,6 +17,8 @@ const ONE_MILLION_CLAUDE_FAMILIES = [
 const GEMINI_LONG_CONTEXT_TOKENS = 1_000_000;
 const GEMINI_SMALL_CONTEXT_TOKENS = 128_000;
 
+const ONE_MILLION_SETTING = /\[(?:[^\]]*\bcontext=)?1m[,\]]/i;
+
 export function inferClaudeContextWindowTokens(model: string | null, maxSeen: number): number {
   if (maxSeen > DEFAULT_WINDOW_TOKENS) {
     return EXTENDED_WINDOW_TOKENS;
@@ -23,9 +26,12 @@ export function inferClaudeContextWindowTokens(model: string | null, maxSeen: nu
   if (model == null) {
     return DEFAULT_WINDOW_TOKENS;
   }
-  // Drop the "[1m]" context suffix and a Vertex "@date" snapshot so every
+  if (ONE_MILLION_SETTING.test(model)) {
+    return EXTENDED_WINDOW_TOKENS;
+  }
+  // Drop a Vertex "@date" snapshot so every
   // spelling of one model reaches the same family pattern.
-  const normalized = model
+  const normalized = canonicalModelId(model)
     .toLowerCase()
     .replace(/[[@].*$/, "")
     .replace(/[._/:]/g, "-");
@@ -370,6 +376,32 @@ export function contextWindowForSession(
 }
 
 const CONTEXT_WINDOW_NOT_MATERIALIZED_SQL = "peak_context_tokens IS NULL";
+
+/** Marks a stored Claude window for recalculation when its model now implies
+ * another size. */
+export function invalidateStaleClaudeWindow(db: Database, sessionId: number): void {
+  const session = queryRow<{
+    tool: string;
+    model: string | null;
+    peak: number | null;
+    window: number | null;
+  }>(
+    db,
+    `SELECT tool, model, peak_context_tokens AS peak, context_window_tokens AS window
+       FROM session WHERE id = ?1`,
+    [sessionId],
+  );
+  if (
+    session == null ||
+    (session.peak ?? 0) <= 0 ||
+    !(session.tool === "claude_code" || (session.tool === "atif" && isClaudeModel(session.model)))
+  ) {
+    return;
+  }
+  if (inferClaudeContextWindowTokens(session.model, session.peak ?? 0) !== session.window) {
+    runStatement(db, "UPDATE session SET peak_context_tokens = NULL WHERE id = ?1", [sessionId]);
+  }
+}
 
 export function materializeContextWindow(db: Database, sessionId: number): boolean {
   const timeline = contextWindowForSession(db, sessionId);

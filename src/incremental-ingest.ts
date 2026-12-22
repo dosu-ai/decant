@@ -65,6 +65,7 @@ import {
   type TokenUsage,
   type Tool,
 } from "./model.ts";
+import { isRecordedModel } from "./model-identity.ts";
 import {
   MODEL_USAGE_FORMAT_VERSION,
   type ModelUsageRow,
@@ -1052,10 +1053,6 @@ function workTypeFromEnrich(enrich: EnrichFoldState): WorkType | null {
     return "feature";
   }
   return null;
-}
-
-function isRecordedModel(model: string | null): model is string {
-  return model != null && model !== "" && !/^<.*>$/.test(model);
 }
 
 function isPriceableModel(model: string): boolean {

@@ -1,4 +1,3 @@
-import { isPriceable } from "../cost.ts";
 import { linkageIssues } from "../diagnostics.ts";
 import {
   asBoolean,
@@ -23,7 +22,7 @@ import {
   summarizeReasoningEfforts,
   type TokenUsage,
 } from "../model.ts";
-import { compareCodePoints } from "../order.ts";
+import { mostUsedModel } from "../model-identity.ts";
 import { preview } from "../tools.ts";
 import {
   block,
@@ -388,7 +387,7 @@ export function claudeSessionFromState(
   }
   const anyThinking = state.settledHasThinking || turns.some((turn) => turn.hasThinking);
 
-  const model = primaryModelFromCounts(state.modelCounts) ?? state.sessionModel;
+  const model = mostUsedModel(Object.entries(state.modelCounts)) ?? state.sessionModel;
   const { spawnToolUseId, agentType, spawnDepth } = claudeSpawnFields(state.sidecarMeta);
   const isSubagent =
     state.pathIndicatesSubagent || (state.sawSidechainRecord && !state.sawMainRecord);
@@ -541,33 +540,6 @@ function truncate(value: string, max: number): string {
 
 function firstText(message: NormalizedMessage): string | null {
   return message.blocks.find((block) => block.blockType === "text")?.text ?? null;
-}
-
-function primaryModelFromCounts(counts: Record<string, number>): string | null {
-  let best: { model: string; count: number } | null = null;
-  for (const [model, count] of Object.entries(counts)) {
-    if (best == null || compareModelCandidate(model, count, best.model, best.count) > 0) {
-      best = { model, count };
-    }
-  }
-  return best?.model ?? null;
-}
-
-function compareModelCandidate(
-  model: string,
-  count: number,
-  otherModel: string,
-  otherCount: number,
-): number {
-  const priceable = Number(isPriceable(model)) - Number(isPriceable(otherModel));
-  if (priceable !== 0) {
-    return priceable;
-  }
-  const frequency = count - otherCount;
-  if (frequency !== 0) {
-    return frequency;
-  }
-  return compareCodePoints(otherModel, model);
 }
 
 function simpleMessage(value: Json, role: Role, seq: number): NormalizedMessage {

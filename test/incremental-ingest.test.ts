@@ -86,7 +86,11 @@ import {
   SYNC_STATE_RECOMMENDATIONS_PENDING,
   SYNC_STATE_RECOMMENDATIONS_REFRESH_SEQ,
 } from "../src/sync-state.ts";
-import { computeSessionEconomicsVectors, tokenEconomics } from "../src/token-economics.ts";
+import {
+  computeSessionEconomicsVectors,
+  tokenEconomics,
+  tokenEconomicsForSession,
+} from "../src/token-economics.ts";
 import { SyncStatusStore } from "../src/watch.ts";
 import { assertDatabaseIntegrity, captureCanonicalSnapshot } from "./helpers/ingest-oracle.ts";
 
@@ -3200,6 +3204,7 @@ describe("price tiers across an upgrade and an append", () => {
 
   for (const [format, stored, version] of [
     ["usage format 3", 3, undefined],
+    ["usage format 5", 5, undefined],
     ["no usage format, as v0.19.0 wrote it", undefined, 8],
     // A version 9 writer keeps a usage format it does not know about, so the
     // format alone cannot show that its tiers are current.
@@ -3217,7 +3222,9 @@ describe("price tiers across an upgrade and an append", () => {
 
           // Rewrite the archive as the older release left it: the request was
           // recorded at the standard tier in the rows and in the checkpoint.
-          db.exec("UPDATE session_model_usage SET tier = 'standard', format_version = 3");
+          db.query("UPDATE session_model_usage SET tier = 'standard', format_version = ?1").run(
+            stored === 5 ? 5 : 3,
+          );
           const row = db.query("SELECT state_blob FROM ingest_checkpoint").get() as {
             state_blob: Uint8Array;
           };
@@ -3251,6 +3258,309 @@ describe("price tiers across an upgrade and an append", () => {
       });
     }
   }
+});
+
+describe("model rates across an upgrade and an append", () => {
+  function piSession(model: string): string {
+    const start = { type: "session", version: 3, id: "pi-rate", cwd: "/home/dev/work/app" };
+    return `${JSON.stringify({ ...start, timestamp: "2026-11-01T10:00:00.000Z" })}\n${piTurn(model, 1)}`;
+  }
+
+  function piTurn(model: string, turn: number): string {
+    const timestamp = `2026-11-01T10:0${turn}:00.000Z`;
+    const user = { role: "user", content: [{ type: "text", text: `Prompt ${turn}` }] };
+    const assistant = {
+      role: "assistant",
+      model,
+      stopReason: "stop",
+      usage: {
+        input: 1_000_000,
+        output: 1_000_000,
+        cacheRead: 0,
+        cacheWrite: 0,
+        cost: { total: 2.5 },
+      },
+      content: [{ type: "text", text: `Reply ${turn}` }],
+    };
+    return [
+      { type: "message", id: `u${turn}`, parentId: `a${turn - 1}`, timestamp, message: user },
+      { type: "message", id: `a${turn}`, parentId: `u${turn}`, timestamp, message: assistant },
+    ]
+      .map((line) => `${JSON.stringify(line)}\n`)
+      .join("");
+  }
+
+  function costs(db: Database): unknown {
+    return {
+      session: db.query("SELECT estimated_cost_usd FROM session").get(),
+      usage: db
+        .query(
+          `SELECT model, tier, requests, input_tokens, reported_cost_usd, format_version
+             FROM session_model_usage`,
+        )
+        .all(),
+      totals: tokenEconomicsForSession(db, 1)?.totals,
+    };
+  }
+
+  function leaveAsUsageFormat(
+    format: number,
+    db: Database,
+    old: { cost: number; reported: number | null },
+    ingestRevision: number,
+  ): void {
+    db.query(
+      "UPDATE session_model_usage SET reported_cost_usd = ?1, format_version = ?2 WHERE session_id = 1",
+    ).run(old.reported, format);
+    db.query("UPDATE session SET estimated_cost_usd = ?1").run(old.cost);
+    db.query("UPDATE ingest_source SET ingest_revision = ?1").run(ingestRevision);
+    const row = db.query("SELECT state_blob FROM ingest_checkpoint").get() as {
+      state_blob: Uint8Array;
+    };
+    const state = JSON.parse(new TextDecoder().decode(Bun.zstdDecompressSync(row.state_blob)));
+    expect(state.modelUsage.unpricedReportedTotal).toBeNumber();
+    state.modelUsageFormat = format;
+    state.modelUsage.unpricedReportedTotal = old.reported ?? 0;
+    db.query("UPDATE ingest_checkpoint SET state_blob = ?1").run(
+      Bun.zstdCompressSync(JSON.stringify(state)),
+    );
+  }
+
+  for (const { model, old, costPerTurn } of [
+    // Formats 4 and 5 billed this ID at GPT-5's rate and dropped the cost Pi recorded.
+    { model: "gpt-5.6-latest", old: { cost: 11.25, reported: null }, costPerTurn: 2.5 },
+    // Formats 4 and 5 had no rate for this route and showed the cost Pi recorded.
+    {
+      model: "openrouter/openai/gpt-5.6-sol",
+      old: { cost: 2.5, reported: 2.5 },
+      costPerTurn: 35,
+    },
+  ]) {
+    for (const [format, revision] of [
+      [4, INGEST_PIPELINE_REVISION - 1],
+      [5, INGEST_PIPELINE_REVISION - 1],
+      [5, INGEST_PIPELINE_REVISION],
+    ] as const) {
+      test(`${model} is repriced on upgrade from usage format ${format} at ingest revision ${revision} and after appends`, () => {
+        const { dir, dbPath, config } = freshCase();
+        const file = join(config.piDir ?? "", "--work--", "2026-11-01T10-00-00-000Z_pi-rate.jsonl");
+        writeFileSync(file, piSession(model));
+        const db = openDb(dbPath);
+        const freshDb = openDb(join(dir, "fresh.db"));
+        try {
+          expect(sync(db, config).ingested).toBe(1);
+          leaveAsUsageFormat(format, db, old, revision);
+
+          sync(db, config);
+          expect(costs(db)).toMatchObject({ session: { estimated_cost_usd: costPerTurn } });
+
+          leaveAsUsageFormat(format, db, old, revision);
+          appendFileSync(file, piTurn(model, 2));
+          expect(sync(db, config).ingested).toBe(1);
+          expect(sync(freshDb, config).ingested).toBe(1);
+          expect(costs(db)).toEqual(costs(freshDb));
+          expect(costs(db)).toMatchObject({
+            session: { estimated_cost_usd: costPerTurn * 2 },
+            usage: [{ model, requests: 2 }],
+          });
+
+          appendFileSync(file, piTurn(model, 3));
+          expect(sync(db, config).ingested).toBe(1);
+          expect(costs(db)).toMatchObject({ session: { estimated_cost_usd: costPerTurn * 3 } });
+        } finally {
+          closeDb(db);
+          closeDb(freshDb);
+        }
+      });
+    }
+
+    for (const format of [4, 5]) {
+      test(`${model} is repriced on upgrade from usage format ${format} when its source file is gone`, () => {
+        const { dbPath, config } = freshCase();
+        const file = join(config.piDir ?? "", "--work--", "2026-11-01T10-00-00-000Z_pi-rate.jsonl");
+        writeFileSync(file, piSession(model));
+        const db = openDb(dbPath);
+        try {
+          expect(sync(db, config).ingested).toBe(1);
+          leaveAsUsageFormat(format, db, old, INGEST_PIPELINE_REVISION - 1);
+          rmSync(file);
+          sync(db, config);
+          expect(costs(db)).toMatchObject({
+            session: { estimated_cost_usd: costPerTurn },
+            usage: [{ model, requests: 1, format_version: MODEL_USAGE_FORMAT_VERSION }],
+          });
+        } finally {
+          closeDb(db);
+        }
+      });
+    }
+  }
+});
+
+describe("Claude session model across an upgrade and an append", () => {
+  function request(turn: number, ...models: (string | null)[]): string {
+    return models.map((model, part) => record(turn, part, model, { id: `msg-${turn}` })).join("");
+  }
+
+  function requestWithoutMessageId(turn: number, ...models: (string | null)[]): string {
+    return models.map((model, part) => record(turn, part, model, {})).join("");
+  }
+
+  function record(
+    turn: number,
+    part: number,
+    model: string | null,
+    messageId: { id?: string },
+  ): string {
+    return `${JSON.stringify({
+      type: "assistant",
+      uuid: `a-${turn}-${part}`,
+      requestId: `req-${turn}`,
+      sessionId: "c-model",
+      cwd: "/home/dev/work/app",
+      timestamp: `2026-11-01T10:0${turn}:0${part}.000Z`,
+      message: {
+        ...messageId,
+        role: "assistant",
+        ...(model == null ? {} : { model }),
+        usage: { input_tokens: 1_000_000, output_tokens: 0 },
+        content: [{ type: "text", text: `Reply ${turn} part ${part}` }],
+      },
+    })}\n`;
+  }
+
+  const cases = [
+    {
+      name: "a request split over records without a message ID counts every record",
+      requests: [
+        request(1, "claude-sonnet-4-6"),
+        requestWithoutMessageId(2, "private-model", "private-model", "private-model"),
+        request(3, null),
+        request(4, "claude-sonnet-4-6"),
+      ],
+      expected: { model: "private-model", estimated_cost_usd: 6 },
+    },
+    {
+      name: "a model named only on a later record of a request counts",
+      requests: [
+        request(1, "private-model"),
+        request(2, null, "claude-sonnet-4-6", "claude-sonnet-4-6"),
+        request(3, null),
+      ],
+      expected: { model: "claude-sonnet-4-6", estimated_cost_usd: 6 },
+    },
+    {
+      name: "the spellings of one model count together",
+      requests: [
+        request(1, "claude-opus-5-6"),
+        request(2, "private-model"),
+        request(3, "private-model"),
+        request(4, null),
+        request(5, "claude-opus-5-6[1m]"),
+        request(6, "anthropic/claude-opus-5.6"),
+      ],
+      expected: { model: "anthropic/claude-opus-5.6", estimated_cost_usd: 16 },
+    },
+    {
+      name: "a model without a rate can be the most used one",
+      requests: [
+        request(1, "claude-sonnet-4-6"),
+        request(2, "private-model"),
+        request(3, "private-model"),
+        request(4, null),
+      ],
+      expected: { model: "private-model", estimated_cost_usd: 3 },
+    },
+  ];
+
+  function session(db: Database): unknown {
+    return db.query("SELECT model, estimated_cost_usd FROM session").get();
+  }
+
+  for (const { name, requests, expected } of cases) {
+    test(`${name}, on a full import and after appends`, () => {
+      const { dbPath, config } = freshCase();
+      const file = join(config.claudeDir, "proj", "c-model.jsonl");
+      writeFileSync(file, requests[0] ?? "");
+      const db = openDb(dbPath);
+      const freshDb = openDb(join(config.claudeDir, "..", "fresh.db"));
+      try {
+        sync(db, config);
+        for (const next of requests.slice(1)) {
+          appendFileSync(file, next);
+          sync(db, config);
+        }
+        sync(freshDb, config);
+        expect(session(freshDb)).toEqual(expected);
+        expect(session(db)).toEqual(expected);
+      } finally {
+        closeDb(db);
+        closeDb(freshDb);
+      }
+    });
+
+    test(`${name}, on an upgrade when the source file is gone`, () => {
+      const { dbPath, config } = freshCase();
+      const file = join(config.claudeDir, "proj", "c-model.jsonl");
+      writeFileSync(file, requests.join(""));
+      const db = openDb(dbPath);
+      try {
+        sync(db, config);
+        db.exec("UPDATE session SET model = 'claude-haiku-4-5', estimated_cost_usd = 1");
+        db.exec("UPDATE session_model_usage SET format_version = 4");
+        rmSync(file);
+        sync(db, config);
+        expect(session(db)).toEqual(expected);
+        expect(db.query("SELECT peak_context_tokens FROM session").get()).toEqual({
+          peak_context_tokens: 1_000_000,
+        });
+      } finally {
+        closeDb(db);
+      }
+    });
+  }
+
+  test("an upgrade corrects a stored window whose model keeps its name", () => {
+    const { dbPath, config } = freshCase();
+    const file = join(config.claudeDir, "proj", "c-model.jsonl");
+    writeFileSync(file, request(1, "claude-4.6-opus-high-thinking").replace("1000000", "50000"));
+    const db = openDb(dbPath);
+    const window = () =>
+      db
+        .query("SELECT context_window_tokens AS size, peak_context_tokens AS peak FROM session")
+        .get();
+    try {
+      sync(db, config);
+      expect(window()).toEqual({ size: 1_000_000, peak: 50_000 });
+      rmSync(file);
+      db.exec("UPDATE session SET context_window_tokens = 200000");
+      db.exec("UPDATE session_model_usage SET format_version = 4");
+      sync(db, config);
+      expect(window()).toEqual({ size: 1_000_000, peak: 50_000 });
+    } finally {
+      closeDb(db);
+    }
+  });
+
+  test("an upgrade refreshes recommendations even when no cost changes", () => {
+    const { dbPath, config } = freshCase();
+    const file = join(config.claudeDir, "proj", "c-model.jsonl");
+    writeFileSync(file, request(1, "claude-sonnet-4-6"));
+    const db = openDb(dbPath);
+    try {
+      sync(db, config);
+      rmSync(file);
+      sync(db, config);
+      db.exec("UPDATE session_model_usage SET format_version = 4");
+      const pending = readSyncStateGeneration(db, SYNC_STATE_RECOMMENDATIONS_PENDING);
+      sync(db, config);
+      expect(readSyncStateGeneration(db, SYNC_STATE_RECOMMENDATIONS_PENDING)).toBe(pending + 1);
+      sync(db, config);
+      expect(readSyncStateGeneration(db, SYNC_STATE_RECOMMENDATIONS_PENDING)).toBe(pending + 1);
+    } finally {
+      closeDb(db);
+    }
+  });
 });
 
 describe("economics totals across appends", () => {

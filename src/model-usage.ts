@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { invalidateStaleClaudeWindow } from "./context-window.ts";
 import {
   type CostParts,
   defaultPricing,
@@ -13,6 +14,7 @@ import { withImmediateTransaction } from "./db.ts";
 import { asInteger, asString, isObject } from "./json.ts";
 import { MESSAGE_METADATA_SQL } from "./message-storage.ts";
 import { type CostSource, emptyUsage, type Json, type TokenUsage } from "./model.ts";
+import { isRecordedModel, mostUsedModel } from "./model-identity.ts";
 import { compareCodePoints } from "./order.ts";
 import { queryRow, queryRows, runStatement } from "./sqlite-statements.ts";
 
@@ -20,7 +22,7 @@ import { queryRow, queryRows, runStatement } from "./sqlite-statements.ts";
 // a recorded request, or when a copied request bills in a different session.
 // Repricing reuses the stored rows, tier included, and incremental checkpoints
 // written under another version are discarded.
-export const MODEL_USAGE_FORMAT_VERSION = 5;
+export const MODEL_USAGE_FORMAT_VERSION = 6;
 
 export interface ModelUsageRow {
   model: string;
@@ -200,6 +202,24 @@ export function materializeModelUsage(db: Database, sessionId: number): ModelUsa
   return rows;
 }
 
+function relabelClaudeSession(db: Database, sessionId: number): void {
+  const counts = queryRows<{ model: string; records: number }>(
+    db,
+    `SELECT m.model, COUNT(*) AS records
+       FROM message m JOIN session s ON s.id = m.session_id
+      WHERE m.session_id = ?1 AND s.tool = 'claude_code' AND m.model IS NOT NULL
+      GROUP BY m.model`,
+    [sessionId],
+  );
+  const model = mostUsedModel(counts.map((row) => [row.model, row.records]));
+  if (model != null) {
+    runStatement(db, "UPDATE session SET model = ?2 WHERE id = ?1 AND model IS NOT ?2", [
+      sessionId,
+      model,
+    ]);
+  }
+}
+
 export function materializeMissingModelUsage(
   db: Database,
   prepare?: (sessionId: number) => void,
@@ -226,6 +246,8 @@ export function materializeMissingModelUsage(
       }
     }
     for (const id of ids) {
+      relabelClaudeSession(db, id);
+      invalidateStaleClaudeWindow(db, id);
       materializeModelUsage(db, id);
     }
     return ids.length;
@@ -383,12 +405,6 @@ function sessionTotals(session: SessionTotalsRow): TokenUsage {
     cacheCreation1h: session.total_cache_creation_1h_tokens,
     reasoning: 0,
   };
-}
-
-// Claude Code writes "<synthetic>" on locally generated assistant records,
-// which no model served.
-function isRecordedModel(model: string | null): model is string {
-  return model != null && model !== "" && !/^<.*>$/.test(model);
 }
 
 function atifRunCost(rawMeta: string | null): number {

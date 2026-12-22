@@ -271,21 +271,22 @@ function deleteSessionIdentities(db: Database, identities: readonly SessionIdent
 }
 
 function clearUnownedSources(db: Database, paths: readonly string[]): void {
-  const unowned = `SELECT value FROM json_each(?1)
-     WHERE NOT EXISTS (
-       SELECT 1 FROM ingest_source owned
-       WHERE owned.path = value AND owned.session_id IS NOT NULL
-     )`;
-  const candidates = JSON.stringify([...new Set(paths)]);
-  db.query(`DELETE FROM ingest_checkpoint WHERE path IN (${unowned})`).run(candidates);
-  db.query(`DELETE FROM ingest_issue WHERE source_path IN (${unowned})`).run(candidates);
+  const unowned = "SELECT path FROM ingest_source WHERE session_id IS NULL";
+  db.query(`DELETE FROM ingest_checkpoint WHERE path IN (${unowned})`).run();
+  db.query(`DELETE FROM ingest_issue WHERE source_path IN (${unowned})`).run();
+  const deletedPaths = "SELECT value FROM json_each(?1)";
+  db.query(
+    `DELETE FROM ingest_issue
+     WHERE source_path IN (${deletedPaths})
+       AND source_path NOT IN (SELECT path FROM ingest_source)`,
+  ).run(JSON.stringify(paths));
   db.query(
     `UPDATE ingest_source
      SET status = 'skipped_deleted',
          error = NULL,
          last_ingested_at = datetime('now')
-     WHERE path IN (${unowned})`,
-  ).run(candidates);
+     WHERE session_id IS NULL AND path IN (${deletedPaths})`,
+  ).run(JSON.stringify(paths));
 }
 
 function deleteEmptyProjects(db: Database): void {

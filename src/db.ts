@@ -25,7 +25,7 @@ import {
   SYNC_STATE_RECOMMENDATIONS_PENDING,
 } from "./sync-state.ts";
 
-export const LATEST_SCHEMA_VERSION = 37;
+export const LATEST_SCHEMA_VERSION = 38;
 
 const logger = getDecantLogger("db");
 let expectedSchemaManifest: SchemaManifest | null = null;
@@ -1016,6 +1016,25 @@ function migrate(db: Database, current: number): void {
         "INSERT INTO schema_migrations (version, applied_at) VALUES (37, datetime('now'))",
       ).run();
     }
+    if (current < 38) {
+      const comparedColumns: Record<string, string[]> = {
+        session_user_state: ["state"],
+        recommendation: ["key", "kind", "prompt"],
+        file_ref: ["rel_path"],
+        tool_call: ["tool_name", "mcp_server"],
+        session_model_usage: ["model"],
+        project: ["path", "root_path"],
+      };
+      const canCompareNames = Object.entries(comparedColumns).every(([table, columns]) =>
+        columns.every((column) => hasColumn(db, table, column)),
+      );
+      if (canCompareNames) {
+        clearMarkedSignalsOfDeletedSessions(db);
+      }
+      db.query(
+        "INSERT INTO schema_migrations (version, applied_at) VALUES (38, datetime('now'))",
+      ).run();
+    }
     assertSchemaMatchesBaseline(db);
     assertContiguousMigrationHistory(db, LATEST_SCHEMA_VERSION);
     db.exec("COMMIT;");
@@ -1059,6 +1078,50 @@ function clearTextOfDeletedSessions(db: Database): void {
     VALUES ('recommendations_pending', '1'), ('search_purge_pending', '1')
     ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT);
   `);
+}
+
+function clearMarkedSignalsOfDeletedSessions(db: Database): void {
+  if (db.query("SELECT 1 FROM session_user_state WHERE state = 'deleted' LIMIT 1").get() == null) {
+    return;
+  }
+  // This card names tools without the server prefix they are stored with.
+  db.exec("DELETE FROM recommendation WHERE key = 'signal:error-tail'");
+  const signals = db
+    .query("SELECT key, prompt FROM recommendation WHERE kind = 'signal' AND prompt IS NOT NULL")
+    .all() as { key: string; prompt: string }[];
+  const isArchived = db.prepare(
+    `SELECT EXISTS (SELECT 1 FROM file_ref WHERE rel_path = ?1)
+         OR EXISTS (SELECT 1 FROM tool_call WHERE tool_name = ?1 OR mcp_server = ?1)
+         OR EXISTS (SELECT 1 FROM session_model_usage WHERE model = ?1)
+         OR EXISTS (SELECT 1 FROM project
+                     WHERE path = ?1 OR root_path = ?1
+                        OR '/' || ?1 = substr(rtrim(path, '/'), -length(?1) - 1)
+                        OR '/' || ?1 = substr(rtrim(root_path, '/'), -length(?1) - 1)) AS found`,
+  );
+  const startsArchivedName = db.prepare(
+    `SELECT EXISTS (SELECT 1 FROM file_ref WHERE substr(rel_path, 1, length(?1)) = ?1)
+         OR EXISTS (SELECT 1 FROM tool_call WHERE substr(tool_name, 1, length(?1)) = ?1
+                                               OR substr(mcp_server, 1, length(?1)) = ?1) AS found`,
+  );
+  const remove = db.prepare("DELETE FROM recommendation WHERE key = ?1");
+  try {
+    for (const { key, prompt } of signals) {
+      const names = [...prompt.matchAll(/"([^"]*)"/g)].map((match) => match[1] ?? "");
+      const allArchived = names.every((name) => {
+        const row = name.endsWith("…")
+          ? startsArchivedName.get(name.slice(0, -1))
+          : isArchived.get(name);
+        return (row as { found: number }).found === 1;
+      });
+      if (!allArchived) {
+        remove.run(key);
+      }
+    }
+  } finally {
+    remove.finalize();
+    startsArchivedName.finalize();
+    isArchived.finalize();
+  }
 }
 
 function repairClaudeSubagentContextWindows(db: Database): void {

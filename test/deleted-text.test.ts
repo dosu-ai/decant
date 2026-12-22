@@ -355,6 +355,24 @@ describe("deleting a session", () => {
       expect(source()).toEqual(before);
     });
   });
+
+  test("clears the diagnostics of a path the source file moved away from", () => {
+    const { config, deletedPath } = writeClaudeSources();
+    withArchive(config, (db) => {
+      sync(db, config);
+      const moved = join(config.claudeDir, "other-project", "doomed.jsonl");
+      mkdirSync(dirname(moved), { recursive: true });
+      renameSync(deletedPath, moved);
+      sync(db, config);
+
+      setSessionUserState(db, sessionId(db, "doomed"), "deleted");
+      purgeDeletedSearchText(db);
+
+      expect(leftovers(db)).toEqual({});
+      sync(db, config);
+      expect(leftovers(db)).toEqual({});
+    });
+  });
 });
 
 describe("a file two sessions were read from", () => {
@@ -506,6 +524,33 @@ describe("text an earlier release left behind", () => {
       sync(db, config);
       expect(leftovers(db)).toEqual({});
       expect(rowsOf(db, sessionId(db, "kept"))).toEqual(kept);
+    });
+  });
+
+  test("goes from recommendations that were marked as done", () => {
+    const { config } = writeClaudeSources();
+    withArchive(config, (db) => {
+      sync(db, config);
+      const mark = db.prepare(
+        `INSERT INTO recommendation(key, kind, title, prompt, status, status_source, note)
+         VALUES (?1, 'signal', 'title', ?2, 'implemented', 'user', 'done')`,
+      );
+      mark.run("file", `Work in the "kept" repository. Read "${DELETED.file}.ts".`);
+      mark.run("project", `Work in the "${DELETED.folder}" repository.`);
+      mark.run("tool", `The "mcp__${DELETED.server}__${DELETED.toolName}" tool is failing.`);
+      mark.run("cut-off", `Read "${DELETED.file}…".`);
+      mark.run("signal:error-tail", `"${DELETED.toolName}" on "${DELETED.server}"`);
+      mark.run("kept-project", 'Work in the "kept" repository at "/work/kept".');
+      mark.run("kept-model", 'Spend is on "claude-opus-4-7".');
+      mark.run("unnamed", "Sessions end abandoned.");
+      mark.finalize();
+      deleteAsVersion36Did(db, "doomed");
+    });
+    withArchive(config, (db) => {
+      const left = db
+        .query("SELECT key FROM recommendation WHERE note = 'done' ORDER BY key")
+        .all() as { key: string }[];
+      expect(left.map(({ key }) => key)).toEqual(["kept-model", "kept-project", "unnamed"]);
     });
   });
 

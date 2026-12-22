@@ -385,8 +385,8 @@ ID name a route or a setting, not a model:
 
 - Spaces and capital letters, so `Claude Opus 5.6` is `claude-opus-5-6`.
 - Path prefixes such as `openrouter/`, `openai/`, `azure/`, and `z-ai/`, and
-  the Amazon Bedrock, Databricks, Google Vertex AI, and GitLab Duo forms of an
-  ID. A provider's name joined with a dash counts too, as in
+  the Amazon Bedrock, Databricks, Google Vertex AI, Oracle Cloud, and GitLab
+  Duo forms of an ID. A provider's name joined with a dash counts too, as in
   `anthropic-claude-opus-4.8` or `anthropic--claude-4.6-opus`.
 - A dash in place of the version's dot, so `gpt-5-6-sol` is `gpt-5.6-sol`.
 - Hosted routing suffixes, such as OpenRouter's `:nitro`, `:free`, and `:batch`,

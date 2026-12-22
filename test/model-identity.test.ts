@@ -78,6 +78,12 @@ describe("canonicalModelId", () => {
     ],
     "gemini-3.5-flash": ["gemini-3.5-flash-thinking", "databricks-gemini-3-5-flash"],
     "gemini-3-flash": ["google/gemini-3-flash-preview-thinking"],
+    "gemini-2.5-flash": [
+      "google.gemini-2.5-flash",
+      "oci/google.gemini-2.5-flash",
+      "google_genai:gemini-2.5-flash",
+    ],
+    "someone/Custom-Model-7B": ["google_genai:someone/Custom-Model-7B"],
     "glm-5.3": ["us.zai.glm-5.3", "zai-glm-5-3", "fw-glm-5.3"],
     "claude-opus-4": ["claude-opus-4-20250514", "claude-opus-4-0", "claude-4-opus"],
     "claude-haiku-3-5": [

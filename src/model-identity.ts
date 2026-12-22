@@ -23,10 +23,12 @@ const PARENTHESES = /[()]/g;
 // Vercel AI Gateway publishes Batch and fast-mode requests under these suffixes.
 const BATCH = /-batch$/;
 const FAST = /-fast$/;
+// Pydantic AI and LangChain write `provider:model`.
 const PROVIDER_SCHEME =
-  /^(?:openai|anthropic|google(?:-(?:genai|gla|vertex))?|bedrock|openrouter):/;
+  /^(?:openai|azure(?:_openai|_ai)?|anthropic|google(?:[-_](?:genai|gla|vertex|vertexai|anthropic_vertex))?|bedrock(?:_converse)?|openrouter):/;
+// Bedrock and Oracle Cloud write `vendor.model`.
 const ROUTE_NAME_PREFIX =
-  /^(?:antigravity-|databricks-|duo-chat-|fw-|system\.ai\.|(?:[a-z-]+\.)?(?:anthropic|openai|xai|zai|moonshotai)\.|(?:anthropic|openai|zai-org|z-?ai)--?)+/;
+  /^(?:antigravity-|databricks-|duo-chat-|fw-|system\.ai\.|(?:[a-z-]+\.)?(?:anthropic|openai)\.|(?:[a-z-]+\.){1,3}(?=(?:claude|gpt|gemini|glm|grok|kimi|minimax|deepseek|mimo|qwen)[-\d])|(?:anthropic|openai|zai-org|z-?ai)--?)+/;
 // Databricks and others write GPT-5.6 as `gpt-5-6`.
 const DASHED_VERSION =
   /^((?:gpt-|gemini-|glm-|grok-|step-|kimi-k|minimax-m|mimo-v|deepseek-v)\d)-(\d)(?=-|$)/;
@@ -296,7 +298,8 @@ const BEDROCK_PROFILE = /^(?:us|us-gov|eu|apac|ap|global|au|ca|in|jp|sa|me)\.(?=
 const BEDROCK_VERSION = /-v?\d+:\d+$/;
 
 function withoutRoute(id: string): string {
-  let rest = PROVIDER_SCHEME.test(id.toLowerCase()) ? id.replace(":", "/") : id;
+  const scheme = PROVIDER_SCHEME.exec(id.toLowerCase())?.[0] ?? "";
+  let rest = scheme === "openrouter:" ? id.replace(":", "/") : id.slice(scheme.length);
   while (!OPENROUTER_ROUTER.test(rest)) {
     const slash = rest.indexOf("/");
     if (slash < 0 || !ROUTE_SEGMENTS.has(rest.slice(0, slash).toLowerCase())) {

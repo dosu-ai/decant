@@ -4466,6 +4466,20 @@ describe("bounded full-parse memory and per-row diff writes", () => {
         name: "torn-utf8-tail",
         bytes: Buffer.concat([Buffer.from('{"a":1}\n'), Buffer.from([0xf0, 0x9f])]),
       },
+      {
+        name: "records-longer-than-a-chunk",
+        bytes: Buffer.from(
+          `{"a":1}\n{"b":"${"é🚀".repeat(500_000)}"}\n\n{"c":"${"z".repeat(2_500_000)}"}\n{"d":4}\n`,
+        ),
+      },
+      {
+        name: "long-valid-tail-no-lf",
+        bytes: Buffer.from(`{"a":1}\n{"b":"${"é🚀".repeat(500_000)}"}`),
+      },
+      {
+        name: "newline-is-first-byte-of-a-chunk",
+        bytes: Buffer.from(`"${"x".repeat(1024 * 1024 - 2)}"\n{"b":2}\n`),
+      },
     ];
     for (const c of cases) {
       const path = join(dir, `${c.name}.jsonl`);
@@ -4484,6 +4498,33 @@ describe("bounded full-parse memory and per-row diff writes", () => {
       const { lines: expectedLines, ...expectedMeta } = bufScanned;
       expect(fdMeta).toEqual(expectedMeta);
       expect(gotLines).toEqual(expectedLines);
+    }
+  });
+
+  test.each([
+    ["finished", "\n"],
+    ["unfinished", ""],
+  ])("copies a long %s record once, however many chunks it spans", (name, ending) => {
+    const { dir } = freshCase();
+    const path = join(dir, `long-${name}.jsonl`);
+    const content = Buffer.from(`"${"x".repeat(8 * 1024 * 1024)}"${ending}`);
+    writeFileSync(path, content);
+    const fd = openSync(path, "r");
+    const concat = spyOn(Buffer, "concat");
+    try {
+      const lengths: number[] = [];
+      scanLinesFromFd(fd, content.byteLength, (line) => {
+        lengths.push(line.length);
+      });
+      expect(lengths).toEqual([content.byteLength - ending.length]);
+      const joinedBytes = concat.mock.results.reduce(
+        (total, result) => total + (result.value as Buffer).byteLength,
+        0,
+      );
+      expect(joinedBytes).toBeLessThanOrEqual(content.byteLength);
+    } finally {
+      concat.mockRestore();
+      closeSync(fd);
     }
   });
 

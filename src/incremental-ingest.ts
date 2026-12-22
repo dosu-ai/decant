@@ -446,7 +446,7 @@ export function scanLinesFromFd(
   }
   const chunkSize = Math.min(STREAM_READ_CHUNK_BYTES, maxBytes);
   const chunk = Buffer.allocUnsafe(chunkSize);
-  let carry = Buffer.alloc(0);
+  const unfinished: Buffer[] = [];
   let bytesRead = 0;
   let parsedOffset = 0;
   let parsedLineCount = 0;
@@ -456,21 +456,20 @@ export function scanLinesFromFd(
     const count = readSync(fd, chunk, 0, toRead, bytesRead);
     if (count === 0) break;
     bytesRead += count;
-    const view =
-      carry.length === 0
-        ? chunk.subarray(0, count)
-        : Buffer.concat([carry, chunk.subarray(0, count)]);
+    const view = chunk.subarray(0, count);
     let lineStart = 0;
     for (;;) {
       const nl = view.indexOf(0x0a, lineStart);
       if (nl === -1) break;
+      const lineEnd = view.subarray(lineStart, nl);
+      const line = unfinished.length === 0 ? lineEnd : Buffer.concat([...unfinished, lineEnd]);
+      unfinished.length = 0;
       parsedLineCount += 1;
-      onLine(view.subarray(lineStart, nl).toString("utf8"), parsedLineCount);
+      onLine(line.toString("utf8"), parsedLineCount);
       lineStart = nl + 1;
+      parsedOffset = bytesRead - count + lineStart;
     }
-    const consumedFromTail = view.length - lineStart;
-    parsedOffset = bytesRead - consumedFromTail;
-    carry = consumedFromTail > 0 ? Buffer.from(view.subarray(lineStart)) : Buffer.alloc(0);
+    if (lineStart < count) unfinished.push(Buffer.from(view.subarray(lineStart)));
   }
 
   if (bytesRead === 0) {
@@ -482,7 +481,7 @@ export function scanLinesFromFd(
       totalLines: 0,
     };
   }
-  if (carry.length === 0) {
+  if (unfinished.length === 0) {
     return {
       parsedOffset,
       parsedLineCount,
@@ -492,7 +491,13 @@ export function scanLinesFromFd(
     };
   }
 
-  return finalizeScannedTail(carry, parsedOffset, parsedLineCount, bytesRead, onLine);
+  return finalizeScannedTail(
+    Buffer.concat(unfinished),
+    parsedOffset,
+    parsedLineCount,
+    bytesRead,
+    onLine,
+  );
 }
 
 export interface PrefixSamples {

@@ -1853,7 +1853,7 @@ function syncAtifFile(db: Database, file: SourceFile): SessionSyncOutcome {
   }
   forgetDeletedAtifSubagentFiles(
     db,
-    document.sessions.flatMap(({ parsed }) => atifSubagentFiles(parsed.session.rawMeta)),
+    document.sessions.flatMap(({ parsed }) => atifSubagentFiles(parsed.session.rawMeta, file.path)),
   );
   return {
     kind: "ingested",
@@ -3079,7 +3079,7 @@ function writeSession(
         rootSourceSessionId: s.rootSourceSessionId,
         spawnToolUseId: s.spawnToolUseId,
         ownedSpawnToolUseIds: claudeSpawnToolUseIds(parsed),
-        atifSubagentFiles: s.tool === "atif" ? atifSubagentFiles(s.rawMeta) : [],
+        atifSubagentFiles: s.tool === "atif" ? atifSubagentFiles(s.rawMeta, sourcePath) : [],
       },
     )
   ) {

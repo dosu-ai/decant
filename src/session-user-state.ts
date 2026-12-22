@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { dirname, sep } from "node:path";
 import { releaseBilledRequests } from "./billed-requests.ts";
 import { withImmediateTransaction } from "./db.ts";
 import { requestSearchPurge } from "./search-purge.ts";
@@ -215,11 +216,27 @@ export function forgetDeletedAtifSubagentFiles(db: Database, paths: readonly str
   ).run(ATIF_FILE_TOMBSTONE_TOOL, JSON.stringify(paths.map(atifSubagentFileKey)));
 }
 
-export function atifSubagentFiles(rawMeta: unknown): string[] {
+/**
+ * The subagent files a trajectory names in its own folder. A file can name any
+ * path, and deleting its session must not reach sessions stored elsewhere.
+ */
+export function atifSubagentFiles(rawMeta: unknown, sourcePath: string): string[] {
   const refs = recordValue(rawMeta)?.subagentFileRefs;
+  const folder = `${dirname(sourcePath)}${sep}`;
   return Array.isArray(refs)
-    ? refs.flatMap((ref) => stringValue(recordValue(ref)?.path) ?? [])
+    ? refs
+        .flatMap((ref) => stringValue(recordValue(ref)?.path) ?? [])
+        .filter((path) => path.startsWith(folder) && !path.split(sep).includes(".."))
     : [];
+}
+
+/**
+ * Clears what a deleted session can leave when no tombstone records it, as
+ * after the documented recovery without the source files.
+ */
+export function clearTextOfForgottenSessions(db: Database): void {
+  db.exec("DELETE FROM ingest_issue WHERE source_path NOT IN (SELECT path FROM ingest_source)");
+  requestSearchPurge(db);
 }
 
 export function inheritDeletedSessionTombstone(
@@ -400,10 +417,13 @@ function tombstoneAtifRuns(db: Database, sessionIds: string): string[] {
   for (const { source_path, raw_meta } of rows) {
     const meta = JSON.parse(raw_meta) as unknown;
     const run = stringValue(recordValue(meta)?.session_id);
-    if (source_path != null && run != null) {
+    if (source_path == null) {
+      continue;
+    }
+    if (run != null) {
       tombstoneAtifKeys(db, [atifRunKey(source_path, run)]);
     }
-    files.push(...atifSubagentFiles(meta));
+    files.push(...atifSubagentFiles(meta, source_path));
   }
   return files;
 }

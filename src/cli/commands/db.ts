@@ -1,6 +1,7 @@
 import { statSync } from "node:fs";
 import { compactBlockToolResultStorage, compactMessageStorage } from "../../message-storage.ts";
 import { purgeDeletedSearchText } from "../../search-purge.ts";
+import { clearTextOfForgottenSessions } from "../../session-user-state.ts";
 import type { Archive, CliContext, Io } from "../context.ts";
 
 interface DbInfo {
@@ -141,6 +142,7 @@ export function registerDbCommands(ctx: CliContext): void {
 }
 
 function vacuum(archive: Archive, io: Io): void {
+  clearTextOfForgottenSessions(archive.db);
   purgeDeletedSearchText(archive.db);
   archive.db.exec("VACUUM;");
   const { busy } = archive.db.query("PRAGMA wal_checkpoint(TRUNCATE)").get() as { busy: number };

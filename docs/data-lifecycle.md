@@ -676,7 +676,7 @@ its position in the file. If the file is rewritten with its trajectories in a
 different order, Decant cannot tell which one you deleted.
 
 SQLite can leave deleted transcript text recoverable in freed pages until
-`decant db vacuum` rewrites the archive. The command finishes any pending merge,
+`decant db vacuum` rewrites the archive. The command merges the full-text index,
 rewrites the database file, and empties its `-wal` file. If another process is
 in the middle of a read, the `-wal` file cannot be emptied, and the command
 prints a warning that asks you to run it again.
@@ -957,7 +957,10 @@ recommendations you have not marked or annotated. The next sync, server start,
 or `db vacuum` then clears the index. This needs no source files and only runs
 on archives that have deleted sessions. A recommendation you marked or
 annotated is removed only if it has a name that no remaining session has.
-Run `db vacuum` once after upgrading to clear the freed pages too.
+Run `db vacuum` once after upgrading to clear the freed pages too. If you had
+cleared the tombstones as described above, Decant cannot tell that the archive
+had deleted sessions, so only `db vacuum` removes what they left in the index
+and the diagnostics.
 
 Subagent parent links are resolved at the end of any sync that wrote or
 tombstoned a session. A sync that finds every source unchanged leaves the

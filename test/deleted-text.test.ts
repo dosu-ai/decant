@@ -656,6 +656,26 @@ describe("deleting a session", () => {
       });
     });
 
+    test.each(["absolute", "relative"])(
+      "a remaining session in another folder stays when the deleted file names its %s path",
+      (kind) => {
+        withAtif(({ dir, write, remove, ids }) => {
+          mkdirSync(join(dir, "other"));
+          mkdirSync(join(dir, "job"));
+          write("job/doomed.json", trajectory(DELETED.prompt, { trajectory_id: "doomed" }));
+          remove("doomed");
+          write("other/kept.json", trajectory("kept", { trajectory_id: "kept" }));
+          const path = join("other", "kept.json");
+          write(
+            "job/doomed.json",
+            parentOf(kind === "absolute" ? join(dir, path) : join("..", path)),
+          );
+          write("other/kept.json", trajectory("kept again", { trajectory_id: "kept" }));
+          expect(ids()).toEqual(["kept"]);
+        });
+      },
+    );
+
     test("a subagent file that a remaining session also names stays", () => {
       withAtif(({ write, remove, ids }) => {
         write("a-kept.json", parentOf("summary.json", { trajectory_id: "kept" }));
@@ -1313,6 +1333,32 @@ describe("db vacuum after a delete", () => {
       }
     });
   }
+
+  test("clears an earlier delete whose records the documented recovery removed", async () => {
+    const { config, deletedPath, childPath } = writeClaudeSources();
+    withArchive(config, (db) => {
+      sync(db, config);
+      db.exec(`
+        DELETE FROM session WHERE source_session_id != 'kept';
+        DELETE FROM ingest_source WHERE session_id IS NULL;
+        DELETE FROM project WHERE id NOT IN (SELECT project_id FROM session);
+        DELETE FROM recommendation;
+        DELETE FROM schema_migrations WHERE version > 36;
+      `);
+    });
+    rmSync(deletedPath);
+    rmSync(childPath);
+    withArchive(config, (db) => {
+      expect(new Set(Object.values(leftovers(db)).flat())).toEqual(
+        new Set(["block_fts_data.block", "ingest_issue.error", "ingest_issue.raw_line"]),
+      );
+    });
+
+    expect(await runCli(["--db", config.dbPath, "db", "vacuum"])).toMatchObject({ code: 0 });
+
+    expect(withArchive(config, leftovers)).toEqual({});
+    expect(bytesHolding(config)).toEqual([]);
+  });
 
   test("warns when a reader keeps the old WAL alive", async () => {
     const { config } = writeClaudeSources();

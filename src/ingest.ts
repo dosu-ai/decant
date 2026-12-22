@@ -751,8 +751,8 @@ export function sync(
   const reportKept = (kept: KeptOutcome): void => {
     report.skipped += 1;
     reportIssues(kept.issues);
-    if (kept.issues.length > 0 && kept.sessionId != null) {
-      options?.onSessionChanged?.(kept.sessionId);
+    if (kept.changedSessionId != null) {
+      options?.onSessionChanged?.(kept.changedSessionId);
     }
   };
   let inspected = 0;
@@ -902,7 +902,11 @@ export function sync(
               prior.size === stats.size &&
               prior.mtime === mtimeSecs(stats) &&
               prior.ingest_revision === INGEST_PIPELINE_REVISION;
-            if (transcriptUnchanged && file.tool === "claude_code") {
+            if (
+              transcriptUnchanged &&
+              file.tool === "claude_code" &&
+              prior.hash !== NO_RECORDS_HASH
+            ) {
               changedSidecar = changedClaudeSidecar(db, file.path, prior, namedPaths);
             }
             if (transcriptUnchanged && changedSidecar == null) {
@@ -1803,7 +1807,7 @@ function syncAtifFile(db: Database, file: SourceFile): SessionSyncOutcome {
       keepArchivedSessionInTx(
         db,
         { file, lineCount: lineCount(content), mtime, size: stats.size, hash: changeKey },
-        content.trim() === "" ? { ...unreadable, issues: [] } : unreadable,
+        unreadable,
       ),
     );
     if (kept != null) {
@@ -2691,9 +2695,11 @@ function writeIngestedFileIfPriorMatches(
   });
 }
 
+const NO_RECORDS_HASH = "no-records";
+
 interface KeptOutcome {
   kind: "kept";
-  sessionId: number | null;
+  changedSessionId: number | null;
   issues: Issue[];
 }
 
@@ -2703,9 +2709,16 @@ function keepArchivedSessionInTx(
   parsed: ParsedSession,
 ): KeptOutcome | null {
   const { path, tool } = prepared.file;
-  const source = queryRow<{ session_id: number | null; status: IngestStatus | null }>(
+  const source = queryRow<{
+    session_id: number | null;
+    status: IngestStatus | null;
+    unparsed: number;
+  }>(
     db,
-    "SELECT session_id, status FROM ingest_source WHERE path = ?1",
+    `SELECT session_id, status,
+            EXISTS (SELECT 1 FROM ingest_issue
+                     WHERE source_path = ?1 AND code = 'unparsed_line') AS unparsed
+       FROM ingest_source WHERE path = ?1`,
     [path],
   );
   const alreadyArchived =
@@ -2719,23 +2732,22 @@ function keepArchivedSessionInTx(
   }
   const sessionId = source?.session_id ?? null;
   const issues =
-    source?.status === "skipped_deleted"
-      ? []
-      : parsed.issues.filter((issue) => issue.code === "unparsed_line");
-  if (issues.length > 0) {
-    runStatement(db, "DELETE FROM ingest_issue WHERE source_path = ?1 AND code = 'unparsed_line'", [
-      path,
-    ]);
-    insertIngestIssues(db, path, issues);
-  }
+    sessionId == null ? [] : parsed.issues.filter((issue) => issue.code === "unparsed_line");
+  runStatement(db, "DELETE FROM ingest_issue WHERE source_path = ?1 AND code = 'unparsed_line'", [
+    path,
+  ]);
+  insertIngestIssues(db, path, issues);
   runStatement(db, "DELETE FROM ingest_checkpoint WHERE path = ?1", [path]);
+  const hasIssues =
+    queryRow(db, "SELECT 1 FROM ingest_issue WHERE source_path = ?1 LIMIT 1", [path]) != null;
   writeIngestSource(
     db,
-    prepared,
+    { ...prepared, hash: prepared.hash ?? NO_RECORDS_HASH },
     sessionId,
-    issues.length > 0 ? "ok_with_issues" : (source?.status ?? "ok"),
+    source?.status === "skipped_deleted" ? "skipped_deleted" : hasIssues ? "ok_with_issues" : "ok",
   );
-  return { kind: "kept", sessionId, issues };
+  const diagnosticsChanged = issues.length > 0 || source?.unparsed === 1;
+  return { kind: "kept", changedSessionId: diagnosticsChanged ? sessionId : null, issues };
 }
 
 function insertIngestIssues(db: Database, path: string, issues: readonly Issue[]): void {
@@ -2833,16 +2845,31 @@ function releasePlaceholderSession(
   if (parsed.session.sourceSessionId === placeholderId) {
     return;
   }
-  const placeholder = queryRow<{ id: number }>(
+  // Codex moves a rollout from sessions/ to archived_sessions/ under the same name.
+  const placeholder = queryRow<{ id: number; raw_meta: string | null }>(
     db,
-    `SELECT id FROM session
-      WHERE tool = ?1 AND source_session_id = ?2 AND source_path = ?3
+    `SELECT id, raw_meta FROM session
+      WHERE tool = ?1 AND source_session_id = ?2 AND (source_path = ?3 OR tool = 'codex')
+        AND COALESCE(started_at, ended_at, model, title, cwd, git_branch, cli_version) IS NULL
+        AND total_input_tokens = 0 AND total_output_tokens = 0
+        AND total_cache_read_tokens = 0 AND total_cache_creation_tokens = 0
+        AND total_reasoning_tokens = 0 AND estimated_cost_usd = 0
         AND NOT EXISTS (SELECT 1 FROM message WHERE message.session_id = session.id)`,
     [file.tool, placeholderId, file.path],
   );
-  if (placeholder != null) {
+  if (placeholder != null && holdsOnlyLocationMeta(file.tool, placeholder.raw_meta)) {
     deleteSessionRow(db, placeholder.id, affectedOut);
   }
+}
+
+const LOCATION_META_KEYS: Partial<Record<Tool, readonly string[]>> = {
+  gemini: ["parentSessionId"],
+  vscode_copilot: ["storage", "workspace"],
+};
+
+function holdsOnlyLocationMeta(tool: Tool, rawMeta: string | null): boolean {
+  const locationKeys = LOCATION_META_KEYS[tool] ?? [];
+  return Object.keys(parseObject(rawMeta) ?? {}).every((key) => locationKeys.includes(key));
 }
 
 function fallbackSessionId(file: SourceFile): string {

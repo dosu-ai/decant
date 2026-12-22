@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   utimesSync,
   writeFileSync,
@@ -354,6 +355,120 @@ describe("records written after a file was emptied", () => {
   });
 });
 
+describe("diagnostics and re-parsing", () => {
+  test("emptying a torn file clears its diagnostic and announces the session", () => {
+    withArchive((db, roots) => {
+      const path = claudePath(roots, ORIGINAL);
+      const content = jsonl(claudeTurn(ORIGINAL, 1));
+      write(path, content);
+      sync(db, roots);
+      const { id } = db.query("SELECT id FROM session").get() as { id: number };
+      write(path, content.slice(0, 40));
+      sync(db, roots);
+
+      write(path, "");
+      const changed: number[] = [];
+      sync(db, roots, undefined, undefined, {
+        onSessionChanged: (sessionId) => changed.push(sessionId),
+      });
+      expect(changed).toContain(id);
+      expect(count(db, "ingest_issue")).toBe(0);
+      expect(db.query("SELECT status FROM ingest_source").get()).toEqual({ status: "ok" });
+      expect(texts(db)).toEqual(["Question 1", "Answer 1"]);
+    });
+  });
+
+  test("a changed Claude sidecar does not re-parse an emptied transcript", () => {
+    withArchive((db, roots) => {
+      const path = join(roots.claudeDir, "project", ORIGINAL, "subagents", "agent-one.jsonl");
+      const sidecar = path.replace(/\.jsonl$/, ".meta.json");
+      const content = jsonl(claudeTurn(ORIGINAL, 1));
+      write(path, content);
+      write(sidecar, JSON.stringify({ agentType: "Explore" }));
+      sync(db, roots);
+      write(path, content.slice(0, 40));
+      expect(sync(db, roots).issuesByCode).toEqual({ unparsed_line: 1 });
+      const before = archived(db);
+
+      write(sidecar, JSON.stringify({ agentType: "Plan" }));
+      for (let run = 0; run < 2; run += 1) {
+        expect(sync(db, roots)).toMatchObject({ ingested: 0, skipped: 1, issues: 0 });
+      }
+      expect(archived(db)).toEqual(before);
+
+      write(path, content);
+      sync(db, roots);
+      expect(db.query("SELECT agent_type FROM session").get()).toEqual({ agent_type: "Plan" });
+      write(sidecar, JSON.stringify({ agentType: "Explore" }));
+      expect(sync(db, roots).ingested).toBe(1);
+      expect(db.query("SELECT agent_type FROM session").get()).toEqual({ agent_type: "Explore" });
+    });
+  });
+
+  test.each(["", "\n  \n"])("a new blank ATIF file (%j) is not reported", (content) => {
+    withArchive((db, roots) => {
+      write(join(roots.atifDir, "blank.atif.json"), content);
+      expect(sync(db, roots)).toMatchObject({ issues: 0, failed: 0 });
+      expect(count(db, "ingest_issue")).toBe(0);
+    });
+  });
+});
+
+describe("a file whose session ID changes", () => {
+  test.each(["Copilot CLI", "Codex"])(
+    "%s keeps an earlier session that has no messages",
+    (name) => {
+      withArchive((db, roots) => {
+        const source = FILE_SOURCES.find((candidate) => candidate.name === name);
+        if (source == null) {
+          throw new Error(`no ${name} source`);
+        }
+        const path = source.path(roots);
+        const earlierId = name === "Codex" ? "rollout-sample" : "sample";
+        const lines = source.content.trimEnd().split("\n");
+        const recorded =
+          name === "Codex"
+            ? [lines[0]?.replace("sess-codex-1", earlierId)]
+            : [lines[0]?.replace("copilot-sample-session", earlierId), lines.at(-1)];
+        write(path, `${recorded.join("\n")}\n`);
+        sync(db, roots);
+        const earlier = () =>
+          db.query("SELECT * FROM session WHERE source_session_id = ?1").get(earlierId) as {
+            message_count: number;
+            estimated_cost_usd: number;
+          } | null;
+        const before = earlier();
+        expect(before?.message_count).toBe(0);
+        if (name === "Copilot CLI") {
+          expect(before?.estimated_cost_usd).toBeGreaterThan(0);
+        }
+
+        write(path, source.content);
+        sync(db, roots);
+        expect(earlier()).toEqual(before);
+        expect(count(db, "session")).toBe(2);
+      });
+    },
+  );
+
+  test("a Codex rollout first seen empty and then archived is one session", () => {
+    withArchive((db, roots) => {
+      const path = join(roots.codexDir, "sessions", "rollout-sample.jsonl");
+      write(path, "");
+      sync(db, roots);
+      expect(count(db, "session")).toBe(1);
+      const moved = join(roots.codexDir, "archived_sessions", "rollout-sample.jsonl");
+      mkdirSync(dirname(moved), { recursive: true });
+      renameSync(path, moved);
+      write(moved, fixture("codex", "sample.jsonl"));
+      sync(db, roots);
+      expect(db.query("SELECT source_session_id FROM session").all()).toEqual([
+        { source_session_id: "sess-codex-1" },
+      ]);
+    });
+  });
+});
+
 describe("a rewrite that still holds records", () => {
   test("removes the messages the file no longer has", () => {
     withArchive((db, roots) => {
@@ -427,6 +542,24 @@ describe("other sessions", () => {
       sync(db, roots);
       expect(archived(db)).toEqual(before);
       expect(sync(db, roots)).toMatchObject({ scanned: 2, ingested: 0, skipped: 2 });
+    });
+  });
+
+  test("another copy of a deleted session does not bring its text back", () => {
+    withArchive((db, roots) => {
+      const content = jsonl(claudeTurn(ORIGINAL, 1));
+      const older = claudePath(roots, ORIGINAL);
+      write(older, content);
+      sync(db, roots);
+      write(claudePath(roots, ORIGINAL, "worktree"), content);
+      sync(db, roots);
+      const { id } = db.query("SELECT id FROM session").get() as { id: number };
+      setSessionUserState(db, id, "deleted");
+
+      write(older, content.slice(0, 40));
+      expect(sync(db, roots)).toMatchObject({ ingested: 0, issues: 0, failed: 0 });
+      expect(count(db, "ingest_issue")).toBe(0);
+      expect(count(db, "session")).toBe(0);
     });
   });
 

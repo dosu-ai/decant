@@ -397,9 +397,11 @@ A file has no records left when it is empty, holds only blank lines, or holds
 only text Decant cannot parse, such as one partial line. For a VS Code log it
 also means no session state can be rebuilt from the file, and for an ATIF file
 that the document is not a readable trajectory. Decant notes the file's new
-size and modification time, so later syncs skip it until it changes. An
-unparsed line is reported once as an `unparsed_line` diagnostic. An empty or
-blank file is not reported.
+size and modification time, so later syncs skip it until it changes. A changed
+Claude Code `.meta.json` file does not make Decant read an emptied transcript
+again. An unparsed line is reported once as an `unparsed_line` diagnostic, which
+goes away when the file is emptied or written again. An empty or blank file is
+not reported, and neither is a file whose session you deleted in Decant.
 
 A file that still holds at least one record is a rewrite, even if that record is
 only session metadata. Decant removes the messages the file no longer has. The
@@ -408,7 +410,9 @@ a deleted file's path. A session they continue then holds the new records only.
 
 When Decant first sees a file with no records, it files a blank session under
 the file's name (the directory's name for Copilot CLI). If records arrive later
-and name a different session ID, that session replaces the blank one.
+and name a different session ID, that session replaces the blank one. A session
+with no messages that recorded anything else, such as a start time, a model, or
+usage, is not blank, and Decant keeps it.
 
 An empty OpenCode, Hermes, or Cursor database with nothing in its `-wal` file
 also leaves its archived sessions alone, with no failure or warning. If another
@@ -427,7 +431,8 @@ or when it carries one of Harbor's names (`trajectory.json`,
 same way and reported as an `unknown_record_type` diagnostic, as are unknown
 step sources and content part types. A new file that is not valid JSON, or has
 no `steps` array, becomes one `unparsed_line` diagnostic and an empty session.
-A file Decant already archived
+A blank file becomes an empty session with no diagnostic. A file Decant already
+archived
 [keeps its sessions](#missing-and-emptied-source-files), embedded ones included.
 
 Each trajectory becomes a session. The root is filed under the file's path, and

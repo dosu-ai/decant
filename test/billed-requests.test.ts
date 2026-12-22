@@ -9,6 +9,7 @@ import { type IngestConfig, sync, upsertSession } from "../src/ingest.ts";
 import type { TokenUsage } from "../src/model.ts";
 import { setSessionUserState } from "../src/session-user-state.ts";
 import { parseClaudeSession } from "../src/sources/claude.ts";
+import { materializeSessionEconomics } from "../src/token-economics.ts";
 
 const workDir = mkdtempSync(join(tmpdir(), "decant-billed-requests-test-"));
 afterAll(() => rmSync(workDir, { recursive: true, force: true }));
@@ -505,6 +506,84 @@ describe("requests copied into a branched Claude Code session", () => {
     expectBilled(db, BRANCH, 4, FIRST, SECOND);
     closeDb(db);
   });
+
+  const replyWithoutUsage = (): object[] => {
+    const [prompt, reply] = turn(BRANCH, SECOND) as [object, { message: object }];
+    return [
+      prompt,
+      { ...reply, message: { ...reply.message, usage: undefined } },
+      {
+        type: "result",
+        uuid: "r1",
+        sessionId: BRANCH,
+        timestamp: "2026-11-01T10:06:00.000Z",
+        usage: { input_tokens: 1_000, output_tokens: 200 },
+      },
+    ];
+  };
+  const thinkingReply = (): object[] => turn(BRANCH, { ...SECOND, thinking: true });
+
+  for (const [name, own, storedEstimate] of [
+    ["the reasoning of a copied retry", replyWithoutUsage, 30],
+    ["none of its own reasoning", thinkingReply, 0],
+  ] as const) {
+    for (const [format, sources] of [
+      [4, "kept"],
+      [4, "gone"],
+      [5, "kept"],
+      [5, "gone"],
+    ] as const) {
+      test(`a fork stored with ${name} matches a clean read after an upgrade from format ${format}, sources ${sources}`, () => {
+        const { db, config, dir } = freshCase();
+        const copied = { ...FIRST, thinking: true };
+        const [prompt, reply] = turn(BRANCH, copied, ORIGINAL) as [object, { message: object }];
+        const [, partial] = turn(BRANCH, { ...copied, output: 30 }, ORIGINAL) as [
+          object,
+          { message: object },
+        ];
+        const history = [
+          prompt,
+          { ...partial, message: { ...partial.message, id: "msg_1_partial" } },
+          reply,
+        ];
+        const original = history.map((record) => ({
+          ...record,
+          sessionId: ORIGINAL,
+          forkedFrom: undefined,
+        }));
+        write(sourcePath(config, ORIGINAL), jsonl(original));
+        write(sourcePath(config, BRANCH), jsonl([...history, ...own()]));
+        sync(db, config);
+        const derived = () =>
+          db
+            .query(
+              `SELECT s.id, s.est_reasoning_tokens, e.vector_json
+                 FROM session s JOIN session_economics e ON e.session_id = s.id
+                ORDER BY s.id`,
+            )
+            .all();
+        const clean = derived();
+
+        const { id } = db
+          .query("SELECT id FROM session WHERE source_session_id = ?1")
+          .get(BRANCH) as { id: number };
+        db.query("UPDATE session SET est_reasoning_tokens = ?2 WHERE id = ?1").run(
+          id,
+          storedEstimate,
+        );
+        materializeSessionEconomics(db, id);
+        db.query("UPDATE session_model_usage SET format_version = ?1").run(format);
+        expect(derived()).not.toEqual(clean);
+        if (sources === "gone") {
+          rmSync(join(dir, "claude"), { recursive: true });
+        }
+
+        expect(sync(db, config).ingested).toBe(0);
+        expect(derived()).toEqual(clean);
+        closeDb(db);
+      });
+    }
+  }
 
   test("a result record that covers the copied history loses it too", () => {
     const { db } = freshCase();

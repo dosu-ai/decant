@@ -515,7 +515,10 @@ describe("Claude reasoning estimate", () => {
       return claudeSessionFromState(state).estReasoningTokens;
     };
     const inferred = inferredReasoningTokens(
-      records.map((record) => JSON.parse(JSON.stringify(record)) as Json),
+      records.map((record) => ({
+        record: JSON.parse(JSON.stringify(record)) as Json,
+        billed: true,
+      })),
       Number.MAX_SAFE_INTEGER,
     );
     expect(inferred).toBeGreaterThan(0);

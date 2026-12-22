@@ -2838,7 +2838,7 @@ export interface TryIncrementalInput {
   tool: IncrementalTool;
   archived: boolean;
   priorSize: number;
-  priorMtime: number;
+  priorMtime: number | null;
   priorSessionId: number | null;
   ingestRevision: number;
   expectedRevision: number;
@@ -2863,7 +2863,7 @@ export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAtt
   ) {
     const srcNow = queryRow<{
       size: number;
-      mtime: number;
+      mtime: number | null;
       ingest_revision: number;
       session_id: number | null;
     }>(db, "SELECT size, mtime, ingest_revision, session_id FROM ingest_source WHERE path = ?1", [
@@ -2886,7 +2886,7 @@ export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAtt
     }
     const srcNow = queryRow<{
       size: number;
-      mtime: number;
+      mtime: number | null;
       ingest_revision: number;
       session_id: number | null;
     }>(db, "SELECT size, mtime, ingest_revision, session_id FROM ingest_source WHERE path = ?1", [
@@ -3232,7 +3232,7 @@ export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAtt
       }
       const srcNow = queryRow<{
         size: number;
-        mtime: number;
+        mtime: number | null;
         ingest_revision: number;
         session_id: number | null;
       }>(db, "SELECT size, mtime, ingest_revision, session_id FROM ingest_source WHERE path = ?1", [

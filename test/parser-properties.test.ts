@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterAll, describe, expect, test } from "bun:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { INGEST_ISSUE_CODES } from "../src/model.ts";
 import { buildFtsQuery } from "../src/search-query.ts";
 import { parseClaudeSession } from "../src/sources/claude.ts";
@@ -60,8 +60,8 @@ describe("buildFtsQuery", () => {
     expect(buildFtsQuery('auth"token')).toBe('"auth""token"*');
   });
 
-  test("always produces an FTS5-safe query for arbitrary user input", () => {
-    fc.assert(
+  test("always produces an FTS5-safe query for arbitrary user input", async () => {
+    await fc.assert(
       fc.property(fc.string({ unit: "binary", maxLength: 300 }), (input) => {
         const query = buildFtsQuery(input);
         expect(() =>
@@ -88,8 +88,8 @@ describe("buildFtsQuery", () => {
 
 for (const { name, tool, parse } of parsers) {
   describe(name, () => {
-    test("never throws and returns a well-formed session for arbitrary content", () => {
-      fc.assert(
+    test("never throws and returns a well-formed session for arbitrary content", async () => {
+      await fc.assert(
         fc.property(arbitraryContent, (content) => {
           const parsed = parse(content);
           const lineCount = content.split(/\n/).length;
@@ -110,16 +110,16 @@ for (const { name, tool, parse } of parsers) {
       );
     });
 
-    test("parses the same content to the same result", () => {
-      fc.assert(
+    test("parses the same content to the same result", async () => {
+      await fc.assert(
         fc.property(arbitraryContent, (content) => {
           expect(parse(content)).toEqual(parse(content));
         }),
       );
     });
 
-    test("flags exactly the malformed lines as unparsed", () => {
-      fc.assert(
+    test("flags exactly the malformed lines as unparsed", async () => {
+      await fc.assert(
         fc.property(taggedLines, (lines) => {
           const { issues } = parse(lines.map((tagged) => tagged.line).join("\n"));
           const unparsed = issues.filter((issue) => issue.code === "unparsed_line");
@@ -134,8 +134,8 @@ for (const { name, tool, parse } of parsers) {
       );
     });
 
-    test("valid json lines and blank lines never become unparsed-line issues", () => {
-      fc.assert(
+    test("valid json lines and blank lines never become unparsed-line issues", async () => {
+      await fc.assert(
         fc.property(fc.array(fc.oneof(jsonLine, blankLine), { maxLength: 30 }), (lines) => {
           const { issues } = parse(lines.join("\n"));
           expect(issues.filter((issue) => issue.code === "unparsed_line")).toEqual([]);
@@ -143,8 +143,8 @@ for (const { name, tool, parse } of parsers) {
       );
     });
 
-    test("numbers messages sequentially from zero", () => {
-      fc.assert(
+    test("numbers messages sequentially from zero", async () => {
+      await fc.assert(
         fc.property(arbitraryContent, (content) => {
           const { session } = parse(content);
           for (const [index, message] of session.messages.entries()) {

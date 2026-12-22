@@ -87,7 +87,11 @@ import { regenerate as regenerateRecommendations } from "./recommendations.ts";
 import { resolveProjectRemotes } from "./repo-remote.ts";
 import { inheritDeletedSessionTombstone } from "./session-user-state.ts";
 import { parseAtifDocument } from "./sources/atif.ts";
-import { claudeSidecarMatchesSession, parseClaudeSession } from "./sources/claude.ts";
+import {
+  claudeSidecarFromSession,
+  claudeSidecarMatchesSession,
+  parseClaudeSession,
+} from "./sources/claude.ts";
 import { forkHistoryStart, parseCodexSession } from "./sources/codex.ts";
 import { parseCopilotSession } from "./sources/copilot.ts";
 import {
@@ -689,7 +693,7 @@ type ExpectedIngestSourcePrior =
   | {
       exists: true;
       size: number;
-      mtime: number;
+      mtime: number | null;
       ingestRevision: number;
       sessionId: number | null;
       hash: string | null;
@@ -859,12 +863,10 @@ export function sync(
           }
           continue;
         }
-        let bypassCoarseSkip = false;
+        let recheckPending = false;
         let changedSidecar: Json | null = null;
         const readStartedAt = Math.trunc(Date.now() / 1000);
         for (let fileAttempt = 0; fileAttempt < MAX_FILE_CONFLICT_ATTEMPTS; fileAttempt += 1) {
-          const skipCoarseCheck = bypassCoarseSkip;
-          bypassCoarseSkip = false;
           let fd: number;
           try {
             fd = openSync(file.path, "r");
@@ -886,7 +888,7 @@ export function sync(
             stats = sourceFileStats(statsBig);
             const prior = queryRow<{
               size: number;
-              mtime: number;
+              mtime: number | null;
               ingest_revision: number;
               session_id: number | null;
               hash: string | null;
@@ -910,7 +912,7 @@ export function sync(
                     hash: prior.hash,
                   };
             const transcriptUnchanged =
-              !skipCoarseCheck &&
+              !recheckPending &&
               prior != null &&
               prior.size === stats.size &&
               prior.mtime === mtimeSecs(stats) &&
@@ -930,7 +932,9 @@ export function sync(
               if (file.tool === "claude_code") {
                 sidecarMeta = transcriptUnchanged
                   ? changedSidecar
-                  : (readClaudeSidecarMeta(file.path) ?? changedSidecar);
+                  : (readClaudeSidecarMeta(file.path) ??
+                    changedSidecar ??
+                    archivedMetaOfUnreadableSidecar(db, file.path, prior?.session_id ?? null));
               }
               if (
                 prior != null &&
@@ -956,9 +960,7 @@ export function sync(
                   readStartedAt,
                 });
                 if (inc.kind === "conflict") {
-                  if (inc.liveChanged) {
-                    bypassCoarseSkip = true;
-                  }
+                  recheckPending ||= inc.liveChanged === true;
                   fileAction = "retry";
                 } else if (inc.kind === "oversized") {
                   report.failed += 1;
@@ -972,6 +974,7 @@ export function sync(
                   report.skipped += 1;
                   fileAction = "done";
                 } else if (inc.kind === "ingested") {
+                  recheckPending = false;
                   report.ingested += 1;
                   reportIssues(inc.issues);
                   lineageMayHaveChanged ||= inc.lineageDirty;
@@ -1003,7 +1006,7 @@ export function sync(
                   });
                   fileAction = "done";
                 } else if (fullRes.kind === "short_read") {
-                  bypassCoarseSkip = true;
+                  recheckPending = true;
                   fileAction = "retry";
                 } else {
                   checkpointFull = fullRes.result;
@@ -1071,15 +1074,16 @@ export function sync(
             }
           } catch (error) {
             if ((error as { code?: string }).code === "ENOENT") {
+              recheckPending = true;
               break;
             }
           }
           if (!pathStillMatches) {
+            recheckPending = true;
             if (fileAttempt + 1 >= MAX_FILE_CONFLICT_ATTEMPTS) {
               report.skipped += 1;
               break;
             }
-            bypassCoarseSkip = true;
             continue;
           }
 
@@ -1144,15 +1148,14 @@ export function sync(
           const ingestedBytes = stats.size;
           checkpointFull = undefined;
           if (outcome.kind === "conflict") {
+            recheckPending ||= outcome.liveChanged === true;
             if (fileAttempt + 1 >= MAX_FILE_CONFLICT_ATTEMPTS) {
               report.skipped += 1;
               break;
             }
-            if (outcome.liveChanged) {
-              bypassCoarseSkip = true;
-            }
             continue;
           }
+          recheckPending = false;
           if (outcome.kind === "kept") {
             reportKept(outcome);
           } else if (outcome.kind === "tombstoned") {
@@ -1175,6 +1178,9 @@ export function sync(
           fullParseBytesSinceGc += ingestedBytes;
           totalFullParseBytes += ingestedBytes;
           break;
+        }
+        if (recheckPending) {
+          recheckSourceOnNextSync(db, file.path);
         }
         if (fullParseBytesSinceGc >= INGEST_GC_THRESHOLD_BYTES) {
           reclaimIngestMemory();
@@ -2651,7 +2657,7 @@ function ingestSourceMatchesPrior(
 ): boolean {
   const current = queryRow<{
     size: number;
-    mtime: number;
+    mtime: number | null;
     ingest_revision: number;
     session_id: number | null;
     hash: string | null;
@@ -3246,6 +3252,10 @@ function writeIngestSource(
       prepared.readStartedAt ?? null,
     ],
   );
+}
+
+function recheckSourceOnNextSync(db: Database, path: string): void {
+  runStatement(db, "UPDATE ingest_source SET mtime = NULL WHERE path = ?1", [path]);
 }
 
 function rawBytesEqual(a: string | Uint8Array | null, b: string | Uint8Array | null): boolean {
@@ -4825,6 +4835,22 @@ function changedClaudeSidecar(
   return session == null || claudeSidecarMatchesSession(meta, parseObject(session.raw_meta) ?? null)
     ? null
     : meta;
+}
+
+function archivedMetaOfUnreadableSidecar(
+  db: Database,
+  path: string,
+  sessionId: number | null,
+): Json | null {
+  if (sessionId == null || !existsSync(claudeSidecarPath(path))) {
+    return null;
+  }
+  const session = queryRow<{ raw_meta: string | null }>(
+    db,
+    "SELECT raw_meta FROM session WHERE id = ?1 AND source_path = ?2",
+    [sessionId, path],
+  );
+  return claudeSidecarFromSession(parseObject(session?.raw_meta ?? null) ?? null);
 }
 
 function readClaudeSidecarMeta(path: string): Json | null {

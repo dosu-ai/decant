@@ -784,6 +784,15 @@ function subtractFromTotals(db: Database, sessionId: number, removed: TokenUsage
   return true;
 }
 
+export function refreshForkReasoningEstimate(db: Database, sessionId: number): void {
+  const copy = queryRow(db, "SELECT 1 FROM unbilled_request WHERE session_id = ?1 LIMIT 1", [
+    sessionId,
+  ]);
+  if (copy != null) {
+    refreshReasoningEstimate(db, sessionId, true);
+  }
+}
+
 export function refreshReasoningEstimate(
   db: Database,
   sessionId: number,

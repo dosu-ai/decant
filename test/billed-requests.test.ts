@@ -506,6 +506,39 @@ describe("requests copied into a branched Claude Code session", () => {
     closeDb(db);
   });
 
+  for (const sources of ["kept", "gone"]) {
+    test(`a fork stored with a copied retry's reasoning is corrected with its sources ${sources}`, () => {
+      const { db, config, dir } = freshCase();
+      const broken = { ...FIRST, output: 30, thinking: true };
+      const [, brokenReply] = turn(BRANCH, broken, ORIGINAL) as [object, { message: object }];
+      const retried = { ...brokenReply, message: { ...brokenReply.message, id: "msg_1_broken" } };
+      const own = turn(BRANCH, SECOND);
+      const copied = turn(BRANCH, { ...FIRST, thinking: true }, ORIGINAL);
+      const history = [copied[0], retried, copied[1]] as object[];
+      write(
+        sourcePath(config, ORIGINAL),
+        jsonl(history.map((record) => ({ ...record, sessionId: ORIGINAL, forkedFrom: undefined }))),
+      );
+      write(sourcePath(config, BRANCH), jsonl([...history, ...own]));
+      sync(db, config);
+      const original = estimate(db, ORIGINAL);
+
+      db.query("UPDATE session SET est_reasoning_tokens = 30 WHERE source_session_id = ?1").run(
+        BRANCH,
+      );
+      db.exec("UPDATE session_model_usage SET format_version = 4");
+      if (sources === "gone") {
+        rmSync(join(dir, "claude"), { recursive: true });
+      }
+
+      expect(sync(db, config).ingested).toBe(0);
+      expect(original).toBeGreaterThan(0);
+      expect(estimate(db, ORIGINAL)).toBe(original);
+      expect(estimate(db, BRANCH)).toBe(0);
+      closeDb(db);
+    });
+  }
+
   test("a result record that covers the copied history loses it too", () => {
     const { db } = freshCase();
     ingest(db, ORIGINAL, originalTranscript([FIRST]));

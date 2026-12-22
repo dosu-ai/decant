@@ -50,6 +50,15 @@ matches sessions whose project is that root or one of its worktrees, where
 `dim=outcome` groups every run under the outcome label of its top-level
 session: `completed`, `abandoned`, `failed`, or `(unclassified)`.
 
+`dim=model` groups every recorded ID of a model into one row, whatever route it
+came through. The row's `key` is the model's ID without the route, and
+`recorded_models` lists the IDs as recorded.
+`GET /api/analytics/model-sparklines` uses the same keys. The `model` parameter
+of `GET /api/sessions` matches the same way: it accepts any recorded ID of the
+model or its name, such as `GPT-5.6 Sol`. A session's own `model` field is
+always the recorded ID. [Pricing](../pricing.md#how-a-recorded-id-finds-its-rate)
+explains which IDs name the same model.
+
 The API's `repo` takes one stored root and compares it as written. The CLI's
 `--repo` on `decant ls` and `decant search` first resolves a directory, a
 remote, or a repository name to stored roots, and includes every checkout that

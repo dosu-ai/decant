@@ -1,6 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { buildDaySeries } from "../day-series.ts";
 import { mcpServerLabel, mcpServerLabels } from "../mcp-names.ts";
+import { modelLabel } from "../model-identity.ts";
 import { sharePercentLabel } from "../share-percent.ts";
 import { sessionSourceLabel } from "../source-filter.ts";
 import type { TokenEconomics, TokenEconomicsBucket } from "../token-economics.ts";
@@ -204,7 +205,10 @@ export function renderSessionReport(
   const contextSvg = timeline == null ? null : renderContextWindowChart(timeline);
   const meta = [
     summary.project_path ?? "No project",
-    [summary.model ?? summary.tool, formatEffort(summary.reasoning_effort)]
+    [
+      summary.model ? modelLabel(summary.model) : summary.tool,
+      formatEffort(summary.reasoning_effort),
+    ]
       .filter(Boolean)
       .join(" · "),
     formatSessionDates(summary.started_at, summary.ended_at),
@@ -411,7 +415,9 @@ function DimensionTable({
             const unavailable = row.sessions > 0 && row.usage_sessions === 0;
             return (
               <tr key={row.key}>
-                <td className={path ? "path" : undefined}>{row.key || "(unknown)"}</td>
+                <td className={path ? "path" : undefined}>
+                  {(path ? row.key : modelLabel(row.key)) || "(unknown)"}
+                </td>
                 <td className="number">{formatInteger(row.sessions)}</td>
                 <td className="number">{unavailable ? "-" : formatCompact(row.input_tokens)}</td>
                 <td className="number">{unavailable ? "-" : formatCompact(row.output_tokens)}</td>

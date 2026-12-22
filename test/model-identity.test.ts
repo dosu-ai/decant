@@ -1,6 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { isPriceable } from "../src/cost.ts";
-import { canonicalModelId, isFastModeId, mostUsedModel } from "../src/model-identity.ts";
+import { defaultPricing, isPriceable } from "../src/cost.ts";
+import {
+  canonicalModelId,
+  isFastModeId,
+  modelLabel,
+  mostUsedModel,
+} from "../src/model-identity.ts";
 
 describe("canonicalModelId", () => {
   const SPELLINGS: Record<string, string[]> = {
@@ -291,5 +296,50 @@ describe("mostUsedModel", () => {
     ).toBe("claude-opus-5-6");
     expect(mostUsedModel([["<synthetic>", 5]])).toBe("<synthetic>");
     expect(mostUsedModel([])).toBeNull();
+  });
+});
+
+describe("modelLabel", () => {
+  test("names a model the way its provider writes it, whatever the route", () => {
+    for (const [recorded, label] of [
+      ["openrouter/openai/gpt-5.6-sol", "GPT-5.6 Sol"],
+      ["openai/gpt-5.6-sol", "GPT-5.6 Sol"],
+      ["gpt-5.6-sol:nitro", "GPT-5.6 Sol"],
+      ["gpt-5.4-mini", "GPT-5.4 mini"],
+      ["gpt-5.1-codex-max", "GPT-5.1-Codex-Max"],
+      ["openai/gpt-5.2-chat", "GPT-5.2 Chat"],
+      ["gpt-4o-2024-08-06", "GPT-4o"],
+      ["o4-mini", "o4-mini"],
+      ["claude-opus-5-6[1m]", "Claude Opus 5.6"],
+      ["claude-3-5-haiku-20241022", "Claude Haiku 3.5"],
+      ["opus", "Claude Opus"],
+      ["google/gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite"],
+      ["z-ai/glm-5.3-flashx", "GLM-5.3-FlashX"],
+      ["moonshotai/kimi-k3.1-pro-highspeed", "Kimi K3.1 Pro HighSpeed"],
+      ["qwen3.8-2.4t-a95b", "Qwen3.8 2.4T A95B"],
+      ["xiaomi/mimo-v2.6-pro", "MiMo-V2.6-Pro"],
+      ["tencent/hy4", "Hy4"],
+    ] as const) {
+      expect(modelLabel(recorded), recorded).toBe(label);
+    }
+  });
+
+  test("shows an ID it has no name for, and a local build, as recorded", () => {
+    for (const model of [
+      "gpt-5.6-latest",
+      "gpt-oss-120b",
+      "qwen3.8:27b",
+      "gpt-5.6-sol:q4_K_M",
+      "ollama/qwen3.8-27b",
+      "someone/Custom-Model-7B",
+      "(unknown)",
+    ]) {
+      expect(modelLabel(model)).toBe(model);
+    }
+  });
+
+  test("never gives two models one label", () => {
+    const ids = new Set([...defaultPricing().keys()].map(canonicalModelId));
+    expect(new Set([...ids].map(modelLabel)).size).toBe(ids.size);
   });
 });

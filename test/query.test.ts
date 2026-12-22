@@ -62,6 +62,38 @@ function seeded(): Database {
 }
 
 describe("query reads", () => {
+  test("the model filter finds a model by any recorded ID or by its name", () => {
+    const db = freshDb();
+    db.exec(`
+      INSERT INTO session(id, tool, source_session_id, model, started_at, is_subagent)
+      VALUES
+        (1, 'codex', 'plain', 'gpt-5.6-sol', '2026-05-03T10:00:00.000Z', 0),
+        (2, 'opencode', 'router', 'openrouter/openai/gpt-5.6-sol', '2026-05-03T09:00:00.000Z', 0),
+        (3, 'opencode', 'local', 'gpt-5.6-sol:q4_K_M', '2026-05-03T08:00:00.000Z', 0),
+        (4, 'opencode', 'mini', 'gpt-5.4-mini', '2026-05-03T07:00:00.000Z', 0),
+        (5, 'cursor', 'none', NULL, '2026-05-03T06:00:00.000Z', 0);
+      INSERT INTO message(session_id, seq, role, raw)
+      SELECT id, 0, 'user', '{}' FROM session;
+    `);
+    const found = (model: string) => listSessions(db, { model }).map((row) => row.id);
+    for (const spelling of [
+      "gpt-5.6-sol",
+      "openrouter/openai/gpt-5.6-sol",
+      "gpt-5.6-sol:nitro",
+      "GPT-5.6 Sol",
+    ]) {
+      expect(found(spelling), spelling).toEqual([1, 2]);
+    }
+    expect(found("gpt-5.6-sol:q4_K_M")).toEqual([3]);
+    expect(found("gpt-5.4 MINI")).toEqual([4]);
+    expect(found("gpt-5.4")).toEqual([]);
+    expect(found("")).toEqual([5]);
+    expect(listSessions(db, { model: "gpt-5.6-sol" })[1]?.model).toBe(
+      "openrouter/openai/gpt-5.6-sol",
+    );
+    db.close();
+  });
+
   test("derives archive visibility through ancestry while preserving direct child state", () => {
     const db = seeded();
     const root = listSessions(db)[0];

@@ -232,6 +232,11 @@ describe("local API OpenAPI contract", () => {
         {
           path: "/api/stats/by-dimension",
           method: "get",
+          url: "/api/stats/by-dimension?dim=model",
+        },
+        {
+          path: "/api/stats/by-dimension",
+          method: "get",
           url: "/api/stats/by-dimension?dim=repo",
         },
         {

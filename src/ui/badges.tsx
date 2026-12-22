@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { canonicalModelId, modelLabel } from "../model-identity.ts";
 import { effortDisplayLabel, effortTooltip } from "./effort.ts";
 import { capitalize, formatInt } from "./format.ts";
 import { BrandMark } from "./icons.tsx";
@@ -112,18 +113,25 @@ export function ToolBadge({ tool }: { tool: string | null | undefined }) {
   return <Badge>{tool ?? "-"}</Badge>;
 }
 
-export function ModelBadge({ model }: { model: string | null | undefined }) {
+export function ModelBadge({
+  model,
+  recorded = model == null ? [] : [model.trim()],
+}: {
+  model: string | null | undefined;
+  recorded?: readonly string[];
+}) {
   const label = displayModelLabel(model);
-  if (label == null) {
+  if (model == null || label == null) {
     return <span className="faint">-</span>;
   }
-  const tone = brandTone(label);
-  const theme = modelTheme(label);
-  const icon = theme == null ? modelBrandIcon(label, tone) : null;
+  const id = canonicalModelId(stripMarkupTags(model));
+  const tone = brandTone(id);
+  const theme = modelTheme(id);
+  const icon = theme == null ? modelBrandIcon(id, tone) : null;
   return (
     <Badge
       mono
-      title={model?.trim() ?? label}
+      title={recorded.length === 0 ? label : recorded.join(", ")}
       tone={tone}
       className={theme == null ? undefined : `model-${theme}`}
     >
@@ -135,11 +143,10 @@ export function ModelBadge({ model }: { model: string | null | undefined }) {
 
 export type ModelTheme = "astra" | "sol" | "luna";
 
-const GPT_FAMILY = /(^|[/:])gpt-(5\.6|6(?:\.\d+)?)[ -](astra|sol|luna|terra|cyber)$/i;
+const THEMED_MODEL = /^gpt-(?:5\.6|6(?:\.\d+)?)-(astra|sol|luna)$/;
 
-export function modelTheme(model: string): ModelTheme | null {
-  const tier = GPT_FAMILY.exec(model)?.[3]?.toLowerCase();
-  return tier === "astra" || tier === "sol" || tier === "luna" ? tier : null;
+export function modelTheme(id: string): ModelTheme | null {
+  return (THEMED_MODEL.exec(id)?.[1] as ModelTheme | undefined) ?? null;
 }
 
 export function EffortBadge({
@@ -222,14 +229,7 @@ export function displayModelLabel(model: string | null | undefined): string | nu
   if (stripped === "") {
     return null;
   }
-  return formatModelId(stripped);
-}
-
-export function formatModelId(id: string): string {
-  return id.replace(
-    GPT_FAMILY,
-    (_, prefix, version, family) => `${prefix}GPT-${version} ${capitalize(family.toLowerCase())}`,
-  );
+  return modelLabel(stripped);
 }
 
 export function modelBrandIcon(model: string, tone: BadgeTone): BrandIconName | null {

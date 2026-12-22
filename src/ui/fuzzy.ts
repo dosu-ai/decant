@@ -1,5 +1,6 @@
 import uFuzzy from "@leeoniya/ufuzzy";
 import { SEARCH_INDEX_PAGE_MAX } from "../api-limits.ts";
+import { displayModelLabel } from "./badges.tsx";
 
 export interface SessionSearchIndexRow {
   id: number;
@@ -70,7 +71,13 @@ export class SessionSearchIndex {
   readonly #foldedHaystack: string[];
 
   constructor(rows: readonly SessionSearchIndexRow[]) {
-    this.#documents = rows.map(searchDocument);
+    const modelLabels = new Map<string, string | null>();
+    this.#documents = rows.map((row) => {
+      const model = row.model ?? "";
+      const label = modelLabels.get(model) ?? displayModelLabel(model);
+      modelLabels.set(model, label);
+      return searchDocument(row, label);
+    });
     this.#haystack = this.#documents.map((document) => document.text);
     this.#foldedHaystack = this.#haystack.map((value) => value.toLocaleLowerCase());
     this.size = this.#documents.length;
@@ -325,11 +332,11 @@ export function createSessionSearchIndex(
   return new SessionSearchIndex(rows);
 }
 
-function searchDocument(row: SessionSearchIndexRow): SearchDocument {
+function searchDocument(row: SessionSearchIndexRow, modelLabel: string | null): SearchDocument {
   let text = "";
   const segments: SearchSegment[] = [];
   for (const field of SEARCH_FIELDS) {
-    const rawValue = row[field];
+    const rawValue = field === "model" ? modelLabel : row[field];
     const value = field === "started_at" && rawValue != null ? rawValue.slice(0, 10) : rawValue;
     if (value == null || value === "") {
       continue;
@@ -346,6 +353,10 @@ function searchDocument(row: SessionSearchIndexRow): SearchDocument {
       end: text.length,
       originalOffsets: normalized.originalOffsets,
     });
+  }
+  // The recorded ID is searchable but not shown, so it has no segment to highlight.
+  if (row.model != null && row.model !== modelLabel) {
+    text += ` ${row.model.normalize("NFC")}`;
   }
   return { row, text, segments };
 }

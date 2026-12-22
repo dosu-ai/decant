@@ -8,6 +8,7 @@ import {
 } from "./date-filter.ts";
 import type { Operation } from "./enrich.ts";
 import type { Tool } from "./model.ts";
+import { canonicalModelId } from "./model-identity.ts";
 import { modelUsageForScope, sessionCostParts, totalCost } from "./model-usage.ts";
 import { compareCodePoints } from "./order.ts";
 import { cachedRead, statementKey } from "./read-cache.ts";
@@ -140,6 +141,8 @@ export interface DimRow {
   reasoning_tokens: number;
   est_reasoning_tokens: number;
   estimated_cost_usd: number;
+  /** The model IDs as recorded, on rows of the model dimension only. */
+  recorded_models?: string[];
 }
 
 interface DimRowDb extends Omit<DimRow, "key"> {
@@ -201,6 +204,24 @@ function groupedRows(
   return rows.map((row) => ({ ...row, key: row.key ?? "" }));
 }
 
+function modelKey(recorded: string): string {
+  return recorded === "" ? "(unknown)" : canonicalModelId(recorded);
+}
+
+function emptyModelRow(key: string): DimRow {
+  return {
+    key,
+    sessions: 0,
+    usage_sessions: 0,
+    input_tokens: 0,
+    output_tokens: 0,
+    reasoning_tokens: 0,
+    est_reasoning_tokens: 0,
+    estimated_cost_usd: 0,
+    recorded_models: [],
+  };
+}
+
 function byModel(db: Database, visible: { sql: string; params: string[] }): DimRow[] {
   const sessions = db
     .query(
@@ -227,24 +248,21 @@ function byModel(db: Database, visible: { sql: string; params: string[] }): DimR
   );
   const pricing = defaultPricing();
   const rows = new Map<string, DimRow>();
+  const rowsByRecorded = new Map<string, DimRow>();
   const row = (model: string | null): DimRow => {
-    const key = model == null || model === "" ? "(unknown)" : model;
-    const existing = rows.get(key);
-    if (existing != null) {
-      return existing;
+    const recorded = model ?? "";
+    const seen = rowsByRecorded.get(recorded);
+    if (seen != null) {
+      return seen;
     }
-    const created: DimRow = {
-      key,
-      sessions: 0,
-      usage_sessions: 0,
-      input_tokens: 0,
-      output_tokens: 0,
-      reasoning_tokens: 0,
-      est_reasoning_tokens: 0,
-      estimated_cost_usd: 0,
-    };
-    rows.set(key, created);
-    return created;
+    const key = modelKey(recorded);
+    const target = rows.get(key) ?? emptyModelRow(key);
+    if (recorded !== "") {
+      target.recorded_models?.push(recorded);
+    }
+    rows.set(key, target);
+    rowsByRecorded.set(recorded, target);
+    return target;
   };
   for (const session of sessions) {
     const label = row(session.model);
@@ -276,6 +294,9 @@ function byModel(db: Database, visible: { sql: string; params: string[] }): DimR
     if (priced <= 0) {
       label.estimated_cost_usd += session.estimated_cost_usd;
     }
+  }
+  for (const { recorded_models: recorded } of rows.values()) {
+    recorded?.sort();
   }
   return [...rows.values()].sort(
     (left, right) =>
@@ -759,7 +780,7 @@ export function modelSparklines(db: Database, filter?: StatsFilter | null): Mode
 function sparklineRows(db: Database, visible: { sql: string; params: string[] }): ModelSparklines {
   const rows = db
     .query(
-      `SELECT COALESCE(s.model, '(unknown)') AS model,
+      `SELECT COALESCE(s.model, '') AS recorded,
               substr(s.started_at, 1, 10) AS day,
               SUM(CASE WHEN s.is_subagent = 0 THEN 1 ELSE 0 END) AS count
        FROM session s
@@ -767,24 +788,23 @@ function sparklineRows(db: Database, visible: { sql: string; params: string[] })
          sql: ["s.started_at IS NOT NULL", visible.sql].filter(Boolean).join(" AND "),
          params: visible.params,
        })}
-       GROUP BY model, day
-       ORDER BY model ASC, day ASC`,
+       GROUP BY recorded, day
+       ORDER BY recorded ASC, day ASC`,
     )
-    .all(...visible.params) as { model: string; day: string; count: number }[];
+    .all(...visible.params) as { recorded: string; day: string; count: number }[];
   const days = [...new Set(rows.map((row) => row.day))].sort();
   const dayIndex = new Map(days.map((day, index) => [day, index]));
-  const models: Record<string, number[]> = {};
+  const models = new Map<string, number[]>();
   for (const row of rows) {
-    if (models[row.model] == null) {
-      models[row.model] = Array.from({ length: days.length }, () => 0);
-    }
-    const modelCounts = models[row.model];
+    const key = modelKey(row.recorded);
+    const counts = models.get(key) ?? Array.from({ length: days.length }, () => 0);
+    models.set(key, counts);
     const index = dayIndex.get(row.day);
-    if (index != null && modelCounts != null) {
-      modelCounts[index] = row.count;
+    if (index != null) {
+      counts[index] = (counts[index] ?? 0) + row.count;
     }
   }
-  return { models, days };
+  return { models: Object.fromEntries(models), days };
 }
 
 export interface DateBounds {

@@ -197,7 +197,7 @@ describe("runCli", () => {
 
     const plainStats = await runCli(["--db", dbPath, "--no-sync", "stats", "--by", "model"]);
     expect(plainStats.code).toBe(0);
-    expect(plainStats.stdout).toBe("claude-opus-4-7\t4\ngpt-5.4\t3\n");
+    expect(plainStats.stdout).toBe("Claude Opus 4.7\t4\nGPT-5.4\t3\n");
 
     const tokens = await runCli([...base, "tokens"]);
     expect(tokens.code).toBe(0);

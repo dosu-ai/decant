@@ -9,6 +9,7 @@ import { dayRangePredicate, sessionDatePredicate } from "./date-filter.ts";
 import { CONFIRMED_DOSU_SERVER_IDS } from "./dosu.ts";
 import { decodeBlockToolResult, MESSAGE_METADATA_SQL } from "./message-storage.ts";
 import type { CostSource, Tool } from "./model.ts";
+import { canonicalModelId, modelLabel } from "./model-identity.ts";
 import { costSourceFor } from "./model-usage.ts";
 import { cachedRead, statementKey } from "./read-cache.ts";
 import {
@@ -157,6 +158,21 @@ function sessionSummarySelect(subagentVisibility: string): string {
   ) sa ON sa.parent_session_id = s.id`;
 }
 
+/** Every recorded ID of the model `wanted` names, by recorded ID or by label. */
+function recordedModelsMatching(db: Database, wanted: string): string[] {
+  if (wanted.trim() === "") {
+    return [""];
+  }
+  const id = canonicalModelId(wanted);
+  const label = wanted.trim().toLowerCase();
+  const rows = db
+    .query("SELECT DISTINCT model FROM session WHERE model IS NOT NULL AND model <> ''")
+    .all() as { model: string }[];
+  return rows
+    .map((row) => row.model)
+    .filter((model) => canonicalModelId(model) === id || modelLabel(model).toLowerCase() === label);
+}
+
 export function listSessions(db: Database, filter: ListFilter = {}): SessionSummary[] {
   const limit = normalizeLimit(filter.limit, 50);
   const offset = normalizeOffset(filter.offset);
@@ -168,8 +184,9 @@ export function listSessions(db: Database, filter: ListFilter = {}): SessionSumm
     params.push(filter.tool);
   }
   if (filter.model != null) {
-    clauses.push("COALESCE(s.model, '') = ?");
-    params.push(filter.model);
+    const recorded = recordedModelsMatching(db, filter.model);
+    clauses.push(`COALESCE(s.model, '') IN (${recorded.map(() => "?").join(", ")})`);
+    params.push(...recorded);
   }
   if (filter.project != null) {
     clauses.push("COALESCE(p.path, '') = ?");

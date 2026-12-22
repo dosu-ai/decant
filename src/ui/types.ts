@@ -146,6 +146,7 @@ export type DimensionRow = {
   reasoning_tokens: number;
   est_reasoning_tokens: number;
   estimated_cost_usd: number;
+  recorded_models?: string[];
 };
 
 export type ProjectSummary = {

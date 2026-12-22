@@ -789,7 +789,9 @@ paths:
         session's label (the model that served most of its requests), while
         tokens and estimated cost follow the model behind each request. A
         session that switched models adds to every model it used, and the rows
-        still sum to the archive totals. The `repo` dimension groups by
+        still sum to the archive totals. Every recorded ID of one model shares a
+        row, whatever route it came through: `key` is the model's ID without the
+        route, and `recorded_models` lists the IDs as recorded. The `repo` dimension groups by
         repository root, so a worktree's sessions count toward the repository
         it was created from; sessions without a project use the key `(none)`.
         The `outcome` dimension groups every run by the outcome label of its
@@ -1299,7 +1301,10 @@ components:
     Model:
       name: model
       in: query
-      description: Exact session model filter
+      description: >-
+        Only sessions of this model. Accepts any recorded ID of the model or its
+        name, so `gpt-5.6-sol`, `openrouter/openai/gpt-5.6-sol`, and
+        `GPT-5.6 Sol` match the same sessions.
       schema:
         type: string
     Project:
@@ -2730,6 +2735,14 @@ components:
         estimated_cost_usd:
           type: number
           minimum: 0
+        recorded_models:
+          type: array
+          items:
+            type: string
+          description: >-
+            The model IDs in this row as the sources recorded them, routes and
+            all. Present only on rows of the `model` dimension, and empty for
+            `(unknown)`.
       additionalProperties: false
     Activity:
       type: object
@@ -2766,6 +2779,8 @@ components:
       properties:
         models:
           type: object
+          description: >-
+            Daily session counts, keyed like the rows of the `model` dimension.
           additionalProperties:
             type: array
             items:

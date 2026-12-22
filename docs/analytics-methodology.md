@@ -395,7 +395,10 @@ model breakdown counts each session once, under that label, but splits tokens
 and estimated cost by the model behind each request. A model can therefore show
 tokens and cost with zero sessions. Each session's stored cost is divided among
 its models in proportion to what their requests cost at current rates, so the
-breakdown sums to the archive total. Reasoning tokens are recorded per session
+breakdown sums to the archive total. Every recorded ID of a model shares one row,
+whatever route it came through, and local builds keep their own (see
+[Pricing](pricing.md#how-a-recorded-id-finds-its-rate)). The row's tooltip lists
+the IDs as recorded. Reasoning tokens are recorded per session
 and stay with the session's label.
 
 Costs use the current [pricing table](pricing.md). Every sync reconciles

@@ -309,3 +309,85 @@ function withoutRoute(id: string): string {
   }
   return rest.replace(BEDROCK_PROFILE, "");
 }
+
+/** The model's name as people write it, such as "GPT-5.6 Sol". An ID with a
+ * part Decant has no spelling for is shown as `canonicalModelId` gives it, and
+ * two different models never share a label. */
+export function modelLabel(recorded: string): string {
+  const id = canonicalModelId(recorded);
+  return claudeLabel(id) ?? gptLabel(id) ?? familyLabel(id) ?? id;
+}
+
+const NAME_WORDS: ReadonlyMap<string, string> = new Map(
+  (
+    "Air AirX Argon Astra Build Carbon Code Codex Contributor Cyber Ember Flash FlashX Full " +
+    "Glimmer Helium HighSpeed Hydrogen Image Instruct Legal Lite Luna Max Neon Preview Pro " +
+    "Search Sol Spark Terra Turbo UltraSpeed Voice Wonder X"
+  )
+    .split(" ")
+    .map((word) => [word.toLowerCase(), word]),
+);
+const NAME_NUMBER = /^(?:[akmv]?\d{1,3}(?:\.\d{1,2})?[bkt]?)$/;
+
+function nameWord(part: string): string | null {
+  return NAME_WORDS.get(part) ?? (NAME_NUMBER.test(part) ? part.toUpperCase() : null);
+}
+
+function nameWords(parts: readonly string[], word: typeof nameWord): string[] | null {
+  const words = parts.map(word);
+  return words.includes(null) ? null : (words as string[]);
+}
+
+const CLAUDE_ID = new RegExp(`^claude-${CLAUDE_TIER}(?:-(\\d+)(?:-(\\d{1,2}))?)?$`);
+
+function claudeLabel(id: string): string | null {
+  const [, tier, major, minor] = CLAUDE_ID.exec(id) ?? [];
+  if (tier == null) {
+    return null;
+  }
+  const version = [major, minor].filter((part) => part != null).join(".");
+  return `Claude ${tier.charAt(0).toUpperCase()}${tier.slice(1)}${version && ` ${version}`}`;
+}
+
+const GPT_ID = /^gpt-(\d+(?:\.\d+)?o?)((?:-[a-z]+)*?)(-chat-latest)?$/;
+
+function gptLabel(id: string): string | null {
+  const [, version, variant = "", chat] = GPT_ID.exec(id) ?? [];
+  if (version == null) {
+    return null;
+  }
+  const words = nameWords(variant.split("-").slice(1), (part) =>
+    part === "mini" || part === "nano" ? part : nameWord(part),
+  );
+  if (words == null) {
+    return null;
+  }
+  const separator = words.includes("Codex") ? "-" : " ";
+  return [`GPT-${version}`, ...words, ...(chat == null ? [] : ["Chat"])].join(separator);
+}
+
+const FAMILY_NAMES: readonly { id: RegExp; name: string; separator: string }[] = [
+  { id: /^gemini-/, name: "Gemini ", separator: " " },
+  { id: /^glm-/, name: "GLM-", separator: "-" },
+  { id: /^muse-/, name: "Muse ", separator: " " },
+  { id: /^deepseek-/, name: "DeepSeek ", separator: " " },
+  { id: /^kimi-/, name: "Kimi ", separator: " " },
+  { id: /^minimax-/, name: "MiniMax-", separator: "-" },
+  { id: /^mimo-/, name: "MiMo-", separator: "-" },
+  { id: /^qwen(?=\d)/, name: "Qwen", separator: " " },
+  { id: /^step-/, name: "Step ", separator: " " },
+  { id: /^hy(?=\d)/, name: "Hy", separator: " " },
+  { id: /^beam-/, name: "Beam ", separator: " " },
+  { id: /^grok-/, name: "Grok ", separator: " " },
+];
+
+function familyLabel(id: string): string | null {
+  const family = FAMILY_NAMES.find((candidate) => candidate.id.test(id));
+  if (family == null) {
+    return null;
+  }
+  const words = nameWords(id.replace(family.id, "").split("-"), nameWord);
+  return words == null
+    ? null
+    : `${family.name}${words.join(family.separator)}`.replace("Flash Lite", "Flash-Lite");
+}

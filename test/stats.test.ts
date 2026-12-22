@@ -474,6 +474,72 @@ describe("stats rollups", () => {
     db.close();
   });
 
+  test("every route to a model shares one row, one sparkline, and its recorded IDs", () => {
+    const db = freshDb();
+    db.exec(`
+      INSERT INTO session(id, tool, source_session_id, model, started_at, is_subagent,
+                          total_input_tokens, estimated_cost_usd)
+      VALUES
+        (1, 'codex', 'plain', 'gpt-5.6-sol', '2026-05-03T10:00:00.000Z', 0, 10, 1),
+        (2, 'opencode', 'router', 'openrouter/openai/gpt-5.6-sol', '2026-05-03T11:00:00.000Z', 0, 20, 2),
+        (3, 'opencode', 'nitro', 'gpt-5.6-sol:nitro', '2026-05-04T10:00:00.000Z', 0, 30, 3),
+        (4, 'opencode', 'local', 'gpt-5.6-sol:q4_K_M', '2026-05-04T10:00:00.000Z', 0, 40, 0),
+        (5, 'opencode', 'odd', 'constructor', '2026-05-04T10:00:00.000Z', 0, 50, 0),
+        (6, 'cursor', 'none', NULL, '2026-05-04T10:00:00.000Z', 0, 0, 0),
+        (7, 'cursor', 'empty', '', '2026-05-04T10:00:00.000Z', 0, 0, 0);
+    `);
+    const rows = byDimension(db, "model").map(
+      ({ key, sessions, input_tokens, estimated_cost_usd, recorded_models }) => ({
+        key,
+        sessions,
+        input_tokens,
+        estimated_cost_usd,
+        recorded_models,
+      }),
+    );
+    expect(rows).toEqual([
+      {
+        key: "gpt-5.6-sol",
+        sessions: 3,
+        input_tokens: 60,
+        estimated_cost_usd: 6,
+        recorded_models: ["gpt-5.6-sol", "gpt-5.6-sol:nitro", "openrouter/openai/gpt-5.6-sol"],
+      },
+      {
+        key: "(unknown)",
+        sessions: 2,
+        input_tokens: 0,
+        estimated_cost_usd: 0,
+        recorded_models: [],
+      },
+      {
+        key: "constructor",
+        sessions: 1,
+        input_tokens: 50,
+        estimated_cost_usd: 0,
+        recorded_models: ["constructor"],
+      },
+      {
+        key: "gpt-5.6-sol:q4_K_M",
+        sessions: 1,
+        input_tokens: 40,
+        estimated_cost_usd: 0,
+        recorded_models: ["gpt-5.6-sol:q4_K_M"],
+      },
+    ]);
+    expect(modelSparklines(db)).toEqual({
+      days: ["2026-05-03", "2026-05-04"],
+      models: {
+        "gpt-5.6-sol": [2, 1],
+        "gpt-5.6-sol:q4_K_M": [0, 1],
+        "(unknown)": [0, 2],
+        constructor: [0, 1],
+      },
+    });
+    expect(byDimension(db, "tool")[0]).not.toHaveProperty("recorded_models");
+    db.close();
+  });
+
   test("today totals use the local calendar day, not the UTC date", () => {
     const previousTz = process.env.TZ;
     process.env.TZ = "Pacific/Kiritimati";

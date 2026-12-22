@@ -20,7 +20,7 @@ import { queryRow, queryRows, runStatement } from "./sqlite-statements.ts";
 // Bump when a rate is removed or when requestPriceTier assigns a different tier
 // to a recorded request. Repricing reuses the stored rows, tier included, and
 // incremental checkpoints written under another version are discarded.
-export const MODEL_USAGE_FORMAT_VERSION = 7;
+export const MODEL_USAGE_FORMAT_VERSION = 8;
 
 export interface ModelUsageRow {
   model: string;

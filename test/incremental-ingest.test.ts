@@ -3474,6 +3474,26 @@ describe("Claude session model across an upgrade and an append", () => {
       }
     });
   }
+
+  test("an upgrade refreshes recommendations even when no cost changes", () => {
+    const { dbPath, config } = freshCase();
+    const file = join(config.claudeDir, "proj", "c-model.jsonl");
+    writeFileSync(file, request(1, "claude-sonnet-4-6"));
+    const db = openDb(dbPath);
+    try {
+      sync(db, config);
+      rmSync(file);
+      sync(db, config);
+      db.exec("UPDATE session_model_usage SET format_version = 4");
+      const pending = readSyncStateGeneration(db, SYNC_STATE_RECOMMENDATIONS_PENDING);
+      sync(db, config);
+      expect(readSyncStateGeneration(db, SYNC_STATE_RECOMMENDATIONS_PENDING)).toBe(pending + 1);
+      sync(db, config);
+      expect(readSyncStateGeneration(db, SYNC_STATE_RECOMMENDATIONS_PENDING)).toBe(pending + 1);
+    } finally {
+      closeDb(db);
+    }
+  });
 });
 
 describe("economics totals across appends", () => {

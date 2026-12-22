@@ -8,6 +8,8 @@ describe("canonicalModelId", () => {
       "gpt-5.6-sol",
       " GPT-5.6-Sol ",
       "gpt-5.6-sol:NITRO",
+      "GPT-5.6 Sol",
+      "OpenAI: GPT-5.6 Sol",
       "gpt-5.6",
       "openai/gpt-5.6-sol",
       "openai:gpt-5.6-sol",
@@ -30,6 +32,8 @@ describe("canonicalModelId", () => {
     "claude-opus-5-6": [
       "claude-opus-5-6",
       "claude-opus-5.6",
+      "Claude Opus 5.6",
+      "Claude Opus 5.6 Fast",
       "claude-opus-5-6[1m]",
       "claude-opus-5.6-1m",
       "claude-opus-5-6-20261221",
@@ -49,6 +53,7 @@ describe("canonicalModelId", () => {
     ],
     "claude-opus-4": ["claude-opus-4-20250514", "claude-opus-4-0", "claude-4-opus"],
     "claude-haiku-3-5": [
+      "Claude 3.5 Haiku",
       "claude-3-5-haiku-20241022",
       "claude-3-5-haiku-latest",
       "claude-haiku-3.5",
@@ -209,6 +214,7 @@ describe("isFastModeId", () => {
     expect(isFastModeId("anthropic/claude-opus-5.5-fast")).toBe(true);
     expect(isFastModeId("openrouter/anthropic/claude-opus-5.5-fast:nitro")).toBe(true);
     expect(isFastModeId("claude-opus-5-6-fast@eu")).toBe(true);
+    expect(isFastModeId("Claude Opus 5.6 Fast")).toBe(true);
     expect(isFastModeId("claude-opus-5-6-fast-batch")).toBe(true);
     expect(isFastModeId("claude-opus-5-5@eu")).toBe(false);
   });

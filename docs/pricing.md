@@ -383,6 +383,7 @@ model's rate by exact match. The route does not change either answer, so
 `gpt-5.6-sol:nitro` are all GPT-5.6 Sol at GPT-5.6 Sol's rate. These parts of an
 ID name a route or a setting, not a model:
 
+- Spaces and capital letters, so `Claude Opus 5.6` is `claude-opus-5-6`.
 - Path prefixes such as `openrouter/`, `openai/`, `azure/`, and `z-ai/`, and
   the Amazon Bedrock, Databricks, and Google Vertex AI forms of an ID.
 - Hosted routing suffixes, such as OpenRouter's `:nitro`, `:free`, and `:batch`,

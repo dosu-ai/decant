@@ -9,6 +9,7 @@ const LOCAL_RUNTIME =
   /(?:^|[/:])(?:ollama|ollama_chat|lmstudio|lm-studio|lm_studio|llamafile|llama\.cpp|llama-cpp|llamacpp|localai|mlx|sglang|vllm|hosted_vllm)\//;
 // Requesty's region suffix, such as `claude-haiku-5-5@eu`.
 const REGION = /@(?:eu|us|global|[a-z]+-[a-z]+-?\d+)$/;
+const NAME_SPACE = /\s+/g;
 // Vercel AI Gateway publishes Batch and fast-mode requests under these suffixes.
 const BATCH = /-batch$/;
 const FAST = /-fast$/;
@@ -63,11 +64,7 @@ export function canonicalModelId(recorded: string): string {
   if (LOCAL_RUNTIME.test(lower) && !OLLAMA_CLOUD.test(id.toLowerCase())) {
     return id;
   }
-  const name = withoutRegion(lower)
-    .slice(lower.lastIndexOf("/") + 1)
-    .replace(PROVIDER_SCHEME, "")
-    .replace(ROUTE_NAME_PREFIX, "")
-    .replace(BATCH, "");
+  const name = unroutedName(lower);
   if (namesImpossibleDate(name)) {
     return id;
   }
@@ -85,8 +82,15 @@ function withoutSettings(id: string): string {
   return id.replace(CONTEXT_MARKER, "").replace(HOSTED_ROUTE, "").replace(CONTEXT_MARKER, "");
 }
 
-function withoutRegion(id: string): string {
-  return id.replace(REGION, "");
+function unroutedName(lower: string): string {
+  return lower
+    .slice(lower.lastIndexOf("/") + 1)
+    .replace(REGION, "")
+    .replace(PROVIDER_SCHEME, "")
+    .trim()
+    .replace(NAME_SPACE, "-")
+    .replace(ROUTE_NAME_PREFIX, "")
+    .replace(BATCH, "");
 }
 
 const SNAPSHOT_DATE = /[-@](?:(\d{4})-(\d{2})-(\d{2})|(\d{4}|\d{2})(\d{2})(\d{2}))(?=$|[-@])/;
@@ -110,9 +114,7 @@ function isCalendarDate(year: number, month: number, day: number): boolean {
 
 /** Whether the ID itself asks for fast mode, as `claude-opus-5.5-fast` does. */
 export function isFastModeId(recorded: string): boolean {
-  return FAST.test(
-    withoutRegion(withoutSettings(recorded.trim()).toLowerCase()).replace(BATCH, ""),
-  );
+  return FAST.test(unroutedName(withoutSettings(recorded.trim()).toLowerCase()));
 }
 
 /** The recorded ID of the model on the most records. Spellings of one model

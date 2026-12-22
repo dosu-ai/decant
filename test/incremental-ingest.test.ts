@@ -4469,7 +4469,7 @@ describe("forked Claude sessions with unbilled_request stay incremental", () => 
       );
     }
     writeFileSync(forkFile, forkContent);
-    const initialForkBytes = statSync(forkFile).size;
+    const initialForkBytes = Buffer.byteLength(forkContent);
     expect(initialForkBytes).toBeGreaterThan(250_000);
 
     const db = openDb(dbPath);

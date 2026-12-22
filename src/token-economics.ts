@@ -103,7 +103,7 @@ export function generationByWeight(
   }
   for (const bucket of ACTIVITY_BUCKETS) {
     for (const phase of ["orientation", "implementation"] as const) {
-      generated[bucket][phase] += visibleTokens * (weights[bucket][phase] / totalWeight);
+      generated[bucket][phase] += (visibleTokens * weights[bucket][phase]) / totalWeight;
     }
   }
   return generated;
@@ -154,7 +154,7 @@ export function responseGeneration(
     return generated;
   }
   for (const bucket of ACTIVITY_BUCKETS) {
-    generated[bucket] += rest * (weights[bucket] / totalWeight);
+    generated[bucket] += (rest * weights[bucket]) / totalWeight;
   }
   return generated;
 }

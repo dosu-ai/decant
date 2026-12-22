@@ -1693,6 +1693,10 @@ function dropBilledOutput(econ: EconomicsFoldState, messageId: number): boolean 
   return false;
 }
 
+function messageHasBlocks(db: Database, messageId: number): boolean {
+  return queryRow(db, "SELECT 1 FROM block WHERE message_id = ?1 LIMIT 1", [messageId]) != null;
+}
+
 function mergeOldestBilledOutputs(response: OpenResponse): void {
   const [first, second, ...rest] = response.billedOutputs;
   if (first == null || second == null || rest.length + 2 <= MAX_BILLED_OUTPUTS_PER_RESPONSE) {
@@ -2150,10 +2154,21 @@ function asRecord(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
 }
 
+function isBloomFilter(encoded: string): boolean {
+  const bytes = Buffer.from(encoded, "base64");
+  const bits = bytes.length * 8;
+  return (
+    bits >= BLOOM_MIN_BITS &&
+    bits <= BLOOM_MAX_BITS &&
+    Number.isInteger(Math.log2(bits)) &&
+    bytes.toString("base64") === encoded
+  );
+}
+
 function isCompactKeySet(value: unknown): value is CompactKeySet {
   const set = asRecord(value);
   return set.exact === undefined
-    ? typeof set.bloom === "string" && set.bloom !== ""
+    ? typeof set.bloom === "string" && isBloomFilter(set.bloom)
     : Array.isArray(set.exact) && set.exact.every((key) => typeof key === "string");
 }
 
@@ -2291,7 +2306,7 @@ function econResponseId(raw: Json): string | null {
   const id = get(get(raw, "message"), "id");
   if (id == null) return null;
   if (typeof id === "boolean") return id ? "1" : "0";
-  return typeof id === "object" ? JSON.stringify(id) : String(id);
+  return typeof id === "object" ? canonicalJson(id) : String(id);
 }
 
 function claudeRequestId(raw: Json): string | null {
@@ -2582,7 +2597,7 @@ export function buildAndPersistCheckpointAfterFullWrite(
             usage: applied.resolvedUsage,
             reportedCost: applied.reportedCost,
             apiMessageId: claudeApiMessageId(msg.raw),
-            countedContextTokens: isUnbilled ? null : countedContextTokens(msg, tool, s.isSubagent),
+            countedContextTokens: countedContextTokens(msg, tool, s.isSubagent),
           };
         }
       }
@@ -3376,7 +3391,8 @@ export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAtt
               }
               if (
                 runtime.usage.output > 0 &&
-                !dropBilledOutput(state.economics, runtime.messageId)
+                !dropBilledOutput(state.economics, runtime.messageId) &&
+                messageHasBlocks(db, runtime.messageId)
               ) {
                 needsEconomicsRebuild = true;
               }

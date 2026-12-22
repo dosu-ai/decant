@@ -1091,6 +1091,58 @@ describe("incremental ingest matches a fresh ingest: Claude Code", () => {
     });
   });
 
+  test("a response whose billing came back from another session can still be replaced", () => {
+    const ORIGIN = "c1f00000-0000-4000-8000-000000000036";
+    const COPY = "c1f00000-0000-4000-8000-000000000037";
+    for (const [later, turns] of [
+      [200, 1],
+      [0, 0],
+    ] as const) {
+      const reply = (session: string, name: string, second: number, tokens: Rec): Rec =>
+        cAssistant(session, `${name}-${second}`, null, at(46, second), {
+          requestId: `req_${name}`,
+          messageId: `msg_${name}`,
+          usage: tokens,
+          content: [{ type: "text", text: `${name} ${second}` }],
+        });
+      const { snapshot } = runDifferentialScenario({
+        name: `claude-billing-restored-${later}`,
+        steps: [
+          {
+            label: "the origin owns the shared response",
+            mutations: [
+              write(claudePath(ORIGIN), [
+                cUser(ORIGIN, "u1", null, at(45), "Go"),
+                reply(ORIGIN, "shared", 1, usage(800, 10)),
+              ]),
+              write(claudePath(COPY), [reply(COPY, "shared", 1, usage(800, 10))]),
+            ],
+          },
+          {
+            label: "the origin drops it",
+            mutations: [
+              write(claudePath(ORIGIN), [cUser(ORIGIN, "u2", null, at(45), "Start over")]),
+            ],
+          },
+          {
+            label: "the copy gets its own response",
+            mutations: [append(claudePath(COPY), [reply(COPY, "own", 2, usage(later, 10))])],
+          },
+          {
+            label: "the shared response is replaced",
+            mutations: [
+              append(claudePath(COPY), [reply(COPY, "shared", 3, usage(Math.min(50, later), 100))]),
+            ],
+          },
+        ],
+        queries: [],
+      });
+      const copy = sessionRow(snapshot, `claude_code:${COPY}`);
+      expect(copy.peak_context_tokens).toBe(later);
+      expect(copy.turn_count).toBe(turns);
+    }
+  });
+
   test("a split response keeps its thinking when its message id is not a string", () => {
     for (const [i, id] of [7, 7.5, true].entries()) {
       const S = `c1f00000-0000-4000-8000-00000000004${i}`;

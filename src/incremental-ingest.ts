@@ -66,6 +66,7 @@ import {
   type Tool,
 } from "./model.ts";
 import {
+  MODEL_USAGE_FORMAT_VERSION,
   type ModelUsageRow,
   materializeModelUsage,
   sessionCostParts,
@@ -127,8 +128,7 @@ import { classifyTool, previewHeadTail } from "./tools.ts";
 
 export type IncrementalTool = "claude_code" | "codex" | "pi";
 
-const CHECKPOINT_VERSION = 9;
-const CHECKPOINT_VERSION_WITH_REBUILDABLE_ECONOMICS = 8;
+const CHECKPOINT_VERSION = 10;
 export const ANCHOR_SAMPLE_BYTES = 32_768;
 const CHARS_PER_TOKEN = 4;
 const ACTIVE_GAP_CAP_MS = ACTIVE_GAP_CAP_SECONDS * 1000;
@@ -703,6 +703,7 @@ interface ClaudeBilledRuntime {
 
 export interface IncrementalCheckpointState {
   version: typeof CHECKPOINT_VERSION;
+  modelUsageFormat: typeof MODEL_USAGE_FORMAT_VERSION;
   tool: IncrementalTool;
   sessionId: number;
   isArchived: boolean;
@@ -2250,11 +2251,12 @@ function loadCheckpoint(
   try {
     const json = zstdDecompressSync(row.state_blob).toString("utf8");
     const state = JSON.parse(json) as IncrementalCheckpointState;
-    if (Number(state.version) === CHECKPOINT_VERSION_WITH_REBUILDABLE_ECONOMICS) {
-      state.version = CHECKPOINT_VERSION;
-      state.economics = { ...createEmptyEconomics(), valid: false };
-    }
     if (state.version !== CHECKPOINT_VERSION) {
+      return null;
+    }
+    // The usage groups and billed requests store price tiers. An append folded
+    // onto tiers from an older format would write them back over rebuilt rows.
+    if (state.modelUsageFormat !== MODEL_USAGE_FORMAT_VERSION) {
       return null;
     }
     if (!isEconomicsFoldState(state.economics)) {
@@ -2726,6 +2728,7 @@ export function buildAndPersistCheckpointAfterFullWrite(
 
   const state: IncrementalCheckpointState = {
     version: CHECKPOINT_VERSION,
+    modelUsageFormat: MODEL_USAGE_FORMAT_VERSION,
     tool,
     sessionId: artifact.sessionId,
     isArchived: s.isArchived,

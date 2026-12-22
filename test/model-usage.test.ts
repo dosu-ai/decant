@@ -206,6 +206,28 @@ describe("per-model usage", () => {
     closeDb(db);
   });
 
+  test("re-derives tiers stored before a model was recognized as fast", () => {
+    const db = freshDb();
+    const fast: Request = { model: "claude-opus-5.6", input: 1_000, output: 1_000, speed: "fast" };
+    const id = ingest(db, [fast]);
+    const expected = storedRows(db, id);
+    expect(expected).toEqual([expect.objectContaining({ tier: "fast", requests: 1 })]);
+    const cost = storedCost(db, id);
+
+    // An archive written by format 3 recorded this request at the standard tier.
+    db.query(
+      "UPDATE session_model_usage SET tier = 'standard', format_version = 3 WHERE session_id = ?1",
+    ).run(id);
+    refreshSessionCosts(db);
+    expect(storedCost(db, id)).toBeCloseTo(cost / 2, 12);
+
+    expect(materializeMissingModelUsage(db)).toBe(1);
+    refreshSessionCosts(db);
+    expect(storedRows(db, id)).toEqual(expected);
+    expect(storedCost(db, id)).toBeCloseTo(cost, 12);
+    closeDb(db);
+  });
+
   test("bills Haiku 5.5 requests past 100,000 prompt tokens at the long-prompt tier", () => {
     const db = freshDb();
     const long: Request = {

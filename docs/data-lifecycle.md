@@ -150,7 +150,12 @@ sampled hash of the already-ingested prefix (its first 32 KiB and its last
 32 KiB). When a file grows past its previously ingested byte size and its
 sampled prefix hash still matches, Decant reads and writes only the newly
 appended lines, matching open tool calls, usage totals, context windows, and
-economics vectors in place. The new checkpoint's hash comes from the verified
+economics vectors in place. The checkpoint keeps the 64 most recent Claude Code
+and Pi responses apart from the settled economics totals, because later lines can
+still add to them. Decant rebuilds a session's totals from the archive each time
+a Pi line continues an older response, and once when a checkpoint holds totals it
+cannot use, such as one written by an earlier release. A Claude Code line that
+continues a request that old makes Decant read the whole file again. The new checkpoint's hash comes from the verified
 head and tail samples plus the appended bytes it just parsed, never from a
 second read of the file, so bytes Decant has not ingested never enter it. Truncation, same-size rewrites that change the
 file's size or whole-second modification time, prefix rewrites within the
@@ -215,7 +220,15 @@ one sync, and a log an agent keeps writing still syncs about every 5 seconds
 instead of waiting for the agent to pause. When a native event names an
 individual transcript file, the watch sync inspects only the changed paths and
 defers archive-wide recommendation refreshes to the periodic sweep or to manual
-and startup syncs. `decant serve` keeps one sync connection, so its sweep
+and startup syncs. A changed `.meta.json` file beside a Claude Code subagent's
+transcript syncs only that transcript, even when the transcript itself has not
+changed. If the watcher misses the event, the next full scan compares any
+metadata file modified since Decant last started reading the transcript.
+Metadata that is missing, is a symbolic link, or cannot be parsed does not
+re-ingest an unchanged transcript. The watcher ignores what Claude Code writes
+under `tool-results/`, except `.jsonl` files. Elsewhere under the Claude Code
+projects directory, a new or renamed directory, or a changed file that is
+neither `.jsonl` nor `.json`, starts a full scan. `decant serve` keeps one sync connection, so its sweep
 refreshes recommendations at most once every 5 minutes during continuous
 background activity. `decant watch` opens a fresh connection for each run, so
 each of its sweeps refreshes recommendations whenever an earlier sync left them

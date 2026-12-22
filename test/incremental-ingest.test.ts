@@ -45,6 +45,7 @@ import {
   type SyncReport,
   sync,
 } from "../src/ingest.ts";
+import { MAX_JSON_DEPTH } from "../src/json.ts";
 import type { Issue } from "../src/model.ts";
 import { getSession, search } from "../src/query.ts";
 import { ReadConnection } from "../src/read-connection.ts";
@@ -460,6 +461,390 @@ describe("serve watch & cache incremental helpers", () => {
     } finally {
       closeDb(db);
     }
+  });
+
+  describe("Claude metadata beside an unchanged transcript", () => {
+    function seedSubagent() {
+      const { dir, dbPath, config } = freshCase();
+      const subagents = join(config.claudeDir, "proj", "root", "subagents");
+      mkdirSync(subagents, { recursive: true });
+      const transcript = join(subagents, "agent-a.jsonl");
+      const sidecar = join(subagents, "agent-a.meta.json");
+      writeFileSync(transcript, claudeTurn("root", 1, "req-1"));
+      writeFileSync(sidecar, JSON.stringify({ agentType: "explorer" }));
+      const longAgo = new Date("2026-01-01T00:00:00Z");
+      utimesSync(sidecar, longAgo, longAgo);
+      const db = openDb(dbPath);
+      expect(sync(db, config).ingested).toBe(1);
+      const session = () =>
+        db.query("SELECT id, agent_type FROM session").get() as { id: number; agent_type: string };
+      return { dir, config, db, transcript, sidecar, session, longAgo };
+    }
+
+    test("a targeted sync naming the metadata file re-reads its transcript's session", () => {
+      const { config, db, sidecar, session, longAgo } = seedSubagent();
+      try {
+        const { id } = session();
+        writeFileSync(sidecar, JSON.stringify({ agentType: "reviewer" }));
+        utimesSync(sidecar, longAgo, longAgo);
+        const options = { candidatePaths: [sidecar], deferDerivedRefresh: true };
+        expect(sync(db, config, undefined, undefined, options)).toMatchObject({
+          scanned: 1,
+          ingested: 1,
+        });
+        expect(session()).toEqual({ id, agent_type: "reviewer" });
+        expect(sync(db, config, undefined, undefined, options)).toMatchObject({
+          scanned: 1,
+          ingested: 0,
+          skipped: 1,
+        });
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    test("naming a transcript and its metadata file scans the transcript once", () => {
+      const { config, db, transcript, sidecar, session } = seedSubagent();
+      try {
+        appendFileSync(transcript, claudeTurn("root", 2, "req-2"));
+        writeFileSync(sidecar, JSON.stringify({ agentType: "reviewer" }));
+        expect(
+          sync(db, config, undefined, undefined, {
+            candidatePaths: [transcript, sidecar],
+            deferDerivedRefresh: true,
+          }),
+        ).toMatchObject({ scanned: 1, ingested: 1 });
+        expect(session().agent_type).toBe("reviewer");
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    test("a full scan picks up metadata changed since the last ingest, once", () => {
+      const { config, db, sidecar, session } = seedSubagent();
+      try {
+        expect(sync(db, config)).toMatchObject({ ingested: 0, skipped: 1 });
+        writeFileSync(sidecar, JSON.stringify({ agentType: "reviewer" }));
+        expect(sync(db, config)).toMatchObject({ ingested: 1, skipped: 0 });
+        expect(session().agent_type).toBe("reviewer");
+        expect(sync(db, config)).toMatchObject({ ingested: 0, skipped: 1 });
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    test("removed or half-written metadata keeps what the archive has", () => {
+      const { config, db, sidecar, session } = seedSubagent();
+      try {
+        const options = { candidatePaths: [sidecar], deferDerivedRefresh: true };
+        writeFileSync(sidecar, '{"agentType":');
+        expect(sync(db, config, undefined, undefined, options)).toMatchObject({ skipped: 1 });
+        expect(sync(db, config)).toMatchObject({ skipped: 1 });
+        rmSync(sidecar);
+        expect(sync(db, config, undefined, undefined, options)).toMatchObject({ skipped: 1 });
+        expect(sync(db, config)).toMatchObject({ skipped: 1 });
+        expect(session().agent_type).toBe("explorer");
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    test("a full scan recovers metadata written while its transcript was being ingested", () => {
+      const { config, db, transcript, sidecar, session } = seedSubagent();
+      const read = fs.readFileSync;
+      let raced = false;
+      let racedAt = 0;
+      const spy = spyOn(fs, "readFileSync").mockImplementation(((...args: [string]) => {
+        const data = read(...args);
+        if (args[0] === sidecar && !raced) {
+          raced = true;
+          writeFileSync(sidecar, JSON.stringify({ agentType: "reviewer" }));
+          racedAt = Math.trunc(Date.now() / 1000);
+          Bun.sleepSync(1_100);
+        }
+        return data;
+      }) as typeof fs.readFileSync);
+      try {
+        appendFileSync(transcript, claudeTurn("root", 2, "req-2"));
+        expect(sync(db, config)).toMatchObject({ ingested: 1 });
+        expect(raced).toBe(true);
+        const { startedAt } = db
+          .query(
+            "SELECT unixepoch(last_ingested_at) AS startedAt FROM ingest_source WHERE path = ?1",
+          )
+          .get(transcript) as { startedAt: number };
+        expect(startedAt).toBeLessThanOrEqual(racedAt);
+        expect(session().agent_type).toBe("explorer");
+        expect(sync(db, config)).toMatchObject({ ingested: 1 });
+        expect(session().agent_type).toBe("reviewer");
+      } finally {
+        spy.mockRestore();
+        closeDb(db);
+      }
+    });
+
+    test("a full scan recovers metadata that a slow retry could not read", () => {
+      const { config, db, transcript, sidecar, session } = seedSubagent();
+      writeFileSync(sidecar, JSON.stringify({ agentType: "reviewer" }));
+      const now = Date.now;
+      let clockOffset = 0;
+      const clock = spyOn(Date, "now").mockImplementation(() => now() + clockOffset);
+      const read = fs.readFileSync;
+      let reads = 0;
+      const spy = spyOn(fs, "readFileSync").mockImplementation(((...args: [string]) => {
+        if (args[0] !== sidecar) {
+          return read(...args);
+        }
+        reads += 1;
+        if (reads === 2) {
+          throw Object.assign(new Error("busy"), { code: "EBUSY" });
+        }
+        const data = read(...args);
+        if (reads === 1) {
+          writeFileSync(sidecar, JSON.stringify({ agentType: "planner" }));
+          appendFileSync(transcript, claudeTurn("root", 2, "req-2"));
+          clockOffset = 10_000;
+        }
+        return data;
+      }) as typeof fs.readFileSync);
+      try {
+        expect(sync(db, config)).toMatchObject({ ingested: 1 });
+        expect(reads).toBe(2);
+        expect(session().agent_type).toBe("reviewer");
+        expect(sync(db, config)).toMatchObject({ ingested: 1 });
+        expect(session().agent_type).toBe("planner");
+      } finally {
+        spy.mockRestore();
+        clock.mockRestore();
+        closeDb(db);
+      }
+    });
+
+    test("metadata truncated after it was validated is not lost", () => {
+      const { config, db, sidecar, session } = seedSubagent();
+      writeFileSync(sidecar, JSON.stringify({ agentType: "reviewer" }));
+      const read = fs.readFileSync;
+      const spy = spyOn(fs, "readFileSync").mockImplementation(((...args: [string]) => {
+        const data = read(...args);
+        if (args[0] === sidecar) {
+          writeFileSync(sidecar, '{"agentType":');
+        }
+        return data;
+      }) as typeof fs.readFileSync);
+      try {
+        expect(
+          sync(db, config, undefined, undefined, {
+            candidatePaths: [sidecar],
+            deferDerivedRefresh: true,
+          }),
+        ).toMatchObject({ ingested: 1 });
+        expect(session().agent_type).toBe("reviewer");
+      } finally {
+        spy.mockRestore();
+        closeDb(db);
+      }
+    });
+
+    for (const replacement of ["an array", "a symlink"]) {
+      test(`metadata replaced by ${replacement} after it was validated is not read again`, () => {
+        const { dir, config, db, sidecar, session } = seedSubagent();
+        const outside = join(dir, "outside.meta.json");
+        writeFileSync(outside, JSON.stringify({ agentType: "outside" }));
+        writeFileSync(sidecar, JSON.stringify({ agentType: "reviewer" }));
+        const read = fs.readFileSync;
+        let replaced = false;
+        const spy = spyOn(fs, "readFileSync").mockImplementation(((...args: [string]) => {
+          const data = read(...args);
+          if (args[0] === sidecar && !replaced) {
+            replaced = true;
+            rmSync(sidecar);
+            if (replacement === "a symlink") {
+              symlinkSync(outside, sidecar);
+            } else {
+              writeFileSync(sidecar, "[]");
+            }
+          }
+          return data;
+        }) as typeof fs.readFileSync);
+        try {
+          expect(sync(db, config)).toMatchObject({ ingested: 1 });
+          expect(replaced).toBe(true);
+          expect(session().agent_type).toBe("reviewer");
+          expect(sync(db, config)).toMatchObject({ ingested: 0 });
+          expect(session().agent_type).toBe("reviewer");
+        } finally {
+          spy.mockRestore();
+          closeDb(db);
+        }
+      });
+    }
+
+    test("metadata nested too deeply does not stop other transcripts from syncing", () => {
+      const { config, db, transcript, sidecar, session } = seedSubagent();
+      const nested = (depth: number) =>
+        `{"agentType":"reviewer","unused":${"[".repeat(depth)}0${"]".repeat(depth)}}`;
+      try {
+        for (const depth of [MAX_JSON_DEPTH, MAX_JSON_DEPTH + 1, 200_000]) {
+          writeFileSync(sidecar, nested(depth));
+          expect(
+            sync(db, config, undefined, undefined, {
+              candidatePaths: [sidecar],
+              deferDerivedRefresh: true,
+            }),
+          ).toMatchObject({ ingested: 0, failed: 0 });
+          const other = join(config.claudeDir, "proj", `other-${depth}.jsonl`);
+          writeFileSync(other, claudeTurn(`other-${depth}`, 1, `req-${depth}`));
+          expect(sync(db, config)).toMatchObject({ ingested: 1, failed: 0 });
+          expect(session().agent_type).toBe("explorer");
+        }
+        for (const depth of [MAX_JSON_DEPTH - 1, MAX_JSON_DEPTH - 2, MAX_JSON_DEPTH - 3]) {
+          writeFileSync(sidecar, nested(depth));
+          appendFileSync(transcript, claudeTurn("root", depth, `req-near-${depth}`));
+          expect(sync(db, config)).toMatchObject({ ingested: 1, failed: 0 });
+          expect(session().agent_type).toBe("reviewer");
+        }
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    test("a full scan recovers metadata stamped just before the read started", () => {
+      const { config, db, transcript, sidecar, session } = seedSubagent();
+      try {
+        const { startedAt } = db
+          .query(
+            "SELECT unixepoch(last_ingested_at) AS startedAt FROM ingest_source WHERE path = ?1",
+          )
+          .get(transcript) as { startedAt: number };
+        writeFileSync(sidecar, JSON.stringify({ agentType: "reviewer" }));
+        utimesSync(sidecar, startedAt - 0.01, startedAt - 0.01);
+        expect(sync(db, config)).toMatchObject({ ingested: 1 });
+        expect(session().agent_type).toBe("reviewer");
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    test("a transcript too large to checkpoint is re-read once per metadata change", () => {
+      const { config, db, transcript, sidecar, session } = seedSubagent();
+      try {
+        appendFileSync(
+          transcript,
+          `${JSON.stringify({
+            type: "assistant",
+            uuid: "a-many",
+            requestId: "req-many",
+            sessionId: "root",
+            timestamp: "2026-11-01T10:05:00.000Z",
+            message: {
+              role: "assistant",
+              content: Array.from({ length: MAX_CHECKPOINT_UNMATCHED_CALLS + 1 }, (_, i) => ({
+                type: "tool_use",
+                id: `call-${i}`,
+                name: "Read",
+                input: {},
+              })),
+            },
+          })}\n`,
+        );
+        expect(sync(db, config).ingested).toBe(1);
+        expect(db.query("SELECT COUNT(*) AS n FROM ingest_checkpoint").get()).toEqual({ n: 0 });
+        writeFileSync(sidecar, JSON.stringify({ agentType: "reviewer" }));
+        const tomorrow = new Date(Date.now() + 86_400_000);
+        utimesSync(sidecar, tomorrow, tomorrow);
+        expect([1, 2, 3].map(() => sync(db, config).ingested)).toEqual([1, 0, 0]);
+        expect(session().agent_type).toBe("reviewer");
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    test("changed metadata leaves a deleted session alone", () => {
+      const { config, db, sidecar, session } = seedSubagent();
+      try {
+        expect(setSessionUserState(db, session().id, "deleted")).toBe(true);
+        writeFileSync(sidecar, JSON.stringify({ agentType: "reviewer" }));
+        let tombstoned = 0;
+        const report = sync(db, config, undefined, undefined, {
+          onTombstoned: () => {
+            tombstoned += 1;
+          },
+        });
+        expect(report).toMatchObject({ ingested: 0, skipped: 1 });
+        expect(tombstoned).toBe(0);
+        expect(session()).toBeNull();
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    test("a metadata symlink does not re-ingest an unchanged transcript", () => {
+      const { dir, config, db, sidecar, session } = seedSubagent();
+      try {
+        const outside = join(dir, "outside.meta.json");
+        writeFileSync(outside, JSON.stringify({ agentType: "outside" }));
+        rmSync(sidecar);
+        symlinkSync(outside, sidecar);
+        const options = { candidatePaths: [sidecar], deferDerivedRefresh: true };
+        expect(sync(db, config, undefined, undefined, options)).toMatchObject({ skipped: 1 });
+        expect(sync(db, config)).toMatchObject({ skipped: 1 });
+        expect(session().agent_type).toBe("explorer");
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    test("an ATIF document named like metadata syncs from a root inside the Claude root", () => {
+      const { config, db } = seedSubagent();
+      try {
+        const atifDir = join(config.claudeDir, "atif");
+        mkdirSync(atifDir);
+        const document = join(atifDir, "run.meta.json");
+        writeFileSync(
+          document,
+          readFileSync(join(import.meta.dir, "..", "fixtures", "atif", "embedded.atif.json")),
+        );
+        expect(
+          sync(db, { ...config, atifDir }, undefined, undefined, { candidatePaths: [document] }),
+        ).toMatchObject({ scanned: 1, ingested: 1 });
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    test("an ATIF document that shares a transcript's name syncs with it", () => {
+      const { config, db, transcript, sidecar } = seedSubagent();
+      try {
+        writeFileSync(
+          sidecar,
+          readFileSync(join(import.meta.dir, "..", "fixtures", "atif", "embedded.atif.json")),
+        );
+        const atifDir = join(transcript, "..");
+        expect(
+          sync(db, { ...config, atifDir }, undefined, undefined, { candidatePaths: [sidecar] })
+            .scanned,
+        ).toBe(2);
+        expect(
+          db.query("SELECT COUNT(*) AS n FROM ingest_source WHERE path = ?1").get(sidecar),
+        ).toEqual({ n: 1 });
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    test("metadata without a transcript scans nothing", () => {
+      const { config, db, sidecar } = seedSubagent();
+      try {
+        const lone = sidecar.replace("agent-a", "agent-b");
+        writeFileSync(lone, JSON.stringify({ agentType: "reviewer" }));
+        expect(sync(db, config, undefined, undefined, { candidatePaths: [lone] })).toMatchObject({
+          scanned: 0,
+          failed: 0,
+        });
+      } finally {
+        closeDb(db);
+      }
+    });
   });
 
   test("materialized session reply_count, tool_call_count, and search_count match SQL fallback across appends", () => {
@@ -2747,9 +3132,387 @@ describe("Sol review regression coverage (F1-F13)", () => {
       const afterRepeatCp = JSON.parse(
         new TextDecoder().decode(Bun.zstdDecompressSync(afterRepeatRow.state_blob)),
       ) as { economics: { valid: boolean } };
-      expect(afterRepeatCp.economics.valid).toBe(false);
+      expect(afterRepeatCp.economics.valid).toBe(true);
       expect(sync(freshDb, config).ingested).toBe(1);
       assertDatabaseIntegrity(db);
+      expect(captureCanonicalSnapshot(db)).toEqual(captureCanonicalSnapshot(freshDb));
+    } finally {
+      closeDb(db);
+      closeDb(freshDb);
+    }
+  });
+});
+
+describe("economics totals across appends", () => {
+  const SENTINEL_MS = 1_000_000_000;
+
+  function readCheckpoint(db: Database, file: string): Record<string, unknown> {
+    const row = db.query("SELECT state_blob FROM ingest_checkpoint WHERE path = ?1").get(file) as {
+      state_blob: Uint8Array;
+    };
+    return JSON.parse(new TextDecoder().decode(Bun.zstdDecompressSync(row.state_blob)));
+  }
+
+  function writeCheckpoint(db: Database, file: string, state: Record<string, unknown>): void {
+    db.query("UPDATE ingest_checkpoint SET state_blob = ?2 WHERE path = ?1").run(
+      file,
+      Bun.zstdCompressSync(JSON.stringify(state)),
+    );
+  }
+
+  function waitingOnUserMs(db: Database): number {
+    const row = db.query("SELECT vector_json FROM session_economics").get() as {
+      vector_json: string;
+    };
+    return (JSON.parse(row.vector_json) as { waiting_on_user_ms: number }).waiting_on_user_ms;
+  }
+
+  function claudeChunk(second: number, output: number, content: unknown): string {
+    return `${JSON.stringify({
+      type: "assistant",
+      uuid: `chunk-${second}`,
+      requestId: "req-split",
+      sessionId: "c-split",
+      cwd: "/home/dev/work/app",
+      timestamp: `2026-11-01T11:00:0${second}.000Z`,
+      message: {
+        id: "msg-split",
+        role: "assistant",
+        model: "claude-sonnet-4-6",
+        usage: { input_tokens: 5_000, output_tokens: output },
+        content: [content],
+      },
+    })}\n`;
+  }
+
+  for (const [name, laterOutput] of [
+    ["the same usage", 90],
+    ["a larger usage", 240],
+  ] as const) {
+    test(`a response continued with ${name} updates the totals without rebuilding them`, () => {
+      const { dbPath, config } = freshCase();
+      const file = join(config.claudeDir, "proj", "c-split.jsonl");
+      writeFileSync(
+        file,
+        claudeTurn("c-split", 1, "req-1") +
+          claudeChunk(1, 90, { type: "thinking", thinking: "Plan the answer." }),
+      );
+      const db = openDb(dbPath);
+      try {
+        expect(sync(db, config).ingested).toBe(1);
+        const state = readCheckpoint(db, file);
+        (state.economics as { waitingOnUserMs: number }).waitingOnUserMs += SENTINEL_MS;
+        (state.contextWindow as { compactionCount: number }).compactionCount = 77;
+        writeCheckpoint(db, file, state);
+
+        appendFileSync(file, claudeChunk(2, laterOutput, { type: "text", text: "The answer." }));
+        expect(sync(db, config).ingested).toBe(1);
+
+        expect(waitingOnUserMs(db)).toBeGreaterThanOrEqual(SENTINEL_MS);
+        expect(db.query("SELECT compaction_count FROM session").get()).toEqual({
+          compaction_count: 77,
+        });
+      } finally {
+        closeDb(db);
+      }
+    });
+  }
+
+  test("a response with thousands of chunks keeps its checkpoint state small", () => {
+    const { dir, dbPath, config } = freshCase();
+    const claudeFile = join(config.claudeDir, "proj", "c-split.jsonl");
+    const piFile = join(config.piDir ?? "", "--work--", "p-split.jsonl");
+    const chunks = 2_000;
+    const text = { type: "text", text: "More of the same answer." };
+    const claudeChunks = (count: number): string =>
+      Array.from({ length: count }, () => claudeChunk(3, 90, text)).join("");
+    const piChunks = (count: number): string =>
+      Array.from(
+        { length: count },
+        (_, i) =>
+          `${JSON.stringify({
+            type: "message",
+            timestamp: "2026-11-01T11:00:03.000Z",
+            message: {
+              id: "msg-split",
+              role: "assistant",
+              model: "claude-sonnet-4-6",
+              usage: { input: 100, output: 90 + (i % 50) },
+              content: [text],
+            },
+          })}\n`,
+      ).join("");
+    writeFileSync(claudeFile, claudeChunk(1, 90, { type: "thinking", thinking: "Plan." }));
+    writeFileSync(
+      piFile,
+      `${JSON.stringify({ type: "session", version: 3, id: "p-split", timestamp: "2026-11-01T11:00:00.000Z", cwd: "/home/dev/work/app" })}\n${piChunks(1)}`,
+    );
+    const db = openDb(dbPath);
+    const freshDb = openDb(join(dir, "fresh.db"));
+    try {
+      expect(sync(db, config).ingested).toBe(2);
+      for (const count of [chunks, 1]) {
+        appendFileSync(claudeFile, claudeChunks(count));
+        appendFileSync(piFile, piChunks(count));
+        expect(sync(db, config).ingested).toBe(2);
+      }
+      for (const file of [claudeFile, piFile]) {
+        const { economics } = readCheckpoint(db, file);
+        expect((economics as { openResponses: unknown[] }).openResponses).toHaveLength(1);
+        expect(JSON.stringify(economics).length).toBeLessThan(4_096);
+      }
+      expect(sync(freshDb, config).ingested).toBe(2);
+      expect(captureCanonicalSnapshot(db)).toEqual(captureCanonicalSnapshot(freshDb));
+    } finally {
+      closeDb(db);
+      closeDb(freshDb);
+    }
+  });
+
+  test("replacing one of many outputs billed to one response matches a clean read", () => {
+    const { dir, dbPath, config } = freshCase();
+    const file = join(config.claudeDir, "proj", "c-split.jsonl");
+    const text = { type: "text", text: "Part of the answer." };
+    const billedBy = (request: number, output: number): string =>
+      claudeChunk(1, output, text).replace("req-split", `req-${request}`);
+    const lines = [
+      billedBy(0, 900),
+      ...Array.from({ length: 11 }, (_, i) => billedBy(i + 1, 50 + i)),
+      billedBy(0, 901),
+      billedBy(1, 70),
+    ];
+    const economics = (db: Database): unknown => captureCanonicalSnapshot(db).session_economics;
+    const db = openDb(dbPath);
+    try {
+      for (const [i, line] of lines.entries()) {
+        appendFileSync(file, line);
+        expect(sync(db, config).ingested).toBe(1);
+        const freshDb = openDb(join(dir, `fresh-${i}.db`));
+        try {
+          expect(sync(freshDb, config).ingested).toBe(1);
+          expect(economics(db)).toEqual(economics(freshDb));
+        } finally {
+          closeDb(freshDb);
+        }
+      }
+    } finally {
+      closeDb(db);
+    }
+  });
+
+  test("a message id object matches however its keys are ordered", () => {
+    const { dir, dbPath, config } = freshCase();
+    const file = join(config.claudeDir, "proj", "c-split.jsonl");
+    const withId = (line: string, id: string): string => line.replace('"msg-split"', id);
+    const thinking = { type: "thinking", thinking: "Hm." };
+    const text = { type: "text", text: "8 bytes." };
+    writeFileSync(file, withId(claudeChunk(1, 12, thinking), '{"z":1,"a":0}'));
+    const db = openDb(dbPath);
+    const freshDb = openDb(join(dir, "fresh.db"));
+    try {
+      expect(sync(db, config).ingested).toBe(1);
+      appendFileSync(file, withId(claudeChunk(2, 50, text), '{"a":0,"z":1}'));
+      expect(sync(db, config).ingested).toBe(1);
+      expect(sync(freshDb, config).ingested).toBe(1);
+      expect(captureCanonicalSnapshot(db).session_economics).toEqual(
+        captureCanonicalSnapshot(freshDb).session_economics,
+      );
+    } finally {
+      closeDb(db);
+      closeDb(freshDb);
+    }
+  });
+
+  test("a numeric message id that overflows does not join two chunks", () => {
+    const { dir, dbPath, config } = freshCase();
+    const file = join(config.claudeDir, "proj", "c-split.jsonl");
+    const withId = (line: string): string => line.replace('"msg-split"', "1e400");
+    writeFileSync(file, withId(claudeChunk(1, 10, { type: "thinking", thinking: "Hm." })));
+    const db = openDb(dbPath);
+    const freshDb = openDb(join(dir, "fresh.db"));
+    try {
+      expect(sync(db, config).ingested).toBe(1);
+      appendFileSync(file, withId(claudeChunk(2, 50, { type: "text", text: "8 bytes." })));
+      expect(sync(db, config).ingested).toBe(1);
+      expect(sync(freshDb, config).ingested).toBe(1);
+      expect(captureCanonicalSnapshot(db).session_economics).toEqual(
+        captureCanonicalSnapshot(freshDb).session_economics,
+      );
+    } finally {
+      closeDb(db);
+      closeDb(freshDb);
+    }
+  });
+
+  for (const id of ["a\\udfff", "\\ud83d\\ud83dx", "\\ud83d\\ude00", "a\\u0000b"]) {
+    test(`the message id ${id} still matches after the totals are rebuilt`, () => {
+      const { dir, dbPath, config } = freshCase();
+      const file = join(config.claudeDir, "proj", "c-split.jsonl");
+      const withId = (line: string): string => line.replace('"msg-split"', `"${id}"`);
+      writeFileSync(file, withId(claudeChunk(1, 10, { type: "thinking", thinking: "Hm." })));
+      const db = openDb(dbPath);
+      const freshDb = openDb(join(dir, "fresh.db"));
+      try {
+        expect(sync(db, config).ingested).toBe(1);
+        const state = readCheckpoint(db, file);
+        (state.economics as { valid: boolean }).valid = false;
+        writeCheckpoint(db, file, state);
+        appendFileSync(file, claudeTurn("c-split", 2, "req-2"));
+        expect(sync(db, config).ingested).toBe(1);
+        expect((readCheckpoint(db, file).economics as { valid: boolean }).valid).toBe(true);
+        appendFileSync(file, withId(claudeChunk(3, 50, { type: "text", text: "8 bytes." })));
+        expect(sync(db, config).ingested).toBe(1);
+        expect(sync(freshDb, config).ingested).toBe(1);
+        expect(captureCanonicalSnapshot(db).session_economics).toEqual(
+          captureCanonicalSnapshot(freshDb).session_economics,
+        );
+      } finally {
+        closeDb(db);
+        closeDb(freshDb);
+      }
+    });
+  }
+
+  test("replacing a chunk without content does not rebuild the totals", () => {
+    const { dir, dbPath, config } = freshCase();
+    const file = join(config.claudeDir, "proj", "c-split.jsonl");
+    const empty = (second: number, output: number): string =>
+      claudeChunk(second, output, null).replace('"content":[null]', '"content":[]');
+    writeFileSync(file, claudeTurn("c-split", 1, "req-1") + empty(1, 10));
+    const db = openDb(dbPath);
+    const freshDb = openDb(join(dir, "fresh.db"));
+    try {
+      expect(sync(db, config).ingested).toBe(1);
+      const original = waitingOnUserMs(db);
+      for (const line of [
+        empty(2, 11),
+        empty(3, 12),
+        claudeChunk(4, 13, { type: "text", text: "The answer." }),
+      ]) {
+        const state = readCheckpoint(db, file);
+        const economics = state.economics as { waitingOnUserMs: number };
+        economics.waitingOnUserMs = original + SENTINEL_MS;
+        writeCheckpoint(db, file, state);
+        appendFileSync(file, line);
+        expect(sync(db, config).ingested).toBe(1);
+        expect(waitingOnUserMs(db)).toBe(original + SENTINEL_MS);
+      }
+      const state = readCheckpoint(db, file);
+      (state.economics as { waitingOnUserMs: number }).waitingOnUserMs = original;
+      writeCheckpoint(db, file, state);
+      appendFileSync(file, claudeTurn("c-split", 2, "req-2"));
+      expect(sync(db, config).ingested).toBe(1);
+      expect(sync(freshDb, config).ingested).toBe(1);
+      expect(captureCanonicalSnapshot(db)).toEqual(captureCanonicalSnapshot(freshDb));
+    } finally {
+      closeDb(db);
+      closeDb(freshDb);
+    }
+  });
+
+  for (const bloom of ["AA==", "!", "A".repeat(2_730)]) {
+    test(`a checkpoint with the damaged response filter ${bloom.slice(0, 4)} is rebuilt`, () => {
+      const { dir, dbPath, config } = freshCase();
+      const file = join(config.piDir ?? "", "--work--", "p-filter.jsonl");
+      const reply = (id: number, output: number, content: unknown): string =>
+        `${JSON.stringify({
+          type: "message",
+          timestamp: "2026-11-01T11:00:03.000Z",
+          message: {
+            id: `msg-${id}`,
+            role: "assistant",
+            model: "claude-sonnet-4-6",
+            usage: { input: 100, output },
+            content: [content],
+          },
+        })}\n`;
+      const header = {
+        type: "session",
+        version: 3,
+        id: "p-filter",
+        timestamp: "2026-11-01T11:00:00.000Z",
+        cwd: "/home/dev/work/app",
+      };
+      writeFileSync(
+        file,
+        `${JSON.stringify(header)}\n${reply(0, 100, { type: "thinking", thinking: "Plan." })}${Array.from(
+          { length: 130 },
+          (_, i) => reply(i + 1, 2, { type: "text", text: "Ok." }),
+        ).join("")}`,
+      );
+      const db = openDb(dbPath);
+      const freshDb = openDb(join(dir, "fresh.db"));
+      try {
+        expect(sync(db, config).ingested).toBe(1);
+        const state = readCheckpoint(db, file);
+        const economics = state.economics as { seenResponseKeys: unknown };
+        expect(economics.seenResponseKeys).toHaveProperty("bloom");
+        economics.seenResponseKeys = { bloom };
+        writeCheckpoint(db, file, state);
+        appendFileSync(file, reply(0, 60, { type: "text", text: "8 bytes." }));
+        expect(sync(db, config)).toMatchObject({ ingested: 1, failed: 0 });
+        expect(sync(freshDb, config).ingested).toBe(1);
+        expect(captureCanonicalSnapshot(db)).toEqual(captureCanonicalSnapshot(freshDb));
+      } finally {
+        closeDb(db);
+        closeDb(freshDb);
+      }
+    });
+  }
+
+  for (const field of ["openResponses", "weights", "seenResponseKeys", "buckets"]) {
+    test(`a checkpoint whose economics lost ${field} is rebuilt instead of failing the sync`, () => {
+      const { dir, dbPath, config } = freshCase();
+      const file = join(config.claudeDir, "proj", "c-damaged.jsonl");
+      writeFileSync(file, claudeTurn("c-damaged", 1, "req-1"));
+      const db = openDb(dbPath);
+      const freshDb = openDb(join(dir, "fresh.db"));
+      try {
+        expect(sync(db, config).ingested).toBe(1);
+        const state = readCheckpoint(db, file);
+        delete (state.economics as Record<string, unknown>)[field];
+        writeCheckpoint(db, file, state);
+
+        appendFileSync(file, claudeTurn("c-damaged", 2, "req-2"));
+        expect(sync(db, config)).toMatchObject({ ingested: 1, failed: 0 });
+        expect(readCheckpoint(db, file).economics).toHaveProperty(field);
+        expect(sync(freshDb, config).ingested).toBe(1);
+        expect(captureCanonicalSnapshot(db)).toEqual(captureCanonicalSnapshot(freshDb));
+      } finally {
+        closeDb(db);
+        closeDb(freshDb);
+      }
+    });
+  }
+
+  test("a checkpoint from format 8 with invalid totals is rebuilt once and stays incremental", () => {
+    const { dir, dbPath, config } = freshCase();
+    const file = join(config.claudeDir, "proj", "c-format-8.jsonl");
+    writeFileSync(file, claudeTurn("c-format-8", 1, "req-1"));
+    const db = openDb(dbPath);
+    const freshDb = openDb(join(dir, "fresh.db"));
+    try {
+      expect(sync(db, config).ingested).toBe(1);
+      const current = readCheckpoint(db, file);
+      writeCheckpoint(db, file, {
+        ...current,
+        version: 8,
+        replyCount: 1_000,
+        economics: { valid: false, sawMessageOutput: false, buckets: {} },
+      });
+
+      appendFileSync(file, claudeTurn("c-format-8", 2, "req-2"));
+      expect(sync(db, config).ingested).toBe(1);
+
+      const upgraded = readCheckpoint(db, file);
+      expect(upgraded.version).toBe(current.version);
+      expect((upgraded.economics as { valid: boolean }).valid).toBe(true);
+      expect(upgraded.replyCount).toBe(1_001);
+
+      writeCheckpoint(db, file, { ...upgraded, replyCount: 2 });
+      appendFileSync(file, claudeTurn("c-format-8", 3, "req-3"));
+      expect(sync(db, config).ingested).toBe(1);
+      expect(sync(freshDb, config).ingested).toBe(1);
       expect(captureCanonicalSnapshot(db)).toEqual(captureCanonicalSnapshot(freshDb));
     } finally {
       closeDb(db);

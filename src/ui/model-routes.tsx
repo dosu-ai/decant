@@ -6,9 +6,7 @@ import { money, roundedPercents } from "./format.ts";
 import { Icon } from "./icons.tsx";
 import type { RecordedModel } from "./types.ts";
 
-export type RecordedId = { model: string; providers: readonly string[] } & Partial<
-  Omit<RecordedModel, "model" | "providers">
->;
+export type RecordedId = Pick<RecordedModel, "model" | "provider"> & Partial<RecordedModel>;
 
 type RouteLine = { name: string; ids: string[]; tokens: number; cost: number };
 
@@ -17,7 +15,7 @@ const NOT_RECORDED = "Not recorded";
 export function modelRouteLines(recorded: readonly RecordedId[]): RouteLine[] {
   const lines = new Map<string, RouteLine>();
   for (const entry of recorded) {
-    const name = modelRoute(entry.model, entry.providers) ?? NOT_RECORDED;
+    const name = modelRoute(entry.model, entry.provider) ?? NOT_RECORDED;
     const line = lines.get(name) ?? { name, ids: [], tokens: 0, cost: 0 };
     if (!line.ids.includes(entry.model)) {
       line.ids.push(entry.model);
@@ -36,10 +34,12 @@ export function modelRouteLines(recorded: readonly RecordedId[]): RouteLine[] {
 }
 
 export function ModelRoutes({ lines }: { lines: readonly RouteLine[] }) {
-  if (lines.length === 1) {
+  if (lines.length === 1 || lines.every((line) => line.tokens === 0 && line.cost === 0)) {
     return lines.map((line) => (
       <div className="model-route" key={line.name}>
-        <span>{line.name === NOT_RECORDED ? "Route not recorded" : line.name}</span>
+        <span>
+          {lines.length === 1 && line.name === NOT_RECORDED ? "Route not recorded" : line.name}
+        </span>
         <RecordedIds ids={line.ids} />
       </div>
     ));

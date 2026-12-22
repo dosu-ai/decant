@@ -50,11 +50,11 @@ function providerName(provider: string): string {
   return ROUTE_NAMES.get(id) ?? MAKER_NAMES.get(id) ?? name;
 }
 
-/** Where a model ran, from the providers its source recorded or else from the
+/** Where a model ran, from the provider its source recorded or else from the
  * recorded ID. Null when neither says. */
-export function modelRoute(recorded: string, providers: readonly string[] = []): string | null {
-  if (providers.length > 0) {
-    return [...new Set(providers.map(providerName))].join(", ");
+export function modelRoute(recorded: string, provider: string | null = null): string | null {
+  if (provider?.trim()) {
+    return providerName(provider);
   }
   const id = recorded.trim().toLowerCase();
   const scheme = SCHEME.exec(id)?.[1];

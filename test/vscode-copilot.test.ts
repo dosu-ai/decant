@@ -14,7 +14,7 @@ import { dirname, join } from "node:path";
 import { closeDb, openDb } from "../src/db.ts";
 import { facets, fileRefs } from "../src/enrich.ts";
 import { discover, discoverSourcePaths, type IngestConfig, sync } from "../src/ingest.ts";
-import type { JsonObject } from "../src/json.ts";
+import type { RouteUsage } from "../src/model-provider.ts";
 import { listSessions } from "../src/query.ts";
 import {
   mcpBaseName,
@@ -333,15 +333,21 @@ describe("parseVscodeCopilotSession", () => {
     expect(session.messages[2]?.blocks[0]).toMatchObject({ isError: true });
   });
 
-  test("keeps the vendor VS Code put before the model", () => {
-    const vendorOf = (modelId: string) =>
-      (parseVscodeCopilotSession("case", logWith({ modelId })).session.rawMeta as JsonObject)
-        .model_providers;
-    expect(vendorOf("copilot/claude-sonnet-4.5")).toEqual([["claude-sonnet-4.5", "copilot"]]);
-    expect(vendorOf("example-vendor/group/example-model")).toEqual([
+  test("keeps the vendor VS Code put before a model that answered", () => {
+    const answer = [{ value: "Hello" }];
+    const routesOf = (request: Record<string, unknown>) => {
+      const { rawMeta } = parseVscodeCopilotSession("case", logWith(request)).session;
+      const routes = (rawMeta as { model_routes?: RouteUsage[] }).model_routes;
+      return routes?.map(({ model, provider }) => [model, provider]);
+    };
+    expect(routesOf({ modelId: "copilot/claude-sonnet-4.5", response: answer })).toEqual([
+      ["claude-sonnet-4.5", "copilot"],
+    ]);
+    expect(routesOf({ modelId: "example-vendor/group/example-model", response: answer })).toEqual([
       ["example-model", "example-vendor"],
     ]);
-    expect(vendorOf("example-model")).toBeUndefined();
+    expect(routesOf({ modelId: "example-model", response: answer })).toBeUndefined();
+    expect(routesOf({ modelId: "openrouter/example-model", isCanceled: true })).toBeUndefined();
   });
 
   test("keeps a request that never finished, using its last recorded usage", () => {

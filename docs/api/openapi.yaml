@@ -792,8 +792,9 @@ paths:
         still sum to the archive totals. Every recorded ID of one model shares a
         row, whatever route it came through: `key` is the model's ID without the
         route, and `recorded_models` splits the row by ID and provider as
-        recorded. The `repo` dimension groups by repository root, so a worktree's sessions count toward the repository
-        it was created from; sessions without a project use the key `(none)`.
+        recorded. The `repo` dimension groups by repository root, so a
+        worktree's sessions count toward the repository it was created from;
+        sessions without a project use the key `(none)`.
         The `outcome` dimension groups every run by the outcome label of its
         top-level session (`completed`, `abandoned`, `failed`, or
         `(unclassified)`), so a subagent's tokens and cost land on the session
@@ -2226,11 +2227,11 @@ components:
         model_providers:
           type: array
           items:
-            type: string
+            type: [string, "null"]
           description: >-
-            Every provider the source recorded for the session's model, as
-            recorded. Usually one, two when the session switched provider, and
-            empty when the source records none.
+            Every provider the source recorded for the session's model, busiest
+            first. Empty when it records none. Null stands for requests that
+            name no provider beside others that do.
         user_state:
           type: [string, "null"]
           enum: [archived, deleted, null]
@@ -2355,7 +2356,7 @@ components:
         - role
         - timestamp
         - model
-        - model_providers
+        - model_provider
         - context_tokens
         - output_tokens
         - is_sidechain
@@ -2374,13 +2375,12 @@ components:
           type: [string, "null"]
         model:
           type: [string, "null"]
-        model_providers:
-          type: array
-          items:
-            type: string
+        model_provider:
+          type: [string, "null"]
           description: >-
-            The providers the source recorded for this model in this session.
-            Empty when it records none.
+            The provider that served this message, from its own record. If the
+            record names none, the provider of the whole session when every
+            request to the model used the same one. Null otherwise.
         context_tokens:
           type: [integer, "null"]
           minimum: 0
@@ -2764,18 +2764,16 @@ components:
     RecordedModel:
       type: object
       required:
-        [model, providers, sessions, input_tokens, output_tokens, estimated_cost_usd]
+        [model, provider, sessions, input_tokens, output_tokens, estimated_cost_usd]
       properties:
         model:
           type: string
-        providers:
-          type: array
-          items:
-            type: string
+        provider:
+          type: [string, "null"]
           description: >-
-            The providers the sources recorded for this ID. Empty when they
-            record none. A session that used the ID through several providers
-            lists them all, because its usage is not split between them.
+            The provider the source recorded for these requests. An ID used
+            through several providers has one entry for each. Null for requests
+            that name no provider.
         sessions:
           type: integer
           minimum: 0

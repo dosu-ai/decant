@@ -551,23 +551,23 @@ describe("stats rollups", () => {
         (2, 'codex', 'child', 'gpt-5.6-sol', '2026-05-03T10:00:00.000Z', 1, 20, 2, 2,
          '{"model_provider":"openai"}'),
         (3, 'pi', 'router', 'gpt-5.6-sol', '2026-05-03T11:00:00.000Z', 0, 30, 3, 3,
-         '{"model_providers":[["gpt-5.6-sol","openrouter"],["other","azure"]]}'),
+         '{"model_provider":"openrouter"}'),
         (4, 'claude_code', 'bare', 'gpt-5.6-sol', '2026-05-04T10:00:00.000Z', 0, 40, 4, 4, NULL);
     `);
     const [row] = byDimension(db, "model");
     expect(row).toMatchObject({ sessions: 3, input_tokens: 100, output_tokens: 10 });
     expect(row?.recorded_models).toEqual(
       [
-        { providers: [], sessions: 1, input_tokens: 40, output_tokens: 4, estimated_cost_usd: 4 },
+        { provider: null, sessions: 1, input_tokens: 40, output_tokens: 4, estimated_cost_usd: 4 },
         {
-          providers: ["openai"],
+          provider: "openai",
           sessions: 1,
           input_tokens: 30,
           output_tokens: 3,
           estimated_cost_usd: 3,
         },
         {
-          providers: ["openrouter"],
+          provider: "openrouter",
           sessions: 1,
           input_tokens: 30,
           output_tokens: 3,

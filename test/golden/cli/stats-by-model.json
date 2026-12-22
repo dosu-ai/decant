@@ -11,7 +11,7 @@
     "recorded_models": [
       {
         "model": "gpt-5.4",
-        "providers": [],
+        "provider": null,
         "sessions": 0,
         "input_tokens": 4000,
         "output_tokens": 70,
@@ -19,9 +19,7 @@
       },
       {
         "model": "gpt-5.4",
-        "providers": [
-          "copilot"
-        ],
+        "provider": "copilot",
         "sessions": 2,
         "input_tokens": 15500,
         "output_tokens": 160,
@@ -29,9 +27,7 @@
       },
       {
         "model": "gpt-5.4",
-        "providers": [
-          "openai"
-        ],
+        "provider": "openai",
         "sessions": 5,
         "input_tokens": 14400,
         "output_tokens": 995,
@@ -51,7 +47,7 @@
     "recorded_models": [
       {
         "model": "anthropic/claude-opus-4-7",
-        "providers": [],
+        "provider": null,
         "sessions": 1,
         "input_tokens": 850,
         "output_tokens": 162,
@@ -59,7 +55,7 @@
       },
       {
         "model": "claude-opus-4-7",
-        "providers": [],
+        "provider": null,
         "sessions": 5,
         "input_tokens": 10920,
         "output_tokens": 1870,
@@ -79,7 +75,7 @@
     "recorded_models": [
       {
         "model": "claude-sonnet-4.5",
-        "providers": [],
+        "provider": null,
         "sessions": 1,
         "input_tokens": 8000,
         "output_tokens": 155,
@@ -87,9 +83,7 @@
       },
       {
         "model": "claude-sonnet-4.5",
-        "providers": [
-          "copilot"
-        ],
+        "provider": "copilot",
         "sessions": 1,
         "input_tokens": 12000,
         "output_tokens": 900,
@@ -109,7 +103,7 @@
     "recorded_models": [
       {
         "model": "example-model",
-        "providers": [],
+        "provider": null,
         "sessions": 2,
         "input_tokens": 418,
         "output_tokens": 40,
@@ -129,9 +123,7 @@
     "recorded_models": [
       {
         "model": "glm-5.3-flash",
-        "providers": [
-          "opencode-go"
-        ],
+        "provider": "opencode-go",
         "sessions": 2,
         "input_tokens": 690,
         "output_tokens": 109,
@@ -151,7 +143,7 @@
     "recorded_models": [
       {
         "model": "claude-haiku-4.5",
-        "providers": [],
+        "provider": null,
         "sessions": 1,
         "input_tokens": 3000,
         "output_tokens": 49,
@@ -171,9 +163,7 @@
     "recorded_models": [
       {
         "model": "claude-sonnet-5",
-        "providers": [
-          "anthropic"
-        ],
+        "provider": "anthropic",
         "sessions": 1,
         "input_tokens": 2200,
         "output_tokens": 272,
@@ -193,9 +183,7 @@
     "recorded_models": [
       {
         "model": "anthropic/claude-sonnet-5-5",
-        "providers": [
-          "openrouter"
-        ],
+        "provider": "openrouter",
         "sessions": 1,
         "input_tokens": 900,
         "output_tokens": 240,
@@ -215,7 +203,7 @@
     "recorded_models": [
       {
         "model": "cursor-test-model",
-        "providers": [],
+        "provider": null,
         "sessions": 1,
         "input_tokens": 0,
         "output_tokens": 0,
@@ -235,9 +223,7 @@
     "recorded_models": [
       {
         "model": "meta/muse-wonder",
-        "providers": [
-          "openrouter"
-        ],
+        "provider": "openrouter",
         "sessions": 1,
         "input_tokens": 2200,
         "output_tokens": 95,
@@ -257,9 +243,7 @@
     "recorded_models": [
       {
         "model": "gpt-5.4-mini",
-        "providers": [
-          "openrouter"
-        ],
+        "provider": "openrouter",
         "sessions": 0,
         "input_tokens": 520,
         "output_tokens": 42,

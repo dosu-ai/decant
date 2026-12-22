@@ -395,15 +395,16 @@ model breakdown counts each session once, under that label, but splits tokens
 and estimated cost by the model behind each request. A model can therefore show
 tokens and cost with zero sessions. Each session's stored cost is divided among
 its models in proportion to what their requests cost at current rates, so the
-breakdown sums to the archive total. Every recorded ID of a model shares one row,
-whatever route it came through, and local builds keep their own (see
+breakdown sums to the archive total. Every recorded ID of a model shares one
+row, whatever route it came through, and local builds keep their own (see
 [Pricing](pricing.md#how-a-recorded-id-finds-its-rate)). A popover on the
 model's name shows where it ran: one line per route, with its share of the row's
-tokens, its cost, and the IDs as recorded. The route is the provider the source
-recorded, or else a gateway or host the ID itself names, such as `openrouter/`.
-A maker's name alone, such as `openai/`, is not a route, because gateways write
-it too. When neither says, the popover reads "Not recorded". Reasoning tokens are recorded per session
-and stay with the session's label.
+tokens, its cost, and the IDs as recorded. A session that switched provider adds
+to each one it used. The route is the provider the source recorded, or else a
+gateway or host the ID itself names, such as `openrouter/`. A maker's name
+alone, such as `openai/`, is not a route, because gateways write it too. When
+neither says, the popover reads "Not recorded". Reasoning tokens are recorded
+per session and stay with the session's label.
 
 Costs use the current [pricing table](pricing.md). Every sync reconciles
 stored session and activity costs, so historical estimates can change when

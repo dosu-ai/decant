@@ -1,18 +1,17 @@
 import { describe, expect, test } from "bun:test";
-import { noteModelProvider, sessionModelProviders } from "../src/model-provider.ts";
 import { modelRoute } from "../src/model-route.ts";
 
 describe("modelRoute", () => {
   test("names the provider the source recorded, before anything in the ID", () => {
-    for (const [id, providers, route] of [
-      ["gpt-5.6-sol", ["openai"], "OpenAI"],
-      ["openai/gpt-5.6-sol", ["openrouter"], "OpenRouter"],
-      ["openrouter/openai/gpt-5.6-sol", ["my-proxy"], "my-proxy"],
-      ["glm-5.4", ["opencode-go"], "OpenCode Go"],
-      ["gpt-5.6-sol", ["azure", "openai"], "Azure, OpenAI"],
-      ["claude-opus-5-6", ["amazon-bedrock", "bedrock"], "Amazon Bedrock"],
+    for (const [id, provider, route] of [
+      ["gpt-5.6-sol", "openai", "OpenAI"],
+      ["openai/gpt-5.6-sol", "openrouter", "OpenRouter"],
+      ["openrouter/openai/gpt-5.6-sol", "my-proxy", "my-proxy"],
+      ["glm-5.4", "opencode-go", "OpenCode Go"],
+      ["claude-opus-5-6", "bedrock", "Amazon Bedrock"],
+      ["openrouter/openai/gpt-5.6-sol", " ", "OpenRouter"],
     ] as const) {
-      expect(modelRoute(id, providers)).toBe(route);
+      expect(modelRoute(id, provider)).toBe(route);
     }
   });
 
@@ -48,41 +47,5 @@ describe("modelRoute", () => {
     ]) {
       expect(modelRoute(id)).toBeNull();
     }
-  });
-});
-
-describe("sessionModelProviders", () => {
-  const providers = (tool: string, model: string | null, meta: unknown) =>
-    sessionModelProviders({
-      tool,
-      model,
-      providers_json: meta == null ? null : JSON.stringify(meta),
-    });
-
-  test("covers a whole Codex session, but only the named model elsewhere", () => {
-    expect(providers("codex", "a", ["openai", null])("b")).toEqual(["openai"]);
-    expect(providers("opencode", "a", ["openrouter", null])("a")).toEqual(["openrouter"]);
-    expect(providers("opencode", "a", ["openrouter", null])("b")).toEqual([]);
-    expect(providers("claude_code", "a", null)("a")).toEqual([]);
-  });
-
-  test("prefers the providers recorded for the model, all of them in order", () => {
-    const pairs = [
-      ["a", "openrouter"],
-      ["a", "azure"],
-      ["b", "openai"],
-    ];
-    expect(providers("opencode", "a", ["openrouter", pairs])("a")).toEqual(["azure", "openrouter"]);
-    expect(providers("opencode", "a", ["openrouter", pairs])("b")).toEqual(["openai"]);
-  });
-
-  test("notes each pair once and skips what the source left out", () => {
-    const seen: [string, string][] = [];
-    noteModelProvider(seen, "a", "openai");
-    noteModelProvider(seen, "a", "openai");
-    noteModelProvider(seen, "a", " ");
-    noteModelProvider(seen, null, "openai");
-    noteModelProvider(seen, "b", null);
-    expect(seen).toEqual([["a", "openai"]]);
   });
 });

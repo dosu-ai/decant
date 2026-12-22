@@ -240,6 +240,8 @@ function pauseHover(): void {
   );
 }
 
+let openPopover: { close: () => void; inUse: () => boolean } | null = null;
+
 /** A `Tooltip` whose content can be used. Hover and keyboard focus show it, a
  * click or tap keeps it open, and Enter moves focus into it. */
 export function Popover({
@@ -287,6 +289,23 @@ export function Popover({
       close();
     }
   };
+
+  const holdsFocusRef = useRef(holdsFocus);
+  holdsFocusRef.current = holdsFocus;
+
+  useLayoutEffect(() => {
+    if (!open) {
+      return;
+    }
+    const self = { close, inUse: () => pinned.current || holdsFocusRef.current() };
+    openPopover?.close();
+    openPopover = self;
+    return () => {
+      if (openPopover === self) {
+        openPopover = null;
+      }
+    };
+  }, [close, open]);
 
   useEffect(() => {
     if (!open) {
@@ -352,7 +371,11 @@ export function Popover({
     onMouseEnter: () => {
       clearTimer();
       if (!hoverPaused) {
-        timer.current = window.setTimeout(() => setOpen(true), POPOVER_HOVER_DELAY);
+        timer.current = window.setTimeout(() => {
+          if (open || openPopover?.inUse() !== true) {
+            setOpen(true);
+          }
+        }, POPOVER_HOVER_DELAY);
       }
     },
     onMouseLeave: () => {
@@ -374,7 +397,7 @@ export function Popover({
         ? createPortal(
             <div
               aria-label={label}
-              className="floating-tooltip"
+              className="floating-tooltip floating-popover"
               id={id}
               onBlur={blur}
               onKeyDown={leaveByTab}

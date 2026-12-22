@@ -24,6 +24,7 @@ describe("model labels", () => {
       expect(html.replace(/<[^>]*>/g, "")).toBe(label);
       expect(html).not.toContain("has-routes");
       expect(html).toContain(`model-${theme}`);
+      expect(html).toContain('class="brand-mark"');
       expect(html).toContain(`<span class="model-label">${label}</span>`);
     }
   });
@@ -40,7 +41,7 @@ describe("model labels", () => {
       renderToStaticMarkup(
         <ModelBadge
           model="claude-opus-5-6"
-          recorded={ids.map((model) => ({ model, providers: [] }))}
+          recorded={ids.map((model) => ({ model, provider: null }))}
         />,
       );
     expect(badge("claude-opus-5-6", "claude-opus-5-6[1m]")).not.toContain("has-routes");

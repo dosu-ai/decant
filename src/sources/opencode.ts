@@ -14,7 +14,7 @@ import {
   summarizeReasoningEfforts,
   type TokenUsage,
 } from "../model.ts";
-import { type ModelProvider, modelProviderMeta, noteModelProvider } from "../model-provider.ts";
+import { modelRoutesMeta, noteRouteUsage, type RouteUsage } from "../model-provider.ts";
 import { compareCodePoints } from "../order.ts";
 import { preview } from "../tools.ts";
 import type { OpenCodeLegacyMessageRow, OpenCodeLegacyPartRow } from "./opencode-legacy.ts";
@@ -134,7 +134,7 @@ export function parseOpenCodeSession(
   let totals = emptyUsage();
   let sawUsage = false;
   let lastModel: OpenCodeModelRef | null = null;
-  const providers: ModelProvider[] = [];
+  const routes: RouteUsage[] = [];
   let firstUserText: string | null = null;
   let forkRowsSkipped = 0;
   let seq = 0;
@@ -196,7 +196,6 @@ export function parseOpenCodeSession(
       if (model.id != null) {
         lastModel = model;
       }
-      noteModelProvider(providers, model.id, model.providerID);
       if (model.variant != null && model.variant !== "default") {
         efforts.push(model.variant);
       }
@@ -210,6 +209,12 @@ export function parseOpenCodeSession(
         sawUsage = true;
         raw.reasoning_tokens = usage.reasoning;
       }
+      noteRouteUsage(routes, {
+        model: model.id,
+        provider: model.providerID,
+        usage,
+        reportedCostUsd: data.cost,
+      });
       const { blocks, results } = assistantContent(data.content, servers);
       const generated = isoFromMillis(stepGenerationEnd(data)) ?? timestamp;
       emit(
@@ -229,8 +234,11 @@ export function parseOpenCodeSession(
       }
     } else if (typ === "compaction") {
       const model = modelRef(data.model);
-      noteModelProvider(providers, model.id, model.providerID);
       const answer = migrated?.compactions.get(message.id);
+      const servedBy = model.id == null && answer != null ? answer : null;
+      if (servedBy?.providerId != null) {
+        raw.providerID = servedBy.providerId;
+      }
       if (answer != null) {
         migratedRows += 1;
         if (data.cost == null && answer.cost != null) {
@@ -241,6 +249,12 @@ export function parseOpenCodeSession(
       if (usage != null) {
         totals = addTokenUsage(totals, usage);
         sawUsage = true;
+        noteRouteUsage(routes, {
+          model: servedBy?.modelId ?? model.id,
+          provider: servedBy?.providerId ?? model.providerID,
+          usage,
+          reportedCostUsd: raw.cost,
+        });
       }
       const status = asString(data.status);
       const summary = asString(data.summary) ?? "";
@@ -319,7 +333,7 @@ export function parseOpenCodeSession(
     agent: row.agent,
     model: parseModelJson(row.model) ?? null,
     model_provider: providerId,
-    ...modelProviderMeta(providers),
+    ...modelRoutesMeta(routes),
     model_variant: model?.variant ?? null,
     cost: row.cost,
     tokens: {

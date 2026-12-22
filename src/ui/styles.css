@@ -3257,9 +3257,7 @@ td .model-label {
     box-shadow var(--duration-hover) ease;
 }
 
-.badge.model-astra .model-label,
-.badge.model-sol .model-label,
-.badge.model-luna .model-label {
+.badge:is(.model-astra, .model-sol, .model-luna) > :is(.brand-mark, .model-label) {
   position: relative;
   z-index: 1;
 }
@@ -4367,6 +4365,12 @@ mark {
   padding: 8px 10px;
   pointer-events: auto;
   white-space: normal;
+}
+
+.floating-popover {
+  max-height: calc(100dvh - 24px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .activity-swatch {

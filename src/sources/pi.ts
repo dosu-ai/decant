@@ -13,7 +13,7 @@ import {
   summarizeReasoningEfforts,
   type TokenUsage,
 } from "../model.ts";
-import { type ModelProvider, modelProviderMeta, noteModelProvider } from "../model-provider.ts";
+import { modelRoutesMeta, noteRouteUsage, type RouteUsage } from "../model-provider.ts";
 import { preview } from "../tools.ts";
 import {
   block,
@@ -49,7 +49,7 @@ export interface PiStepperState {
   endedAt: string | null;
   efforts: string[];
   outputByModel: [model: string, output: number][];
-  providers: ModelProvider[];
+  routes: RouteUsage[];
   totals: TokenUsage;
   reasoningReported: boolean;
   copiedEntries: number;
@@ -80,7 +80,7 @@ export function createPiStepper(fallbackId: string): PiStepperState {
     endedAt: null,
     efforts: [],
     outputByModel: [],
-    providers: [],
+    routes: [],
     totals: emptyUsage(),
     reasoningReported: false,
     copiedEntries: 0,
@@ -160,6 +160,19 @@ export function stepPiLine(
     return converted;
   };
 
+  const noteRoute = (
+    model: string | null,
+    provider: string | null,
+    usage: TokenUsage | null,
+    recorded: Json | undefined,
+  ): void =>
+    noteRouteUsage(state.routes, {
+      model,
+      provider,
+      usage,
+      reportedCostUsd: get(get(recorded, "cost"), "total"),
+    });
+
   switch (typ) {
     case "session": {
       if (state.headerRecord != null) {
@@ -194,9 +207,12 @@ export function stepPiLine(
         }
         case "assistant": {
           const model = asString(message.model) ?? state.currentModel;
-          noteModelProvider(state.providers, model, providerOf(state, model, message.provider));
           const blocks = assistantBlocks(message.content);
           const usage = billed(message.usage);
+          if (!entryIsCopy) {
+            const provider = providerOf(state, model, message.provider);
+            noteRoute(model, provider, usage, message.usage);
+          }
           if (model != null && usage != null) {
             addModelOutput(state.outputByModel, model, usage.output);
           }
@@ -221,9 +237,13 @@ export function stepPiLine(
             toolResult: resultText(message.content),
             isError: message.isError === true,
           });
+          const usage = billed(message.usage);
+          if (usage != null) {
+            noteRoute(null, null, usage, message.usage);
+          }
           const inner = toolCallId == null ? [] : nestedToolCalls(message.nestedCalls, toolCallId);
           return {
-            message: makeMessage("tool", [result], { usage: billed(message.usage) }),
+            message: makeMessage("tool", [result], { usage }),
             ...(toolCallId != null && inner.length > 0
               ? { nestedCalls: { toolCallId, inner } }
               : {}),
@@ -276,7 +296,7 @@ export function stepPiLine(
       if (usage == null) {
         return {};
       }
-      noteModelProvider(state.providers, model, providerOf(state, model, entry.provider));
+      noteRoute(model, providerOf(state, model, entry.provider), usage, entry.usage);
       if (model != null) {
         addModelOutput(state.outputByModel, model, usage.output);
       }
@@ -287,14 +307,17 @@ export function stepPiLine(
       // Pi writes the summary with the session's selected model and records
       // usage without naming it.
       const summary = asString(entry.summary) ?? "";
-      noteModelProvider(state.providers, state.currentModel, state.currentProvider);
+      const usage = billed(entry.usage);
+      if (usage != null) {
+        noteRoute(state.currentModel, state.currentProvider, usage, entry.usage);
+      }
       return {
         message: makeMessage(
           "system",
           summary === "" ? [] : [block(0, "text", { text: summary })],
           {
             model: state.currentModel,
-            usage: billed(entry.usage),
+            usage,
           },
         ),
       };
@@ -591,8 +614,8 @@ function providerOf(
   return asString(recorded) ?? (model === state.currentModel ? state.currentProvider : null);
 }
 
-function rawMetaFrom({ headerRecord: header, copiedEntries, providers }: PiStepperState): Json {
-  const meta: JsonObject = modelProviderMeta(providers);
+function rawMetaFrom({ headerRecord: header, copiedEntries, routes }: PiStepperState): Json {
+  const meta: JsonObject = modelRoutesMeta(routes);
   if (header != null) {
     meta.header = header;
   }

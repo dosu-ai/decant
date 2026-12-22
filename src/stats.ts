@@ -7,10 +7,15 @@ import {
   whereClause,
 } from "./date-filter.ts";
 import type { Operation } from "./enrich.ts";
-import type { Tool } from "./model.ts";
+import { emptyUsage, type TokenUsage, type Tool } from "./model.ts";
 import { canonicalModelId } from "./model-identity.ts";
-import { sessionModelProviders, sessionProvidersSql } from "./model-provider.ts";
-import { modelUsageForScope, sessionCostParts, totalCost } from "./model-usage.ts";
+import { type RouteUsage, sessionProvidersSql, sessionRoutes, tokens } from "./model-provider.ts";
+import {
+  type ModelUsageRow,
+  modelUsageForScope,
+  sessionCostParts,
+  totalCost,
+} from "./model-usage.ts";
 import { compareCodePoints } from "./order.ts";
 import { cachedRead, statementKey } from "./read-cache.ts";
 import { sessionUserStatePredicateForDatabase } from "./session-user-state.ts";
@@ -148,8 +153,8 @@ export interface DimRow {
 
 export interface RecordedModel {
   model: string;
-  /** The providers the sources recorded for the ID. */
-  providers: string[];
+  /** The provider the source recorded for these requests, or null. */
+  provider: string | null;
   sessions: number;
   input_tokens: number;
   output_tokens: number;
@@ -263,8 +268,8 @@ function byModel(db: Database, visible: { sql: string; params: string[] }): DimR
   const pricing = defaultPricing();
   const rows = new Map<string, DimRow>();
   const seen = new Map<string, { row: DimRow; recorded: RecordedModel }>();
-  const entry = (model: string, providers: string[]) => {
-    const id = JSON.stringify([model, ...providers]);
+  const entry = (model: string, provider: string | null) => {
+    const id = JSON.stringify([model, provider]);
     const known = seen.get(id);
     if (known != null) {
       return known;
@@ -273,7 +278,7 @@ function byModel(db: Database, visible: { sql: string; params: string[] }): DimR
     const row = rows.get(key) ?? emptyModelRow(key);
     const recorded = {
       model,
-      providers,
+      provider,
       sessions: 0,
       input_tokens: 0,
       output_tokens: 0,
@@ -288,12 +293,14 @@ function byModel(db: Database, visible: { sql: string; params: string[] }): DimR
     return added;
   };
   for (const session of sessions) {
-    const providersOf = sessionModelProviders(session);
+    const routesOf = sessionRoutes(session);
+    const mainProvider = routesOf(session.model ?? "")[0]?.provider ?? null;
     const add = (
       model: string | null,
-      figures: Partial<Omit<RecordedModel, "model" | "providers">>,
+      provider: string | null,
+      figures: Partial<Omit<RecordedModel, "model" | "provider">>,
     ): DimRow => {
-      const { row, recorded } = entry(model ?? "", providersOf(model ?? ""));
+      const { row, recorded } = entry(model ?? "", provider);
       for (const target of [row, recorded]) {
         target.sessions += figures.sessions ?? 0;
         target.input_tokens += figures.input_tokens ?? 0;
@@ -302,7 +309,7 @@ function byModel(db: Database, visible: { sql: string; params: string[] }): DimR
       }
       return row;
     };
-    const label = add(session.model, { sessions: session.is_subagent === 0 ? 1 : 0 });
+    const label = add(session.model, mainProvider, { sessions: session.is_subagent === 0 ? 1 : 0 });
     label.usage_sessions += session.is_subagent === 0 && session.usage_available === 1 ? 1 : 0;
     label.reasoning_tokens += session.total_reasoning_tokens;
     label.est_reasoning_tokens += session.est_reasoning_tokens;
@@ -311,39 +318,79 @@ function byModel(db: Database, visible: { sql: string; params: string[] }): DimR
         ? { ...part, model: session.model }
         : part,
     );
-    const costs = served.map((part) =>
-      totalCost(sessionCostParts([part], { model: part.model, usage: part.usage }, pricing)),
-    );
+    const costOf = (part: ModelUsageRow): number =>
+      totalCost(sessionCostParts([part], { model: part.model, usage: part.usage }, pricing));
+    const costs = served.map(costOf);
     const priced = costs.reduce((sum, cost) => sum + cost, 0);
     for (const [index, part] of served.entries()) {
-      add(part.model, {
-        input_tokens: part.usage.input,
-        output_tokens: part.usage.output,
-        estimated_cost_usd:
-          priced > 0 ? session.estimated_cost_usd * ((costs[index] ?? 0) / priced) : 0,
-      });
+      const cost = priced > 0 ? session.estimated_cost_usd * ((costs[index] ?? 0) / priced) : 0;
+      for (const { provider, usage, costShare } of splitByProvider(
+        part,
+        routesOf(part.model),
+        costOf,
+      )) {
+        add(part.model, provider, {
+          input_tokens: usage.input,
+          output_tokens: usage.output,
+          estimated_cost_usd: cost * costShare,
+        });
+      }
     }
     if (served.length === 0) {
-      add(session.model, {
+      add(session.model, mainProvider, {
         input_tokens: session.total_input_tokens,
         output_tokens: session.total_output_tokens,
       });
     }
     if (priced <= 0) {
-      add(session.model, { estimated_cost_usd: session.estimated_cost_usd });
+      add(session.model, mainProvider, { estimated_cost_usd: session.estimated_cost_usd });
     }
   }
   for (const { recorded_models: recorded } of rows.values()) {
     recorded?.sort(
       (left, right) =>
         compareCodePoints(left.model, right.model) ||
-        compareCodePoints(left.providers.join(), right.providers.join()),
+        compareCodePoints(left.provider ?? "", right.provider ?? ""),
     );
   }
   return [...rows.values()].sort(
     (left, right) =>
       right.sessions - left.sessions || (left.key < right.key ? -1 : left.key > right.key ? 1 : 0),
   );
+}
+
+/** Divides one model's usage among the providers its requests named. Usage the
+ * routes do not account for stays with no provider. */
+function splitByProvider(
+  part: ModelUsageRow,
+  routes: readonly RouteUsage[],
+  costOf: (part: ModelUsageRow) => number,
+): { provider: string | null; usage: TokenUsage; costShare: number }[] {
+  const only = routes[0]?.provider ?? null;
+  if (routes.every((route) => route.provider === only)) {
+    return [{ provider: only, usage: part.usage, costShare: 1 }];
+  }
+  const sameTier = routes.filter((route) => route.tier === part.tier);
+  const left = { ...part.usage };
+  const slices = (sameTier.length > 0 ? sameTier : routes).map((route) => {
+    const usage = emptyUsage();
+    for (const key of Object.keys(usage) as (keyof TokenUsage)[]) {
+      usage[key] = Math.min(left[key], route.usage[key]);
+      left[key] -= usage[key];
+    }
+    const reportedCostUsd = part.reportedCostUsd == null ? null : route.reportedCostUsd;
+    return { provider: route.provider, usage, cost: costOf({ ...part, usage, reportedCostUsd }) };
+  });
+  if (tokens({ usage: left }) > 0) {
+    const cost = slices.reduce((rest, slice) => rest - slice.cost, costOf(part));
+    slices.push({ provider: null, usage: left, cost: Math.max(0, cost) });
+  }
+  const total = slices.reduce((sum, slice) => sum + slice.cost, 0);
+  return slices.map(({ provider, usage, cost }) => ({
+    provider,
+    usage,
+    costShare: total > 0 ? cost / total : 1 / slices.length,
+  }));
 }
 
 function byOutcome(db: Database, visible: { sql: string; params: string[] }): DimRow[] {

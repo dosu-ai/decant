@@ -326,6 +326,12 @@ describe("parseAtifDocument", () => {
     expect(refs(parse(embedded))).toBeUndefined();
   });
 
+  test("does not take keys Decant writes from the imported document", () => {
+    const { rawMeta } = root(parse(trajectory([], { model_routes: [], producer: "kept" })));
+    expect(rawMeta).toMatchObject({ producer: "kept" });
+    expect(rawMeta).not.toHaveProperty("model_routes");
+  });
+
   test("takes a Decant export's own session totals over per-step sums", () => {
     // Codex stamps usage on a turn's last request, so steps undercount.
     const steps = [

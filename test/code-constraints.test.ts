@@ -307,6 +307,9 @@ describe("rules the code depends on", () => {
       ["_compressed_summary"],
       ["usage"],
       ["tokensBefore"],
+      ["message", "provider"],
+      ["provider"],
+      ["modelId"],
     ]);
   });
 });

@@ -2973,7 +2973,7 @@
     "output_tokens": 40,
     "cache_read_tokens": 0,
     "cache_creation_tokens": 0,
-    "raw": "{\"requestId\":\"request_ffff6666\",\"response\":[{\"supportHtml\":false,\"supportThemeIcons\":false,\"value\":\"A synthetic fixture is invented test data.\"}]}"
+    "raw": "{\"modelId\":\"copilot/gpt-5.4\",\"requestId\":\"request_ffff6666\",\"response\":[{\"supportHtml\":false,\"supportThemeIcons\":false,\"value\":\"A synthetic fixture is invented test data.\"}]}"
   },
   {
     "tool": "vscode_copilot",
@@ -3005,7 +3005,7 @@
     "output_tokens": null,
     "cache_read_tokens": null,
     "cache_creation_tokens": null,
-    "raw": "{\"requestId\":\"request_eeee5555\",\"response\":[{\"supportHtml\":false,\"supportThemeIcons\":false,\"value\":\"Searching the workspace.\"}]}"
+    "raw": "{\"modelId\":\"copilot/gpt-5.4\",\"requestId\":\"request_eeee5555\",\"response\":[{\"supportHtml\":false,\"supportThemeIcons\":false,\"value\":\"Searching the workspace.\"}]}"
   },
   {
     "tool": "vscode_copilot",
@@ -3037,7 +3037,7 @@
     "output_tokens": null,
     "cache_read_tokens": null,
     "cache_creation_tokens": null,
-    "raw": "{\"requestId\":\"request_eeee5555\",\"response\":[{\"supportHtml\":false,\"supportThemeIcons\":false,\"value\":\"It is defined in \"},{\"inlineReference\":{\"range\":{\"endColumn\":9,\"endLineNumber\":1,\"startColumn\":1,\"startLineNumber\":1},\"uri\":{\"$mid\":1,\"external\":\"file:///synthetic/vscode-project/src/greeting.ts\",\"path\":\"/synthetic/vscode-project/src/greeting.ts\",\"scheme\":\"file\"}},\"kind\":\"inlineReference\"},{\"supportHtml\":false,\"supportThemeIcons\":false,\"value\":\".\"},{\"kind\":\"codeblockUri\",\"uri\":{\"$mid\":1,\"external\":\"file:///synthetic/vscode-project/src/greeting.ts\",\"path\":\"/synthetic/vscode-project/src/greeting.ts\",\"scheme\":\"file\"}}]}"
+    "raw": "{\"modelId\":\"copilot/gpt-5.4\",\"requestId\":\"request_eeee5555\",\"response\":[{\"supportHtml\":false,\"supportThemeIcons\":false,\"value\":\"It is defined in \"},{\"inlineReference\":{\"range\":{\"endColumn\":9,\"endLineNumber\":1,\"startColumn\":1,\"startLineNumber\":1},\"uri\":{\"$mid\":1,\"external\":\"file:///synthetic/vscode-project/src/greeting.ts\",\"path\":\"/synthetic/vscode-project/src/greeting.ts\",\"scheme\":\"file\"}},\"kind\":\"inlineReference\"},{\"supportHtml\":false,\"supportThemeIcons\":false,\"value\":\".\"},{\"kind\":\"codeblockUri\",\"uri\":{\"$mid\":1,\"external\":\"file:///synthetic/vscode-project/src/greeting.ts\",\"path\":\"/synthetic/vscode-project/src/greeting.ts\",\"scheme\":\"file\"}}]}"
   },
   {
     "tool": "vscode_copilot",
@@ -3069,7 +3069,7 @@
     "output_tokens": null,
     "cache_read_tokens": null,
     "cache_creation_tokens": null,
-    "raw": "{\"requestId\":\"request_aaaa1111\",\"response\":[{\"id\":\"thinking_1\",\"kind\":\"thinking\",\"value\":\"The user wants the greeting fixed. Read the file first.\"},{\"supportHtml\":false,\"supportThemeIcons\":false,\"value\":\"I'll read \"},{\"inlineReference\":{\"$mid\":1,\"external\":\"file:///synthetic/vscode-project/README.md\",\"path\":\"/synthetic/vscode-project/README.md\",\"scheme\":\"file\"},\"kind\":\"inlineReference\",\"name\":\"README.md\"},{\"supportHtml\":false,\"supportThemeIcons\":false,\"value\":\" first.\"}]}"
+    "raw": "{\"modelId\":\"copilot/claude-sonnet-4.5\",\"requestId\":\"request_aaaa1111\",\"response\":[{\"id\":\"thinking_1\",\"kind\":\"thinking\",\"value\":\"The user wants the greeting fixed. Read the file first.\"},{\"supportHtml\":false,\"supportThemeIcons\":false,\"value\":\"I'll read \"},{\"inlineReference\":{\"$mid\":1,\"external\":\"file:///synthetic/vscode-project/README.md\",\"path\":\"/synthetic/vscode-project/README.md\",\"scheme\":\"file\"},\"kind\":\"inlineReference\",\"name\":\"README.md\"},{\"supportHtml\":false,\"supportThemeIcons\":false,\"value\":\" first.\"}]}"
   },
   {
     "tool": "vscode_copilot",
@@ -3101,7 +3101,7 @@
     "output_tokens": null,
     "cache_read_tokens": null,
     "cache_creation_tokens": null,
-    "raw": "{\"requestId\":\"request_aaaa1111\",\"response\":[{\"supportHtml\":false,\"supportThemeIcons\":false,\"value\":\"The greeting is missing its punctuation. Fixing it now.\"}]}"
+    "raw": "{\"modelId\":\"copilot/claude-sonnet-4.5\",\"requestId\":\"request_aaaa1111\",\"response\":[{\"supportHtml\":false,\"supportThemeIcons\":false,\"value\":\"The greeting is missing its punctuation. Fixing it now.\"}]}"
   },
   {
     "tool": "vscode_copilot",
@@ -3133,7 +3133,7 @@
     "output_tokens": null,
     "cache_read_tokens": null,
     "cache_creation_tokens": null,
-    "raw": "{\"requestId\":\"request_aaaa1111\",\"response\":[{\"id\":\"stop_1\",\"kind\":\"undoStop\"}]}"
+    "raw": "{\"modelId\":\"copilot/claude-sonnet-4.5\",\"requestId\":\"request_aaaa1111\",\"response\":[{\"id\":\"stop_1\",\"kind\":\"undoStop\"}]}"
   },
   {
     "tool": "vscode_copilot",
@@ -3165,7 +3165,7 @@
     "output_tokens": null,
     "cache_read_tokens": null,
     "cache_creation_tokens": null,
-    "raw": "{\"requestId\":\"request_aaaa1111\",\"response\":[]}"
+    "raw": "{\"modelId\":\"copilot/claude-sonnet-4.5\",\"requestId\":\"request_aaaa1111\",\"response\":[]}"
   },
   {
     "tool": "vscode_copilot",
@@ -3197,7 +3197,7 @@
     "output_tokens": 900,
     "cache_read_tokens": 0,
     "cache_creation_tokens": 0,
-    "raw": "{\"requestId\":\"request_aaaa1111\",\"response\":[{\"supportHtml\":false,\"supportThemeIcons\":false,\"value\":\"The test still fails because the style guide asks for an exclamation mark. I updated \"},{\"inlineReference\":{\"$mid\":1,\"external\":\"file:///synthetic/vscode-project/README.md\",\"path\":\"/synthetic/vscode-project/README.md\",\"scheme\":\"file\"},\"kind\":\"inlineReference\"},{\"supportHtml\":false,\"supportThemeIcons\":false,\"value\":\" to match.\"}]}"
+    "raw": "{\"modelId\":\"copilot/claude-sonnet-4.5\",\"requestId\":\"request_aaaa1111\",\"response\":[{\"supportHtml\":false,\"supportThemeIcons\":false,\"value\":\"The test still fails because the style guide asks for an exclamation mark. I updated \"},{\"inlineReference\":{\"$mid\":1,\"external\":\"file:///synthetic/vscode-project/README.md\",\"path\":\"/synthetic/vscode-project/README.md\",\"scheme\":\"file\"},\"kind\":\"inlineReference\"},{\"supportHtml\":false,\"supportThemeIcons\":false,\"value\":\" to match.\"}]}"
   },
   {
     "tool": "vscode_copilot",
@@ -3229,7 +3229,7 @@
     "output_tokens": 120,
     "cache_read_tokens": 0,
     "cache_creation_tokens": 0,
-    "raw": "{\"requestId\":\"request_bbbb2222\",\"response\":[{\"kind\":\"autoModeResolution\",\"resolved\":{\"id\":\"gpt-5.4\",\"name\":\"GPT-5.4\",\"reason\":\"Synthetic routing reason.\"}},{\"supportHtml\":false,\"supportThemeIcons\":false,\"value\":\"The example guide treats a greeting as an exclamation.\"}]}"
+    "raw": "{\"modelId\":\"copilot/auto\",\"requestId\":\"request_bbbb2222\",\"response\":[{\"kind\":\"autoModeResolution\",\"resolved\":{\"id\":\"gpt-5.4\",\"name\":\"GPT-5.4\",\"reason\":\"Synthetic routing reason.\"}},{\"supportHtml\":false,\"supportThemeIcons\":false,\"value\":\"The example guide treats a greeting as an exclamation.\"}]}"
   },
   {
     "tool": "vscode_copilot",
@@ -3261,7 +3261,7 @@
     "output_tokens": null,
     "cache_read_tokens": null,
     "cache_creation_tokens": null,
-    "raw": "{\"requestId\":\"request_cccc3333\",\"response\":[{\"supportHtml\":false,\"supportThemeIcons\":false,\"value\":\"Starting the rewrite\"}]}"
+    "raw": "{\"modelId\":\"copilot/claude-sonnet-4.5\",\"requestId\":\"request_cccc3333\",\"response\":[{\"supportHtml\":false,\"supportThemeIcons\":false,\"value\":\"Starting the rewrite\"}]}"
   },
   {
     "tool": "vscode_copilot",

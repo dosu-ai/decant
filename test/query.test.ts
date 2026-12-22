@@ -1366,9 +1366,9 @@ describe("cost source", () => {
       model_provider: "example",
       model_providers: ["example"],
     });
-    expect(
-      getSession(db, decant)?.messages.map((m) => [m.model, m.model_providers]),
-    ).toContainEqual(["glm-5.3-flash", ["example"]]);
+    expect(getSession(db, decant)?.messages.map((m) => [m.model, m.model_provider])).toContainEqual(
+      ["glm-5.3-flash", "example"],
+    );
     expect(getSessionSummary(db, reported)).toMatchObject({
       cost_source: "reported",
       model_provider: "example",

@@ -115,14 +115,26 @@ export function ToolBadge({ tool }: { tool: string | null | undefined }) {
   return <Badge>{tool ?? "-"}</Badge>;
 }
 
+function modelRecordings(
+  model: string | null | undefined,
+  providers: readonly (string | null)[],
+): RecordedId[] {
+  return model == null
+    ? []
+    : (providers.length > 0 ? providers : [null]).map((provider) => ({
+        model: model.trim(),
+        provider,
+      }));
+}
+
 export function ModelBadge({
   model,
   providers = [],
-  recorded = model == null ? [] : [{ model: model.trim(), providers }],
+  recorded = modelRecordings(model, providers),
 }: {
   model: string | null | undefined;
-  /** The providers the source recorded for `model`. */
-  providers?: readonly string[];
+  /** The providers the source recorded for `model`, null where it named none. */
+  providers?: readonly (string | null)[];
   /** Every ID a breakdown row counts, in place of `model` alone. */
   recorded?: readonly RecordedId[];
 }) {
@@ -133,7 +145,7 @@ export function ModelBadge({
   const id = canonicalModelId(stripMarkupTags(model));
   const tone = brandTone(id);
   const theme = modelTheme(id);
-  const icon = theme == null ? modelBrandIcon(id, tone) : null;
+  const icon = modelBrandIcon(id, tone);
   const badge = (
     <Badge mono tone={tone} className={theme == null ? undefined : `model-${theme}`}>
       {icon == null ? null : <BrandMark name={icon} />}

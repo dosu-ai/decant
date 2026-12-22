@@ -39,6 +39,9 @@ export const METADATA_PATHS = [
   ["_compressed_summary"],
   ["usage"],
   ["tokensBefore"],
+  ["message", "provider"],
+  ["provider"],
+  ["modelId"],
 ] as const;
 
 export interface StoredMessageRaw {

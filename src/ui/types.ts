@@ -31,7 +31,7 @@ export type SessionSummary = {
   estimated_cost_usd: number;
   cost_source: "decant" | "reported" | "mixed";
   model_provider: string | null;
-  model_providers: string[];
+  model_providers: (string | null)[];
   user_state: "archived" | null;
   is_user_archived: boolean;
   is_subagent: boolean;
@@ -152,7 +152,7 @@ export type DimensionRow = {
 
 export type RecordedModel = {
   model: string;
-  providers: string[];
+  provider: string | null;
   sessions: number;
   input_tokens: number;
   output_tokens: number;
@@ -442,7 +442,7 @@ export type SessionDetailData = {
     role: string;
     timestamp: string | null;
     model: string | null;
-    model_providers: string[];
+    model_provider: string | null;
     context_tokens: number | null;
     output_tokens: number | null;
     is_sidechain: boolean;

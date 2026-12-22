@@ -481,9 +481,10 @@ describe("HermesStore", () => {
     `);
     db.close();
     expect(parseFrom(path, SAMPLE).session.rawMeta).toMatchObject({
-      model_providers: [
-        ["gpt-5.4", "openrouter"],
-        ["example-model", "custom"],
+      model_routes: [
+        { model: "example-model", provider: "custom" },
+        { model: "gpt-5.4", provider: "openrouter" },
+        { model: "gpt-5.4", provider: null },
       ],
     });
   });

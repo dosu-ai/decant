@@ -10,7 +10,12 @@ import { CONFIRMED_DOSU_SERVER_IDS } from "./dosu.ts";
 import { decodeBlockToolResult, MESSAGE_METADATA_SQL } from "./message-storage.ts";
 import type { CostSource, Tool } from "./model.ts";
 import { canonicalModelId } from "./model-identity.ts";
-import { sessionModelProviders, sessionProvidersSql } from "./model-provider.ts";
+import {
+  MESSAGE_PROVIDERS_SQL,
+  messageProviders,
+  sessionProviders,
+  sessionProvidersSql,
+} from "./model-provider.ts";
 import { costSourceFor } from "./model-usage.ts";
 import { cachedRead, statementKey } from "./read-cache.ts";
 import {
@@ -49,8 +54,9 @@ export interface SessionSummary {
   estimated_cost_usd: number;
   cost_source: CostSource;
   model_provider: string | null;
-  /** Every provider the source recorded for `model`. */
-  model_providers: string[];
+  /** Every provider the source recorded for `model`, busiest first. Null stands
+   * for requests that named none beside others that did. */
+  model_providers: (string | null)[];
   user_state: SessionUserState | null;
   is_user_archived: boolean;
   is_archived: boolean;
@@ -631,8 +637,8 @@ export interface MessageView {
   role: string;
   timestamp: string | null;
   model: string | null;
-  /** The providers the source recorded for `model` in this session. */
-  model_providers: string[];
+  /** The provider the source recorded for this message, when it says. */
+  model_provider: string | null;
   context_tokens: number | null;
   output_tokens: number | null;
   is_sidechain: boolean;
@@ -695,6 +701,7 @@ interface MessageBlockRow {
   role: string | null;
   timestamp: string | null;
   model: string | null;
+  providers_json: string | null;
   input_tokens: number | null;
   output_tokens: number | null;
   cache_read_tokens: number | null;
@@ -807,7 +814,7 @@ export function getSession(
     return null;
   }
 
-  const providersOf = sessionModelProviders(summaryRow);
+  const providerOf = messageProviders(summaryRow);
   const messages: MessageView[] = [];
   const messageLimit =
     options.messageLimit != null && options.messageLimit > 0 ? options.messageLimit : null;
@@ -819,6 +826,7 @@ export function getSession(
             `SELECT m.id AS message_id, m.seq, m.role, m.timestamp, m.model,
                     m.input_tokens, m.output_tokens, m.cache_read_tokens, m.cache_creation_tokens,
                     ${MESSAGE_RAW_META_SQL} AS raw_meta,
+                    ${MESSAGE_PROVIDERS_SQL} AS providers_json,
                     b.ordinal AS block_ordinal, b.type AS block_type, b.text,
                     ${RESOLVED_BLOCK_TOOL_NAME_SQL} AS tool_name,
                     b.tool_use_id, b.tool_input, b.tool_result, b.tool_result_bytes
@@ -840,6 +848,7 @@ export function getSession(
              SELECT m.id AS message_id, m.seq, m.role, m.timestamp, m.model,
                     m.input_tokens, m.output_tokens, m.cache_read_tokens, m.cache_creation_tokens,
                     ${MESSAGE_RAW_META_SQL} AS raw_meta,
+                    ${MESSAGE_PROVIDERS_SQL} AS providers_json,
                     b.ordinal AS block_ordinal, b.type AS block_type, b.text,
                     ${RESOLVED_BLOCK_TOOL_NAME_SQL} AS tool_name,
                     b.tool_use_id, b.tool_input, b.tool_result, b.tool_result_bytes
@@ -860,7 +869,7 @@ export function getSession(
         role: row.role ?? "unknown",
         timestamp: row.timestamp,
         model: row.model,
-        model_providers: providersOf(row.model ?? ""),
+        model_provider: providerOf(row.model, row.providers_json),
         context_tokens: contextTokensFromUsage(row),
         output_tokens: row.output_tokens,
         is_sidechain: rawMeta.isSidechain,
@@ -1126,7 +1135,7 @@ function mapSessionSummary(row: SessionSummaryRow): SessionSummary {
   return {
     ...summary,
     cost_source: costSourceFor(usage.reported, usage.other),
-    model_providers: sessionModelProviders(row)(row.model ?? ""),
+    model_providers: sessionProviders(row),
     reasoning_effort_levels: parseReasoningEffortLevels(levelsJson),
     usage_available: row.usage_available !== 0,
     is_user_archived: row.is_user_archived !== 0,

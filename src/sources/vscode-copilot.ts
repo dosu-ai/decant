@@ -13,7 +13,12 @@ import {
   summarizeReasoningEfforts,
   type TokenUsage,
 } from "../model.ts";
-import { type ModelProvider, modelProviderMeta, noteModelProvider } from "../model-provider.ts";
+import {
+  modelRoutesMeta,
+  noteRouteUsage,
+  type RouteUsage,
+  vscodeModelVendor,
+} from "../model-provider.ts";
 import { preview } from "../tools.ts";
 import {
   block,
@@ -167,7 +172,7 @@ export function parseVscodeCopilotSession(
     seq += 1;
   };
 
-  const providers: ModelProvider[] = [];
+  const routes: RouteUsage[] = [];
   for (const request of requests) {
     if (!isObject(request)) {
       continue;
@@ -177,7 +182,7 @@ export function parseVscodeCopilotSession(
     const endTime = responseEndTime(request) ?? requestTime;
     const parts = responseParts(request.response);
     const model = turnModel(request, parts);
-    noteModelProvider(providers, model, vscodeModelVendor(asString(request.modelId)));
+    const modelId = asString(request.modelId);
     const effort = asString(get(request.modelConfiguration, "reasoningEffort"));
     if (effort != null) {
       efforts.push(effort);
@@ -213,10 +218,14 @@ export function parseVscodeCopilotSession(
       text = "";
     };
     const emitAssistant = (timestamp: string | null, usage: TokenUsage | null = null): void => {
-      push("assistant", { requestId, response: consumed }, blocks, stamp(timestamp), {
-        model,
-        usage,
-      });
+      push(
+        "assistant",
+        { requestId, ...(modelId == null ? {} : { modelId }), response: consumed },
+        blocks,
+        stamp(timestamp),
+        { model, usage },
+      );
+      noteRouteUsage(routes, { model, provider: vscodeModelVendor(modelId), usage });
       if (model != null) {
         const weight = modelWeights.get(model) ?? { output: 0, messages: 0 };
         weight.output += usage?.output ?? 0;
@@ -380,7 +389,7 @@ export function parseVscodeCopilotSession(
     spawnDepth: null,
     rawMeta: {
       ...rawMetaFrom(root, storage, context.workspace ?? null),
-      ...modelProviderMeta(providers),
+      ...modelRoutesMeta(routes),
     },
     totals,
     estReasoningTokens: 0,
@@ -636,10 +645,6 @@ export function vscodeModelId(identifier: string | null): string | null {
     return identifier.slice(slash + 1);
   }
   return identifier.slice(identifier.lastIndexOf("/") + 1) || identifier;
-}
-
-function vscodeModelVendor(identifier: string | null): string | null {
-  return identifier?.includes("/") ? identifier.slice(0, identifier.indexOf("/")) : null;
 }
 
 /** The model that served a turn. The "auto" model names the model it routed

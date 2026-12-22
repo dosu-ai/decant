@@ -657,10 +657,11 @@ describe("Pi ingest", () => {
       ),
     );
     expect(session.rawMeta).toMatchObject({
-      model_providers: [
-        ["openai/gpt-5.6-sol", "openrouter"],
-        ["claude-sonnet-5", "anthropic"],
-        ["claude-sonnet-5", "example-provider"],
+      model_routes: [
+        { model: "openai/gpt-5.6-sol", provider: "openrouter" },
+        { model: "claude-sonnet-5", provider: "anthropic" },
+        { model: "claude-sonnet-5", provider: "example-provider" },
+        { model: "example-model", provider: null },
       ],
     });
   });

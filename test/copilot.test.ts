@@ -960,6 +960,182 @@ describe("Copilot ingest", () => {
     closeDb(db);
   });
 
+  describe("compaction metadata repair", () => {
+    const STALE_META = '{"type":"session.compaction_complete"}';
+
+    function addCompactionSession(db: Database, name: string, compactions: number): number[] {
+      const lines: string[] = [];
+      for (let index = 0; index < compactions; index += 1) {
+        lines.push(
+          event("user.message", { content: `prompt ${index}` }, `${name}-user-${index}`),
+          event(
+            "session.compaction_complete",
+            {
+              success: true,
+              summaryContent: "synthetic summary ".repeat(200),
+              preCompactionTokens: 1000 + index,
+            },
+            `${name}-compact-${index}`,
+          ),
+        );
+      }
+      upsertSession(db, parseCopilotSession(name, lines.join("\n")), `/${name}.jsonl`, 1, 2);
+      return (
+        db
+          .query(
+            `SELECT m.id FROM message m JOIN session s ON s.id = m.session_id
+              WHERE s.source_session_id = ?1 AND m.role = 'system' ORDER BY m.id`,
+          )
+          .all(name) as { id: number }[]
+      ).map((row) => row.id);
+    }
+
+    function makeStale(db: Database): void {
+      db.run("UPDATE message SET raw_meta = ?1 WHERE role = 'system'", [STALE_META]);
+      db.exec("UPDATE session SET peak_context_tokens = 1");
+    }
+
+    function staleIds(db: Database): number[] {
+      return (
+        db.query("SELECT id FROM message WHERE raw_meta = ?1 ORDER BY id").all(STALE_META) as {
+          id: number;
+        }[]
+      ).map((row) => row.id);
+    }
+
+    test("repairs every session across batches, reports unreadable records, and then has nothing left", () => {
+      const db = open(freshDir());
+      const unreadable = addCompactionSession(db, "unreadable", 130);
+      const first = addCompactionSession(db, "first", 100);
+      const otherTool = addCompactionSession(db, "other-tool", 2);
+      const second = addCompactionSession(db, "second", 100);
+      db.exec("UPDATE session SET tool = 'claude' WHERE source_session_id = 'other-tool'");
+      const readMeta = () =>
+        db.query("SELECT id, raw_meta FROM message WHERE role = 'system' ORDER BY id").all();
+      const original = readMeta() as { id: number; raw_meta: string }[];
+      makeStale(db);
+      db.run(
+        `UPDATE message SET raw = ?1 WHERE role = 'system' AND session_id =
+           (SELECT id FROM session WHERE source_session_id = 'unreadable')`,
+        [Bun.zstdCompressSync(Buffer.from([0xff, 0xfe]))],
+      );
+
+      expect(backfillCopilotCompactionMetadata(db)).toEqual({
+        repaired: first.length + second.length,
+        unreadableMessageIds: unreadable,
+      });
+      const untouched = new Set([...unreadable, ...otherTool]);
+      expect(untouched.size).toBe(132);
+      expect(readMeta()).toEqual(
+        original.map((row) => (untouched.has(row.id) ? { ...row, raw_meta: STALE_META } : row)),
+      );
+      expect(
+        db
+          .query(
+            "SELECT source_session_id AS name, peak_context_tokens AS peak FROM session ORDER BY name",
+          )
+          .all(),
+      ).toEqual([
+        { name: "first", peak: null },
+        { name: "other-tool", peak: 1 },
+        { name: "second", peak: null },
+        { name: "unreadable", peak: 1 },
+      ]);
+
+      const writes = db.query("SELECT total_changes() AS n").get();
+      expect(backfillCopilotCompactionMetadata(db)).toEqual({
+        repaired: 0,
+        unreadableMessageIds: unreadable,
+      });
+      expect(db.query("SELECT total_changes() AS n").get()).toEqual(writes);
+      closeDb(db);
+    });
+
+    test("skips records another connection deletes or repairs before their batch starts", () => {
+      const dir = freshDir();
+      const db = open(dir);
+      const [deleted, repaired, remaining] = addCompactionSession(db, "raced", 3) as [
+        number,
+        number,
+        number,
+      ];
+      makeStale(db);
+      const other = open(dir);
+      const repairedMeta =
+        '{"type":"session.compaction_complete","data":{"preCompactionTokens":null}}';
+      const exec = db.exec.bind(db);
+      db.exec = ((sql: string) => {
+        if (sql.startsWith("BEGIN IMMEDIATE")) {
+          other.run("DELETE FROM message WHERE id = ?1", [deleted]);
+          other.run("UPDATE message SET raw_meta = ?1 WHERE id = ?2", [repairedMeta, repaired]);
+        }
+        return exec(sql);
+      }) as typeof db.exec;
+      expect(backfillCopilotCompactionMetadata(db)).toEqual({
+        repaired: 1,
+        unreadableMessageIds: [],
+      });
+      db.exec = exec;
+      expect(staleIds(db)).toEqual([]);
+      expect(db.query("SELECT raw_meta FROM message WHERE id = ?1").get(repaired)).toEqual({
+        raw_meta: repairedMeta,
+      });
+      expect(db.query("SELECT raw_meta FROM message WHERE id = ?1").get(remaining)).not.toBeNull();
+      closeDb(other);
+      closeDb(db);
+    });
+
+    test("reaches messages only through Copilot sessions, whatever the planner statistics say", () => {
+      const db = open(freshDir());
+      const fill = (tool: string, sessions: number): void => {
+        db.transaction(() => {
+          for (let index = 0; index < sessions; index += 1) {
+            const { id } = db
+              .query("INSERT INTO session(tool, source_session_id) VALUES (?1, ?2) RETURNING id")
+              .get(tool, `${tool}-${index}`) as { id: number };
+            for (let seq = 0; seq < 20; seq += 1) {
+              db.run(
+                "INSERT INTO message(session_id, seq, role, raw) VALUES (?1, ?2, 'system', '{}')",
+                [id, seq],
+              );
+            }
+          }
+        })();
+      };
+      const messageSteps = (): string[] => {
+        const statements: string[] = [];
+        const prepare = db.prepare.bind(db);
+        db.prepare = ((sql: string) => {
+          statements.push(sql);
+          return prepare(sql);
+        }) as typeof db.prepare;
+        backfillCopilotCompactionMetadata(db);
+        db.prepare = prepare;
+        return statements
+          .filter((sql) => /^\s*SELECT\b/.test(sql))
+          .flatMap((sql) => db.query(`EXPLAIN QUERY PLAN ${sql}`).all() as { detail: string }[])
+          .map((row) => row.detail)
+          .filter((detail) => /^(SCAN|SEARCH) (m|message)\b/.test(detail));
+      };
+      const expectNoMessageWalk = (): void => {
+        const steps = messageSteps();
+        expect(steps).toContain("SEARCH m USING INDEX idx_message_session (session_id=?)");
+        expect(steps.filter((step) => !/ \((session_id|rowid)=\?\)$/.test(step))).toEqual([]);
+      };
+
+      fill("claude", 200);
+      expect(db.query("SELECT 1 FROM sqlite_schema WHERE name = 'sqlite_stat1'").get()).toBeNull();
+      expectNoMessageWalk();
+      db.exec("ANALYZE");
+      expectNoMessageWalk();
+      fill("copilot", 100);
+      expectNoMessageWalk();
+      db.exec("ANALYZE");
+      expectNoMessageWalk();
+      closeDb(db);
+    });
+  });
+
   test("files a subagent's inline events as sidechain rows outside the parent's turns and context", () => {
     const dir = freshDir();
     const copilotDir = join(dir, "copilot", "session-state");

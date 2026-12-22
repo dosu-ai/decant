@@ -357,8 +357,12 @@ function buildDefaultPricing(): Map<string, Price> {
   ]);
 }
 
+function withoutHostedRoute(raw: string): string {
+  return raw.toLowerCase().replace(HOSTED_ROUTE_SUFFIX, "");
+}
+
 function canonicalModel(raw: string): string | null {
-  const model = raw.toLowerCase().replace(/^openai[/:]/, "");
+  const model = withoutHostedRoute(raw).replace(/^openai[/:]/, "");
   if (EXACT_ID_FAMILY.test(model.slice(model.lastIndexOf("/") + 1))) {
     return exactIdModel(model);
   }
@@ -551,22 +555,13 @@ function canonicalModel(raw: string): string | null {
       return null;
     }
     const routed = model.replace(/\[[^\]]*\]$/, "").replace(HOSTED_ROUTE_SUFFIX, "");
-    if (/(?:^|\/)gemini-4-neon-(?:low|medium|high|xhigh)$/.test(routed)) {
-      return "gemini-4-neon";
-    }
-    if (
-      /(?:^|\/)gemini-helium(?:-(?:latest|low|medium|high|xhigh|preview[\w.-]*|\d[\w.-]*))?$/.test(
-        routed,
-      )
-    ) {
-      return "gemini-helium";
-    }
-    const gemini4 =
-      /(?:^|\/)gemini-4-(argon|carbon|hydrogen|neon)(?:-(?:latest|preview[\w.-]*|\d[\w.-]*))?$/.exec(
+    // Antigravity appends the reasoning level to the ID; the rate is the same.
+    const named =
+      /(?:^|\/)gemini-(4-(?:argon|carbon|hydrogen|neon)|helium)(?:-(?:latest|low|medium|high|xhigh|preview(?:-\d[\d-]*)?|\d[\d-]*))?$/.exec(
         routed,
       );
-    if (gemini4 != null) {
-      return `gemini-4-${gemini4[1]}`;
+    if (named != null) {
+      return `gemini-${named[1]}`;
     }
     if (model.includes("flash-lite")) {
       if (model.includes("3.5")) {
@@ -585,7 +580,9 @@ function canonicalModel(raw: string): string | null {
         return "gemini-3.1-pro";
       }
       if (model.includes("2.5")) {
-        return "gemini-2.5-pro";
+        // Google serves gemini-2.5-pro with Gemini 3.8 Flash at its rates. The
+        // preview IDs shut down before that and keep their last published rate.
+        return /2\.5-pro-(?:preview|exp)/.test(model) ? "gemini-2.5-pro" : "gemini-3.8-flash";
       }
       return null;
     }
@@ -644,7 +641,7 @@ export function requestPriceTier(
   if (model == null) {
     return "standard";
   }
-  if (speed === "fast" && FAST_MODE_MODEL.test(model.toLowerCase())) {
+  if (speed === "fast" && FAST_MODE_MODEL.test(withoutHostedRoute(model))) {
     return "fast";
   }
   const prompt = usage.input + usage.cacheRead + usage.cacheCreation;

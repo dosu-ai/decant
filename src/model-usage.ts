@@ -16,7 +16,9 @@ import { type CostSource, emptyUsage, type Json, type TokenUsage } from "./model
 import { compareCodePoints } from "./order.ts";
 import { queryRow, queryRows, runStatement } from "./sqlite-statements.ts";
 
-export const MODEL_USAGE_FORMAT_VERSION = 3;
+// Bump when a rate is removed or when requestPriceTier assigns a different tier
+// to a recorded request. Repricing reuses the stored rows, tier included.
+export const MODEL_USAGE_FORMAT_VERSION = 4;
 
 export interface ModelUsageRow {
   model: string;

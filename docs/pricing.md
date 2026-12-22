@@ -136,11 +136,11 @@ provider does not publish a first-party API token price for that model slug.
 | Gemini Helium, Gemini 4 Hydrogen | $1.50 | $0.075 | $1.50-equiv | $7.50 |
 | Gemini 3.5 Flash | $1.50 | $0.15 | $1.50-equiv | $9.00 |
 | Gemini 3.5 Flash-Lite | $0.30 | $0.03 | $0.30-equiv | $2.50 |
-| Gemini 3.8 Flash, 3.7 Flash, 3.6 Flash | $0.75 | $0.075 | $0.75-equiv | $3.75 |
+| Gemini 3.8 Flash, 3.7 Flash, 3.6 Flash, 2.5 Pro | $0.75 | $0.075 | $0.75-equiv | $3.75 |
 | Gemini 3 Flash Preview | $0.50 | $0.05 | $0.50-equiv | $3.00 |
 | Gemini 3.1 Pro Preview | $2.00 | $0.20 | $2.00-equiv | $12.00 |
 | Gemini 3.1 Flash-Lite | $0.25 | $0.025 | $0.25-equiv | $1.50 |
-| Gemini 2.5 Pro | $1.25 | $0.125 | $1.25-equiv | $10.00 |
+| Gemini 2.5 Pro preview IDs | $1.25 | $0.125 | $1.25-equiv | $10.00 |
 | Gemini 2.5 Flash | $0.30 | $0.03 | $0.30-equiv | $2.50 |
 | Gemini 2.5 Flash-Lite | $0.10 | $0.01 | $0.10-equiv | $0.40 |
 | Gemini image, TTS, live, transcribe, native-audio, computer-use variants | — | — | — | — |
@@ -215,8 +215,8 @@ caching, Google bills cache storage by the token-hour. Decant approximates
 that charge at the input rate for typical session-length holds. Gemini 4 Neon
 and Gemini Helium use implicit caching. If an imported record reports their
 tokens separately as cache writes, Decant values them at the input rate with no
-storage surcharge. The `low`, `medium`, `high`, and `xhigh` Neon and Helium IDs
-use the same standard API rates. From January 12, 2027, Google will bill cache
+storage surcharge. The `low`, `medium`, `high`, and `xhigh` IDs for Helium
+and the Gemini 4 models use the same standard API rates. From January 12, 2027, Google will bill cache
 writes on all Gemini 4 models at 1.25 times the input rate. Decant does not
 apply that yet.
 
@@ -245,7 +245,8 @@ of Muse Spark from pay-as-you-go on December 16, 2026, so Decant keeps their las
 published rate.
 
 DeepSeek charges the rates above during peak hours, 01:00 to 04:00 and 06:00
-to 10:00 UTC on weekdays, and half those rates at all other times. Decant
+to 10:00 UTC on weekdays, and half those rates at all other times, including
+Chinese public holidays. Decant
 prices every DeepSeek request at the peak rate, so its estimates are an upper
 bound. DeepSeek now serves `deepseek-v4-flash` and
 `deepseek-v4-flash-vision-exp` as `deepseek-flash` at the Flash rate.
@@ -293,9 +294,10 @@ Tencent bills. StepFun's cache-miss input price includes writing to the cache.
 xAI bills every token in a request at twice the rates above once the prompt
 reaches 200,000 tokens, and charges 1.1 times for its US regional endpoint.
 Decant applies neither modifier. xAI retired `grok-code-fast-1` on May 15,
-2026 and now routes its requests to Grok Build 0.1 without saying what they
-bill, so that ID and its aliases stay unpriced. xAI no longer lists Grok Build
-0.1, so Decant keeps its last published rate.
+2026 and routed its requests to Grok Build 0.1 without saying what they
+billed, so that ID and its aliases stay unpriced. Grok Build 0.1 reached
+[end of life](https://docs.x.ai/developers/release-notes) on November 19, 2026,
+and Decant keeps its last published rate.
 
 Reflection's Beam API is free during its beta, subject to daily limits, so Decant prices `Beam-1.0-501B-A23B` at zero. The preview ID
 `Beam-501B-A23B` is not documented as an alias and stays unpriced.
@@ -343,9 +345,13 @@ through December 31, 2026; they rise to $1.50 input / $0.15 cached / $7.50
 output on January 1, 2027. Google deprecated Gemini 3.7 Flash and Gemini 3.5
 Flash on October 8, 2026 and routes their requests to Gemini 3.8 Flash and
 3.6 Flash. It does not say what routed requests bill, so Decant keeps each
-model's last published rate. The same applies to Gemini 2.5 Pro and Gemini 2.5
-Flash, which Google no longer lists. Google also no longer lists the Gemini 2.0 line or Gemini 3
-Pro Preview on the pricing page, and Gemini versions without a published rate stay unpriced
+model's last published rate. Since December 1, 2026, Google
+[routes](https://aistudio.google.com/docs/deprecations) `gemini-2.5-pro` to
+Gemini 3.8 Flash and `gemini-2.5-flash` to Gemini 3.5 Flash-Lite, both at the
+replacement's rates, and Decant prices them that way. Gemini 2.5 Pro usage from
+before that date reprices to the lower rate too. The Gemini 2.5 Pro preview IDs
+shut down before the change and keep the last published rate. Google also no
+longer lists the Gemini 2.0 line or Gemini 3 Pro Preview on the pricing page, and Gemini versions without a published rate stay unpriced
 rather than inheriting a neighbor's rate.
 
 Claude 3 model IDs such as `claude-3-5-haiku-20241022` place the tier after

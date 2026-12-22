@@ -693,7 +693,10 @@ describe("isPriceable", () => {
       expect(estimateCost(model, u, pricing)).toBeCloseTo(4.5, 6);
     }
     expect(estimateCost("gemini-2.5-flash", u, pricing)).toBeCloseTo(2.8, 6);
-    expect(estimateCost("gemini-2.5-pro", u, pricing)).toBeCloseTo(11.25, 6);
+    // Google serves gemini-2.5-pro with Gemini 3.8 Flash at its rates.
+    expect(estimateCost("gemini-2.5-pro", u, pricing)).toBeCloseTo(4.5, 6);
+    expect(estimateCost("google/gemini-2.5-pro", u, pricing)).toBeCloseTo(4.5, 6);
+    expect(estimateCost("gemini-2.5-pro-preview-06-05", u, pricing)).toBeCloseTo(11.25, 6);
     expect(estimateCost("gemini-3.1-pro-preview", u, pricing)).toBeCloseTo(14.0, 6);
   });
 
@@ -722,6 +725,9 @@ describe("isPriceable", () => {
       "gemini-4-argon-lite",
       "gemini-4-carbon-lite",
       "gemini-4-hydrogen-lite",
+      "gemini-4-carbon-preview-lite",
+      "gemini-helium-preview-lite",
+      "gemini-helium-20261218-lite",
       "gemini-4-helium",
       "gemini-4.3-flash",
     ]) {
@@ -749,6 +755,11 @@ describe("isPriceable", () => {
       ["gemini-4-hydrogen-preview-11-2026", 1.5, 7.5, 0.075],
       ["gemini-4-hydrogen-20261112", 1.5, 7.5, 0.075],
       ["gemini-4-hydrogen[1m]", 1.5, 7.5, 0.075],
+      ["gemini-4-argon-high", 4, 20, 0.2],
+      ["gemini-4-carbon-low", 4, 20, 0.2],
+      ["gemini-4-carbon-high", 4, 20, 0.2],
+      ["gemini-4-hydrogen-medium", 1.5, 7.5, 0.075],
+      ["gemini-4-hydrogen-xhigh", 1.5, 7.5, 0.075],
     ];
     for (const [model, input, output, cacheRead] of cases) {
       expect(isPriceable(model)).toBe(true);
@@ -1203,5 +1214,109 @@ describe("exact-ID family matching", () => {
       expect(isPriceable(model)).toBe(true);
       expect(estimateCost(model, u, pricing)).toBeCloseTo(claude, 6);
     }
+  });
+});
+
+describe("December 2026 rates", () => {
+  // Swapped or misplaced rates can leave a combined total unchanged, so each
+  // component is pinned on its own: input, output, cache read, 5m and 1h write.
+  const RATES: Array<[string, number, number, number, number, number]> = [
+    ["claude-opus-5-6", 4, 20, 0.2, 5, 8],
+    ["claude-sonnet-5-6", 2, 10, 0.1, 2.5, 4],
+    ["gpt-6.2-cyber", 40, 200, 2, 50, 50],
+    ["gpt-5.6-sol", 5, 30, 0.5, 6.25, 6.25],
+    ["gemini-helium", 1.5, 7.5, 0.075, 1.5, 1.5],
+    ["glm-5.4", 1.4, 4.4, 0.26, 1.4, 1.4],
+    ["muse-ember-1.1", 0.07, 0.35, 0.002, 0.07, 0.07],
+    ["kimi-k3", 3, 15, 0.3, 3, 6],
+    ["kimi-k3.1-pro-highspeed", 4, 20, 0.2, 4, 8],
+    ["kimi-k3.2-flash", 0.3, 1.2, 0.006, 0.3, 0.6],
+    ["minimax-m4", 0.8, 3.1, 0.05, 0.8, 0.8],
+    ["minimax-m4-highspeed", 1.6, 6.2, 0.1, 1.6, 1.6],
+    ["qwen4-35b-a3b", 0.06, 0.36, 0.003, 0.075, 0.12],
+    ["step-5", 1, 2.7, 0.1, 1, 1],
+  ];
+
+  test("pins every component of each rate", () => {
+    const pricing = defaultPricing();
+    for (const [key, input, output, cacheRead, write5m, write1h] of RATES) {
+      const price = pricing.get(key);
+      expect(price?.inputPerMtok, key).toBeCloseTo(input, 9);
+      expect(price?.outputPerMtok, key).toBeCloseTo(output, 9);
+      expect(price?.cacheReadPerMtok, key).toBeCloseTo(cacheRead, 9);
+      expect(price?.cacheWritePerMtok, key).toBeCloseTo(write5m, 9);
+      expect(price?.cacheWrite1hPerMtok, key).toBeCloseTo(write1h, 9);
+    }
+  });
+
+  test("resolves every ID form to its own model, not one that shares its price", () => {
+    // A distinct price per key shows which entry an ID reached.
+    const keys = [...defaultPricing().keys()];
+    const distinct = new Map(
+      keys.map((key, index) => [
+        key,
+        {
+          inputPerMtok: index + 1,
+          outputPerMtok: 0,
+          cacheReadPerMtok: 0,
+          cacheWritePerMtok: 0,
+          cacheWrite1hPerMtok: 0,
+        },
+      ]),
+    );
+    const input = { ...emptyUsage(), input: 1_000_000 };
+    const resolved = (model: string) => keys[estimateCost(model, input, distinct) - 1];
+    const cases: Array<[string, string]> = [
+      ["claude-opus-5-6", "claude-opus-5-6"],
+      ["claude-opus-5-6-20261221", "claude-opus-5-6"],
+      ["anthropic/claude-opus-5.6", "claude-opus-5-6"],
+      ["anthropic/claude-opus-5.6:nitro", "claude-opus-5-6"],
+      ["anthropic/claude-opus-5.6:floor", "claude-opus-5-6"],
+      ["anthropic/claude-opus-5.5:nitro", "claude-opus-5-5"],
+      ["claude-opus-5", "claude-opus"],
+      ["claude-sonnet-5-6", "claude-sonnet-5-6"],
+      ["claude-sonnet-5-6-20261221", "claude-sonnet-5-6"],
+      ["anthropic/claude-sonnet-5.6:nitro", "claude-sonnet-5-6"],
+      ["anthropic/claude-sonnet-5.5:nitro", "claude-sonnet-5-5"],
+      ["anthropic/claude-haiku-5.5:nitro", "claude-haiku-5-5"],
+      ["anthropic/claude-fable-5.2:nitro", "claude-fable-5-2"],
+      ["gpt-6.2-cyber", "gpt-6.2-cyber"],
+      ["gemini-helium-high", "gemini-helium"],
+      ["gemini-helium-20261218", "gemini-helium"],
+      ["gemini-4-hydrogen-high", "gemini-4-hydrogen"],
+      ["qwen4-max-preview", "qwen4-max"],
+      ["deepseek-v4.1-flash-1214", "deepseek-flash"],
+    ];
+    for (const key of [
+      "glm-5.4",
+      "muse-ember-1.1",
+      "kimi-k3",
+      "kimi-k3.1-pro-highspeed",
+      "kimi-k3.2-flash",
+      "minimax-m4",
+      "minimax-m4-highspeed",
+      "qwen4-35b-a3b",
+      "step-5",
+    ]) {
+      cases.push([key, key], [`${key}-20261215`, key], [`router/${key}:nitro`, key]);
+    }
+    for (const [model, key] of cases) {
+      expect(resolved(model), model).toBe(key);
+    }
+  });
+
+  test("bills routed Opus 5.6 fast requests at the fast tier", () => {
+    for (const model of [
+      "claude-opus-5-6",
+      "claude-opus-5.6",
+      "anthropic/claude-opus-5.6:nitro",
+      "anthropic/claude-opus-5.5:floor",
+    ]) {
+      expect(requestPriceTier(model, emptyUsage(), "fast"), model).toBe("fast");
+      expect(requestPriceTier(model, emptyUsage(), "standard"), model).toBe("standard");
+    }
+    expect(requestPriceTier("anthropic/claude-opus-4.6:nitro", emptyUsage(), "fast")).toBe(
+      "standard",
+    );
   });
 });

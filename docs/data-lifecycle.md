@@ -935,7 +935,9 @@ part of the cost every sync reconciles, so a rate added later replaces the
 recorded figure with Decant's estimate on the next sync. The reverse needs a
 re-derive: rows derived while a model had a rate store no recorded figure, so
 removing a rate requires bumping `MODEL_USAGE_FORMAT_VERSION`, which rebuilds
-the rows from the stored messages without the source database.
+the rows from the stored messages without the source database. Each row also
+stores its price tier, so a change to which requests bill at the fast or
+long-prompt tier needs the same bump.
 
 ## API visibility
 

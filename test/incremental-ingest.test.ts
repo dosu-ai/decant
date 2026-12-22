@@ -3132,9 +3132,387 @@ describe("Sol review regression coverage (F1-F13)", () => {
       const afterRepeatCp = JSON.parse(
         new TextDecoder().decode(Bun.zstdDecompressSync(afterRepeatRow.state_blob)),
       ) as { economics: { valid: boolean } };
-      expect(afterRepeatCp.economics.valid).toBe(false);
+      expect(afterRepeatCp.economics.valid).toBe(true);
       expect(sync(freshDb, config).ingested).toBe(1);
       assertDatabaseIntegrity(db);
+      expect(captureCanonicalSnapshot(db)).toEqual(captureCanonicalSnapshot(freshDb));
+    } finally {
+      closeDb(db);
+      closeDb(freshDb);
+    }
+  });
+});
+
+describe("economics totals across appends", () => {
+  const SENTINEL_MS = 1_000_000_000;
+
+  function readCheckpoint(db: Database, file: string): Record<string, unknown> {
+    const row = db.query("SELECT state_blob FROM ingest_checkpoint WHERE path = ?1").get(file) as {
+      state_blob: Uint8Array;
+    };
+    return JSON.parse(new TextDecoder().decode(Bun.zstdDecompressSync(row.state_blob)));
+  }
+
+  function writeCheckpoint(db: Database, file: string, state: Record<string, unknown>): void {
+    db.query("UPDATE ingest_checkpoint SET state_blob = ?2 WHERE path = ?1").run(
+      file,
+      Bun.zstdCompressSync(JSON.stringify(state)),
+    );
+  }
+
+  function waitingOnUserMs(db: Database): number {
+    const row = db.query("SELECT vector_json FROM session_economics").get() as {
+      vector_json: string;
+    };
+    return (JSON.parse(row.vector_json) as { waiting_on_user_ms: number }).waiting_on_user_ms;
+  }
+
+  function claudeChunk(second: number, output: number, content: unknown): string {
+    return `${JSON.stringify({
+      type: "assistant",
+      uuid: `chunk-${second}`,
+      requestId: "req-split",
+      sessionId: "c-split",
+      cwd: "/home/dev/work/app",
+      timestamp: `2026-11-01T11:00:0${second}.000Z`,
+      message: {
+        id: "msg-split",
+        role: "assistant",
+        model: "claude-sonnet-4-6",
+        usage: { input_tokens: 5_000, output_tokens: output },
+        content: [content],
+      },
+    })}\n`;
+  }
+
+  for (const [name, laterOutput] of [
+    ["the same usage", 90],
+    ["a larger usage", 240],
+  ] as const) {
+    test(`a response continued with ${name} updates the totals without rebuilding them`, () => {
+      const { dbPath, config } = freshCase();
+      const file = join(config.claudeDir, "proj", "c-split.jsonl");
+      writeFileSync(
+        file,
+        claudeTurn("c-split", 1, "req-1") +
+          claudeChunk(1, 90, { type: "thinking", thinking: "Plan the answer." }),
+      );
+      const db = openDb(dbPath);
+      try {
+        expect(sync(db, config).ingested).toBe(1);
+        const state = readCheckpoint(db, file);
+        (state.economics as { waitingOnUserMs: number }).waitingOnUserMs += SENTINEL_MS;
+        (state.contextWindow as { compactionCount: number }).compactionCount = 77;
+        writeCheckpoint(db, file, state);
+
+        appendFileSync(file, claudeChunk(2, laterOutput, { type: "text", text: "The answer." }));
+        expect(sync(db, config).ingested).toBe(1);
+
+        expect(waitingOnUserMs(db)).toBeGreaterThanOrEqual(SENTINEL_MS);
+        expect(db.query("SELECT compaction_count FROM session").get()).toEqual({
+          compaction_count: 77,
+        });
+      } finally {
+        closeDb(db);
+      }
+    });
+  }
+
+  test("a response with thousands of chunks keeps its checkpoint state small", () => {
+    const { dir, dbPath, config } = freshCase();
+    const claudeFile = join(config.claudeDir, "proj", "c-split.jsonl");
+    const piFile = join(config.piDir ?? "", "--work--", "p-split.jsonl");
+    const chunks = 2_000;
+    const text = { type: "text", text: "More of the same answer." };
+    const claudeChunks = (count: number): string =>
+      Array.from({ length: count }, () => claudeChunk(3, 90, text)).join("");
+    const piChunks = (count: number): string =>
+      Array.from(
+        { length: count },
+        (_, i) =>
+          `${JSON.stringify({
+            type: "message",
+            timestamp: "2026-11-01T11:00:03.000Z",
+            message: {
+              id: "msg-split",
+              role: "assistant",
+              model: "claude-sonnet-4-6",
+              usage: { input: 100, output: 90 + (i % 50) },
+              content: [text],
+            },
+          })}\n`,
+      ).join("");
+    writeFileSync(claudeFile, claudeChunk(1, 90, { type: "thinking", thinking: "Plan." }));
+    writeFileSync(
+      piFile,
+      `${JSON.stringify({ type: "session", version: 3, id: "p-split", timestamp: "2026-11-01T11:00:00.000Z", cwd: "/home/dev/work/app" })}\n${piChunks(1)}`,
+    );
+    const db = openDb(dbPath);
+    const freshDb = openDb(join(dir, "fresh.db"));
+    try {
+      expect(sync(db, config).ingested).toBe(2);
+      for (const count of [chunks, 1]) {
+        appendFileSync(claudeFile, claudeChunks(count));
+        appendFileSync(piFile, piChunks(count));
+        expect(sync(db, config).ingested).toBe(2);
+      }
+      for (const file of [claudeFile, piFile]) {
+        const { economics } = readCheckpoint(db, file);
+        expect((economics as { openResponses: unknown[] }).openResponses).toHaveLength(1);
+        expect(JSON.stringify(economics).length).toBeLessThan(4_096);
+      }
+      expect(sync(freshDb, config).ingested).toBe(2);
+      expect(captureCanonicalSnapshot(db)).toEqual(captureCanonicalSnapshot(freshDb));
+    } finally {
+      closeDb(db);
+      closeDb(freshDb);
+    }
+  });
+
+  test("replacing one of many outputs billed to one response matches a clean read", () => {
+    const { dir, dbPath, config } = freshCase();
+    const file = join(config.claudeDir, "proj", "c-split.jsonl");
+    const text = { type: "text", text: "Part of the answer." };
+    const billedBy = (request: number, output: number): string =>
+      claudeChunk(1, output, text).replace("req-split", `req-${request}`);
+    const lines = [
+      billedBy(0, 900),
+      ...Array.from({ length: 11 }, (_, i) => billedBy(i + 1, 50 + i)),
+      billedBy(0, 901),
+      billedBy(1, 70),
+    ];
+    const economics = (db: Database): unknown => captureCanonicalSnapshot(db).session_economics;
+    const db = openDb(dbPath);
+    try {
+      for (const [i, line] of lines.entries()) {
+        appendFileSync(file, line);
+        expect(sync(db, config).ingested).toBe(1);
+        const freshDb = openDb(join(dir, `fresh-${i}.db`));
+        try {
+          expect(sync(freshDb, config).ingested).toBe(1);
+          expect(economics(db)).toEqual(economics(freshDb));
+        } finally {
+          closeDb(freshDb);
+        }
+      }
+    } finally {
+      closeDb(db);
+    }
+  });
+
+  test("a message id object matches however its keys are ordered", () => {
+    const { dir, dbPath, config } = freshCase();
+    const file = join(config.claudeDir, "proj", "c-split.jsonl");
+    const withId = (line: string, id: string): string => line.replace('"msg-split"', id);
+    const thinking = { type: "thinking", thinking: "Hm." };
+    const text = { type: "text", text: "8 bytes." };
+    writeFileSync(file, withId(claudeChunk(1, 12, thinking), '{"z":1,"a":0}'));
+    const db = openDb(dbPath);
+    const freshDb = openDb(join(dir, "fresh.db"));
+    try {
+      expect(sync(db, config).ingested).toBe(1);
+      appendFileSync(file, withId(claudeChunk(2, 50, text), '{"a":0,"z":1}'));
+      expect(sync(db, config).ingested).toBe(1);
+      expect(sync(freshDb, config).ingested).toBe(1);
+      expect(captureCanonicalSnapshot(db).session_economics).toEqual(
+        captureCanonicalSnapshot(freshDb).session_economics,
+      );
+    } finally {
+      closeDb(db);
+      closeDb(freshDb);
+    }
+  });
+
+  test("a numeric message id that overflows does not join two chunks", () => {
+    const { dir, dbPath, config } = freshCase();
+    const file = join(config.claudeDir, "proj", "c-split.jsonl");
+    const withId = (line: string): string => line.replace('"msg-split"', "1e400");
+    writeFileSync(file, withId(claudeChunk(1, 10, { type: "thinking", thinking: "Hm." })));
+    const db = openDb(dbPath);
+    const freshDb = openDb(join(dir, "fresh.db"));
+    try {
+      expect(sync(db, config).ingested).toBe(1);
+      appendFileSync(file, withId(claudeChunk(2, 50, { type: "text", text: "8 bytes." })));
+      expect(sync(db, config).ingested).toBe(1);
+      expect(sync(freshDb, config).ingested).toBe(1);
+      expect(captureCanonicalSnapshot(db).session_economics).toEqual(
+        captureCanonicalSnapshot(freshDb).session_economics,
+      );
+    } finally {
+      closeDb(db);
+      closeDb(freshDb);
+    }
+  });
+
+  for (const id of ["a\\udfff", "\\ud83d\\ud83dx", "\\ud83d\\ude00", "a\\u0000b"]) {
+    test(`the message id ${id} still matches after the totals are rebuilt`, () => {
+      const { dir, dbPath, config } = freshCase();
+      const file = join(config.claudeDir, "proj", "c-split.jsonl");
+      const withId = (line: string): string => line.replace('"msg-split"', `"${id}"`);
+      writeFileSync(file, withId(claudeChunk(1, 10, { type: "thinking", thinking: "Hm." })));
+      const db = openDb(dbPath);
+      const freshDb = openDb(join(dir, "fresh.db"));
+      try {
+        expect(sync(db, config).ingested).toBe(1);
+        const state = readCheckpoint(db, file);
+        (state.economics as { valid: boolean }).valid = false;
+        writeCheckpoint(db, file, state);
+        appendFileSync(file, claudeTurn("c-split", 2, "req-2"));
+        expect(sync(db, config).ingested).toBe(1);
+        expect((readCheckpoint(db, file).economics as { valid: boolean }).valid).toBe(true);
+        appendFileSync(file, withId(claudeChunk(3, 50, { type: "text", text: "8 bytes." })));
+        expect(sync(db, config).ingested).toBe(1);
+        expect(sync(freshDb, config).ingested).toBe(1);
+        expect(captureCanonicalSnapshot(db).session_economics).toEqual(
+          captureCanonicalSnapshot(freshDb).session_economics,
+        );
+      } finally {
+        closeDb(db);
+        closeDb(freshDb);
+      }
+    });
+  }
+
+  test("replacing a chunk without content does not rebuild the totals", () => {
+    const { dir, dbPath, config } = freshCase();
+    const file = join(config.claudeDir, "proj", "c-split.jsonl");
+    const empty = (second: number, output: number): string =>
+      claudeChunk(second, output, null).replace('"content":[null]', '"content":[]');
+    writeFileSync(file, claudeTurn("c-split", 1, "req-1") + empty(1, 10));
+    const db = openDb(dbPath);
+    const freshDb = openDb(join(dir, "fresh.db"));
+    try {
+      expect(sync(db, config).ingested).toBe(1);
+      const original = waitingOnUserMs(db);
+      for (const line of [
+        empty(2, 11),
+        empty(3, 12),
+        claudeChunk(4, 13, { type: "text", text: "The answer." }),
+      ]) {
+        const state = readCheckpoint(db, file);
+        const economics = state.economics as { waitingOnUserMs: number };
+        economics.waitingOnUserMs = original + SENTINEL_MS;
+        writeCheckpoint(db, file, state);
+        appendFileSync(file, line);
+        expect(sync(db, config).ingested).toBe(1);
+        expect(waitingOnUserMs(db)).toBe(original + SENTINEL_MS);
+      }
+      const state = readCheckpoint(db, file);
+      (state.economics as { waitingOnUserMs: number }).waitingOnUserMs = original;
+      writeCheckpoint(db, file, state);
+      appendFileSync(file, claudeTurn("c-split", 2, "req-2"));
+      expect(sync(db, config).ingested).toBe(1);
+      expect(sync(freshDb, config).ingested).toBe(1);
+      expect(captureCanonicalSnapshot(db)).toEqual(captureCanonicalSnapshot(freshDb));
+    } finally {
+      closeDb(db);
+      closeDb(freshDb);
+    }
+  });
+
+  for (const bloom of ["AA==", "!", "A".repeat(2_730)]) {
+    test(`a checkpoint with the damaged response filter ${bloom.slice(0, 4)} is rebuilt`, () => {
+      const { dir, dbPath, config } = freshCase();
+      const file = join(config.piDir ?? "", "--work--", "p-filter.jsonl");
+      const reply = (id: number, output: number, content: unknown): string =>
+        `${JSON.stringify({
+          type: "message",
+          timestamp: "2026-11-01T11:00:03.000Z",
+          message: {
+            id: `msg-${id}`,
+            role: "assistant",
+            model: "claude-sonnet-4-6",
+            usage: { input: 100, output },
+            content: [content],
+          },
+        })}\n`;
+      const header = {
+        type: "session",
+        version: 3,
+        id: "p-filter",
+        timestamp: "2026-11-01T11:00:00.000Z",
+        cwd: "/home/dev/work/app",
+      };
+      writeFileSync(
+        file,
+        `${JSON.stringify(header)}\n${reply(0, 100, { type: "thinking", thinking: "Plan." })}${Array.from(
+          { length: 130 },
+          (_, i) => reply(i + 1, 2, { type: "text", text: "Ok." }),
+        ).join("")}`,
+      );
+      const db = openDb(dbPath);
+      const freshDb = openDb(join(dir, "fresh.db"));
+      try {
+        expect(sync(db, config).ingested).toBe(1);
+        const state = readCheckpoint(db, file);
+        const economics = state.economics as { seenResponseKeys: unknown };
+        expect(economics.seenResponseKeys).toHaveProperty("bloom");
+        economics.seenResponseKeys = { bloom };
+        writeCheckpoint(db, file, state);
+        appendFileSync(file, reply(0, 60, { type: "text", text: "8 bytes." }));
+        expect(sync(db, config)).toMatchObject({ ingested: 1, failed: 0 });
+        expect(sync(freshDb, config).ingested).toBe(1);
+        expect(captureCanonicalSnapshot(db)).toEqual(captureCanonicalSnapshot(freshDb));
+      } finally {
+        closeDb(db);
+        closeDb(freshDb);
+      }
+    });
+  }
+
+  for (const field of ["openResponses", "weights", "seenResponseKeys", "buckets"]) {
+    test(`a checkpoint whose economics lost ${field} is rebuilt instead of failing the sync`, () => {
+      const { dir, dbPath, config } = freshCase();
+      const file = join(config.claudeDir, "proj", "c-damaged.jsonl");
+      writeFileSync(file, claudeTurn("c-damaged", 1, "req-1"));
+      const db = openDb(dbPath);
+      const freshDb = openDb(join(dir, "fresh.db"));
+      try {
+        expect(sync(db, config).ingested).toBe(1);
+        const state = readCheckpoint(db, file);
+        delete (state.economics as Record<string, unknown>)[field];
+        writeCheckpoint(db, file, state);
+
+        appendFileSync(file, claudeTurn("c-damaged", 2, "req-2"));
+        expect(sync(db, config)).toMatchObject({ ingested: 1, failed: 0 });
+        expect(readCheckpoint(db, file).economics).toHaveProperty(field);
+        expect(sync(freshDb, config).ingested).toBe(1);
+        expect(captureCanonicalSnapshot(db)).toEqual(captureCanonicalSnapshot(freshDb));
+      } finally {
+        closeDb(db);
+        closeDb(freshDb);
+      }
+    });
+  }
+
+  test("a checkpoint from format 8 with invalid totals is rebuilt once and stays incremental", () => {
+    const { dir, dbPath, config } = freshCase();
+    const file = join(config.claudeDir, "proj", "c-format-8.jsonl");
+    writeFileSync(file, claudeTurn("c-format-8", 1, "req-1"));
+    const db = openDb(dbPath);
+    const freshDb = openDb(join(dir, "fresh.db"));
+    try {
+      expect(sync(db, config).ingested).toBe(1);
+      const current = readCheckpoint(db, file);
+      writeCheckpoint(db, file, {
+        ...current,
+        version: 8,
+        replyCount: 1_000,
+        economics: { valid: false, sawMessageOutput: false, buckets: {} },
+      });
+
+      appendFileSync(file, claudeTurn("c-format-8", 2, "req-2"));
+      expect(sync(db, config).ingested).toBe(1);
+
+      const upgraded = readCheckpoint(db, file);
+      expect(upgraded.version).toBe(current.version);
+      expect((upgraded.economics as { valid: boolean }).valid).toBe(true);
+      expect(upgraded.replyCount).toBe(1_001);
+
+      writeCheckpoint(db, file, { ...upgraded, replyCount: 2 });
+      appendFileSync(file, claudeTurn("c-format-8", 3, "req-3"));
+      expect(sync(db, config).ingested).toBe(1);
+      expect(sync(freshDb, config).ingested).toBe(1);
       expect(captureCanonicalSnapshot(db)).toEqual(captureCanonicalSnapshot(freshDb));
     } finally {
       closeDb(db);

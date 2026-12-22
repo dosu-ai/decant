@@ -694,7 +694,10 @@ export function sync(
     let reconciledBackfill = false;
     materializeMissingModelUsage(db, (id) => {
       reconciledBackfill = true;
-      reconcileBilledRequests(db, id, { refreshReconciledSession: true });
+      reconcileBilledRequests(db, id, {
+        refreshReconciledSession: true,
+        unsettled: unsettledRequests(db, id),
+      });
     });
     if (reconciledBackfill) {
       options?.onEconomicsBulkChanged?.();

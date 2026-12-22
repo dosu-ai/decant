@@ -5473,6 +5473,48 @@ describe("forked Claude sessions with unbilled_request stay incremental", () => 
     }
   });
 
+  test("two request IDs for one message are appended without a full re-read in the parent and the fork", () => {
+    const { dir, dbPath, config } = freshCase();
+    const reply = (session: string, uuid: string, requestId: string, output: number): string =>
+      `${JSON.stringify({
+        type: "assistant",
+        uuid,
+        requestId,
+        sessionId: session,
+        cwd: "/home/dev/work/app",
+        timestamp: "2026-11-01T10:00:00.000Z",
+        ...(session === "c-fork-dup" ? { forkedFrom: { sessionId: "c-parent-dup" } } : {}),
+        message: {
+          id: "msg_shared",
+          role: "assistant",
+          model: "claude-sonnet-4-6",
+          usage: { input_tokens: 1_000, output_tokens: output },
+          content: [{ type: "text", text: `Answer ${uuid}` }],
+        },
+      })}\n`;
+    const files = ["c-parent-dup", "c-fork-dup"].map((session) => {
+      const file = join(config.claudeDir, "proj", `${session}.jsonl`);
+      writeFileSync(file, reply(session, `${session}-1`, "req_shared", 10));
+      return { session, file };
+    });
+    const db = openDb(dbPath);
+    const freshDb = openDb(join(dir, "fresh.db"));
+    try {
+      expect(sync(db, config).ingested).toBe(2);
+      for (const { session, file } of files) {
+        appendFileSync(file, reply(session, `${session}-2`, "req_shared_again", 20));
+        expect(attemptClaudeIncremental(db, file).kind).toBe("ingested");
+        appendFileSync(file, reply(session, `${session}-3`, "req_shared", 30));
+        expect(attemptClaudeIncremental(db, file).kind).toBe("ingested");
+      }
+      expect(sync(freshDb, config).ingested).toBe(2);
+      expect(captureCanonicalSnapshot(db)).toEqual(captureCanonicalSnapshot(freshDb));
+    } finally {
+      closeDb(db);
+      closeDb(freshDb);
+    }
+  });
+
   test("forked session with an SDK result record falls back cleanly and matches fresh ingest", () => {
     const { dir, dbPath, config } = freshCase();
     const parentFile = join(config.claudeDir, "proj", "c-sdk-parent.jsonl");

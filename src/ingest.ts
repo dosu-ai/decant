@@ -2944,7 +2944,7 @@ function isMovedCodexFile(from: string, file: SourceFile): boolean {
 }
 
 function codexFolder(path: string): { home: string; name: string } | null {
-  const match = /^(.*)[\\/](sessions|archived_sessions)[\\/]/.exec(path);
+  const match = /^(.*)[\\/](sessions|archived_sessions)[\\/]/.exec(resolve(path));
   return match?.[1] == null || match[2] == null ? null : { home: match[1], name: match[2] };
 }
 

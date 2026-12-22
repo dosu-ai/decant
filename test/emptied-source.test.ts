@@ -825,6 +825,53 @@ describe("a file whose session ID changes", () => {
     });
   });
 
+  describe("a Codex home given as a relative path", () => {
+    const path = join("sessions", "rollout-sample.jsonl");
+    const target = join("archived_sessions", "rollout-sample.jsonl");
+    const original = fixture("codex", "sample.jsonl");
+    function inCodexHome(run: (db: Database, roots: Required<Roots>) => void): void {
+      withArchive((db, roots) => {
+        const cwd = process.cwd();
+        mkdirSync(join(roots.codexDir, "archived_sessions"), { recursive: true });
+        process.chdir(roots.codexDir);
+        try {
+          run(db, { ...roots, codexDir: "." });
+        } finally {
+          process.chdir(cwd);
+        }
+      });
+    }
+
+    test("keeps a deleted session deleted when its torn file moves", () => {
+      inCodexHome((db, roots) => {
+        write(path, original);
+        sync(db, roots);
+        write(path, original.slice(0, 40));
+        sync(db, roots);
+        const { id } = db.query("SELECT id FROM session").get() as { id: number };
+        setSessionUserState(db, id, "deleted");
+        renameSync(path, target);
+        sync(db, roots);
+        expect(db.query("SELECT path FROM ingest_source").all()).toEqual([{ path: target }]);
+        expect(count(db, "session")).toBe(0);
+        expect(count(db, "ingest_issue")).toBe(0);
+      });
+    });
+
+    test("replaces a blank session when its file moves and is written", () => {
+      inCodexHome((db, roots) => {
+        write(path, "");
+        sync(db, roots);
+        renameSync(path, target);
+        write(target, original);
+        sync(db, roots);
+        expect(db.query("SELECT source_session_id FROM session").all()).toEqual([
+          { source_session_id: "sess-codex-1" },
+        ]);
+      });
+    });
+  });
+
   test("a Codex rollout first seen empty and then archived is one session", () => {
     withArchive((db, roots) => {
       const path = join(roots.codexDir, "sessions", "rollout-sample.jsonl");

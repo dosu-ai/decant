@@ -1,6 +1,14 @@
 # Pricing estimates
 
 Decant estimates token costs at ingest using published first-party API rates.
+On December 22, 2026, every Anthropic, OpenAI, Gemini, Z.ai, Meta, Kimi,
+MiniMax, MiMo, StepFun, Tencent, Reflection, and xAI model that those providers
+still list was checked against the pages below, along with Qwen input and output
+rates. GPT-5.6 Sol had changed, and Claude Opus 5.6 and Sonnet 5.6, Gemini
+Helium, GPT-6.2 Cyber, GLM-5.4, Muse Ember 1.1, Kimi K3, K3.1 Pro HighSpeed, and
+K3.2 Flash, MiniMax-M4, Qwen4 35B A3B, and Step 5 rates were added. DeepSeek's
+December 14 changelog says its Flash pricing is unchanged; its V4 Pro rate was
+last checked on November 16. The dates that follow record earlier checks.
 On December 11, 2026, we verified GPT-6.3 Astra rates against OpenAI's
 API pricing table and model page.
 Gemini 4 Neon rates were verified on November 18, 2026, against Google's
@@ -31,6 +39,7 @@ a rate. Kimi K3.1 Pro rates were verified on October 25, 2026.
 
 - [Anthropic model and prompt-cache pricing](https://platform.claude.com/docs/en/about-claude/pricing)
 - [Claude Fable 5.2 model details](https://platform.claude.com/docs/en/models/fable-5-2/overview)
+- [Claude Opus 5.6 model details](https://platform.claude.com/docs/en/models/opus-5-6/overview) and [Claude Sonnet 5.6 model details](https://platform.claude.com/docs/en/models/sonnet-5-6/overview) (checked December 22, 2026)
 - [Claude Opus 5.5 model details](https://platform.claude.com/docs/en/models/opus-5-5/overview)
 - [Claude Sonnet 5.5 model details](https://www.anthropic.com/claude-sonnet-5-5)
 - [Claude Haiku 5.5 model details](https://platform.claude.com/docs/en/models/haiku-5-5/overview)
@@ -49,31 +58,35 @@ a rate. Kimi K3.1 Pro rates were verified on October 25, 2026.
 - [Introducing GPT-6.1 Sol](https://openai.com/index/introducing-gpt-6-1-sol/)
 - [OpenAI GPT-6.1 Terra pricing](https://developers.openai.com/api/docs/models/gpt-6.1-terra)
 - [OpenAI GPT-6 Luna pricing](https://developers.openai.com/api/docs/models/gpt-6-luna)
+- [OpenAI GPT-6.2 Cyber pricing](https://developers.openai.com/api/docs/models/gpt-6.2-cyber) (checked December 22, 2026)
 - [OpenAI GPT-6 Cyber pricing](https://developers.openai.com/api/docs/models/gpt-6-cyber) (checked November 16, 2026)
-- [OpenAI GPT-5.6 Sol pricing](https://developers.openai.com/api/docs/models/gpt-5.6-sol) (promotion end date, checked November 16, 2026)
+- [OpenAI GPT-5.6 Sol pricing](https://developers.openai.com/api/docs/models/gpt-5.6-sol) (standard rate after the promotion, checked December 22, 2026)
 - [OpenAI Codex credit pricing](https://learn.chatgpt.com/docs/pricing)
 - [OpenAI model deprecations](https://developers.openai.com/api/docs/deprecations)
 - [OpenAI GPT-3.5 Turbo launch pricing](https://openai.com/index/introducing-chatgpt-and-whisper-apis/)
 - [OpenAI GPT-3.5 Turbo June 2023 price update](https://openai.com/index/function-calling-and-other-api-updates/)
-- [Gemini Developer API pricing](https://ai.google.dev/gemini-api/docs/pricing) (checked November 16, 2026)
+- [Gemini Developer API pricing](https://ai.google.dev/gemini-api/docs/pricing) (checked December 22, 2026)
 - [Gemini 4 Neon pricing](https://aistudio.google.com/docs/pricing#gemini-4-neon) (checked November 18, 2026)
+- [Gemini Helium pricing](https://aistudio.google.com/docs/pricing#gemini-helium) and [reasoning-level model IDs](https://antigravity.google/docs/models#gemini-helium) (checked December 22, 2026)
+- [Gemini 4 caching and pricing changes on January 12, 2027](https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes) (checked December 22, 2026)
 - [Gemini 4 Neon reasoning-level model IDs](https://antigravity.google/docs/models#gemini-4-neon)
 - [Gemini models](https://ai.google.dev/gemini-api/docs/models) (Gemini 4 Argon, Carbon, and Hydrogen model codes, checked November 16, 2026)
 - [Gemini API changelog](https://ai.google.dev/gemini-api/docs/changelog) (Gemini 3.5 Flash and 3.7 Flash deprecations, checked November 16, 2026)
-- [Z.ai pricing](https://docs.z.ai/guides/overview/pricing) (checked November 16, 2026)
-- [Meta Model API pricing](https://dev.meta.ai/docs/pricing-rate-limits) (checked November 16, 2026)
+- [Z.ai pricing](https://docs.z.ai/guides/overview/pricing) (checked December 22, 2026)
+- [Meta Model API pricing](https://dev.meta.ai/docs/pricing-rate-limits) (checked December 22, 2026)
 - [DeepSeek API pricing](https://api-docs.deepseek.com/quick_start/pricing/) (checked November 16, 2026)
-- [Kimi API pricing](https://platform.kimi.ai/docs/pricing/chat) and [context caching](https://platform.kimi.ai/docs/guide/context-caching.md) (checked October 26, 2026)
+- [Kimi API pricing](https://platform.kimi.ai/docs/pricing/chat) and [context caching](https://platform.kimi.ai/docs/guide/context-caching.md) (checked December 22, 2026)
 - [Kimi K3.1 Pro API pricing](https://www.kimi.ai/resources/kimi-k3-1-pro-pricing) (checked October 25, 2026)
-- [MiniMax pricing](https://platform.minimax.io/docs/pricing/overview) (checked November 16, 2026)
-- [Xiaomi MiMo pay-as-you-go pricing](https://mimo.mi.com/docs/en-US/price/pay-as-you-go) (checked November 16, 2026)
+- [MiniMax pricing](https://platform.minimax.io/docs/pricing/overview) (checked December 22, 2026)
+- [Xiaomi MiMo pay-as-you-go pricing](https://mimo.mi.com/docs/en-US/price/pay-as-you-go) (checked December 22, 2026)
 - [Alibaba Cloud Model Studio pricing](https://www.alibabacloud.com/help/en/model-studio/model-pricing) and [context cache](https://www.alibabacloud.com/help/en/model-studio/context-cache) (checked November 16, 2026)
 - [QwenCloud Qwen3.8 2.4T A95B model page](https://www.qwencloud.com/models/qwen3.8-2.4t-a95b) (its cached-input rate, checked November 16, 2026)
 - [QwenCloud Qwen4-Max model page](https://www.qwencloud.com/models/qwen4-max) and [Model Studio new models](https://www.alibabacloud.com/help/en/model-studio/newly-released-models) (checked November 16, 2026)
-- [StepFun pricing](https://platform.stepfun.ai/docs/en/guides/pricing/details) (checked November 16, 2026)
-- [Tencent Cloud TokenHub model pricing](https://www.tencentcloud.com/document/product/1300/78937) (checked November 16, 2026)
+- [QwenCloud Qwen4 35B A3B model page](https://www.qwencloud.com/models/qwen4-35b-a3b) (checked December 22, 2026)
+- [StepFun pricing](https://platform.stepfun.ai/docs/en/guides/pricing/details) (checked December 22, 2026)
+- [Tencent Cloud TokenHub model pricing](https://www.tencentcloud.com/document/product/1300/78937) (checked December 22, 2026)
 - [Reflection beta pricing](https://reflection.ai/legal/beta-pricing-information) and [models](https://developers.reflection.ai/models) (checked November 16, 2026)
-- [xAI pricing](https://docs.x.ai/developers/pricing) and [May 15 retirement](https://docs.x.ai/developers/migration/may-15-retirement) (checked November 16, 2026)
+- [xAI pricing](https://docs.x.ai/developers/pricing) and [May 15 retirement](https://docs.x.ai/developers/migration/may-15-retirement) (pricing checked December 22, 2026)
 
 All dollar amounts below are USD per million tokens. A dash means that the
 provider does not publish a first-party API token price for that model slug.
@@ -85,16 +98,17 @@ provider does not publish a first-party API token price for that model slug.
 | Claude Fable 5.2, Mythos 5.2 | $8.00 | $0.20 | $10.00 / $16.00 | $40.00 |
 | Claude Fable 5.1, Mythos 5.1 | $10.00 | $0.25 | $12.50 / $20.00 | $50.00 |
 | Claude Fable 5, Mythos 5 | $10.00 | $1.00 | $12.50 / $20.00 | $50.00 |
-| Claude Opus 5.5 | $4.00 | $0.20 | $5.00 / $8.00 | $20.00 |
+| Claude Opus 5.6, 5.5 | $4.00 | $0.20 | $5.00 / $8.00 | $20.00 |
 | Claude Opus 5, 4.8, 4.7, 4.6, 4.5 | $5.00 | $0.50 | $6.25 / $10.00 | $25.00 |
 | Claude Opus 4.1, 4 | $15.00 | $1.50 | $18.75 / $30.00 | $75.00 |
-| Claude Sonnet 5.5 | $2.00 | $0.10 | $2.50 / $4.00 | $10.00 |
+| Claude Sonnet 5.6, 5.5 | $2.00 | $0.10 | $2.50 / $4.00 | $10.00 |
 | Claude Sonnet 5 | $2.00 | $0.20 | $2.50 / $4.00 | $10.00 |
 | Claude Sonnet 4.6, 4.5, 4 | $3.00 | $0.30 | $3.75 / $6.00 | $15.00 |
 | Claude Haiku 5.5 | $0.10 | $0.01 | $0.125 / $0.20 | $0.50 |
 | Claude Haiku 4.5 | $1.00 | $0.10 | $1.25 / $2.00 | $5.00 |
 | Claude Haiku 3.5 | $0.80 | $0.08 | $1.00 / $1.60 | $4.00 |
 | Claude Opus 3, Sonnet 3.7, 3.5, 3, Haiku 3 | — | — | — | — |
+| GPT-6.2 Cyber | $40.00 | $2.00 | $50.00 | $200.00 |
 | GPT-6 Cyber | $20.00 | $2.00 | $25.00 | $100.00 |
 | GPT-6.3 Astra | $8.00 | $0.40 | $10.00 | $40.00 |
 | GPT-6.2 Astra | $8.00 | $0.40 | $10.00 | $40.00 |
@@ -104,7 +118,7 @@ provider does not publish a first-party API token price for that model slug.
 | GPT-6.1 Sol | $2.00 | $0.10 | $2.50 | $10.00 |
 | GPT-6.1 Terra | $1.00 | $0.05 | $1.25 | $5.00 |
 | GPT-6 Luna | $0.10 | $0.01 | $0.125 | $0.50 |
-| GPT-5.6 Sol, GPT-5.6, Daybreak Blue | $4.00 | $0.40 | $5.00 | $20.00 |
+| GPT-5.6 Sol, GPT-5.6, Daybreak Blue | $5.00 | $0.50 | $6.25 | $30.00 |
 | GPT-5.6 Terra | $2.00 | $0.20 | $2.50 | $12.00 |
 | GPT-5.6 Luna | $0.20 | $0.02 | $0.25 | $1.20 |
 | GPT-5.6 Cyber, Daybreak Red | $12.50 | $1.25 | $15.625 | $75.00 |
@@ -119,7 +133,7 @@ provider does not publish a first-party API token price for that model slug.
 | codex-auto-review, GPT-5.3-Codex-Spark, GPT-5-Codex-mini, GPT-5.4-cyber | — | — | — | — |
 | Gemini 4 Argon, Gemini 4 Carbon | $4.00 | $0.20 | $4.00-equiv | $20.00 |
 | Gemini 4 Neon | $3.00 | $0.15 | $3.00-equiv | $15.00 |
-| Gemini 4 Hydrogen | $1.50 | $0.075 | $1.50-equiv | $7.50 |
+| Gemini Helium, Gemini 4 Hydrogen | $1.50 | $0.075 | $1.50-equiv | $7.50 |
 | Gemini 3.5 Flash | $1.50 | $0.15 | $1.50-equiv | $9.00 |
 | Gemini 3.5 Flash-Lite | $0.30 | $0.03 | $0.30-equiv | $2.50 |
 | Gemini 3.8 Flash, 3.7 Flash, 3.6 Flash | $0.75 | $0.075 | $0.75-equiv | $3.75 |
@@ -130,7 +144,7 @@ provider does not publish a first-party API token price for that model slug.
 | Gemini 2.5 Flash | $0.30 | $0.03 | $0.30-equiv | $2.50 |
 | Gemini 2.5 Flash-Lite | $0.10 | $0.01 | $0.10-equiv | $0.40 |
 | Gemini image, TTS, live, transcribe, native-audio, computer-use variants | — | — | — | — |
-| GLM-5.3, GLM-5.2, GLM-5.1 | $1.40 | $0.26 | no additional fee | $4.40 |
+| GLM-5.4, GLM-5.3, GLM-5.2, GLM-5.1 | $1.40 | $0.26 | no additional fee | $4.40 |
 | GLM-5.3-FlashX, GLM-5.3-FlashX-Legal | $0.37 | $0.075 | no additional fee | $1.25 |
 | GLM-5.3-Flash | $0.15 | $0.03 | no additional fee | $0.50 |
 | GLM-5 | $1.00 | $0.20 | no additional fee | $3.20 |
@@ -145,19 +159,26 @@ provider does not publish a first-party API token price for that model slug.
 | Muse Wonder 1.0 | $4.00 | $0.20 | no additional fee | $20.00 |
 | Muse Spark 1.3, 1.2, 1.1 | $1.25 | $0.15 | no additional fee | $4.25 |
 | Muse Spark 1.3 Contributor, 1.2 Contributor | $0.10 | $0.002 | no additional fee | $0.20 |
+| Muse Ember 1.1 | $0.07 | $0.002 | no additional fee | $0.35 |
 | Muse Ember 1.0 | $0.10 | $0.004 | no additional fee | $0.50 |
 | Muse Wonder Full, Muse Glimmer, Muse Image, Muse Voice | — | — | — | — |
 | DeepSeek Flash (`deepseek-flash`, `deepseek-v4-flash`) | $0.30 | $0.006 | no additional fee | $1.20 |
 | DeepSeek V4 Pro | $1.32 | $0.044 | no additional fee | $3.96 |
 | Kimi K2.7 Code, Kimi K2.6 | $0.95 | $0.19 / $0.16 | no additional fee | $4.00 |
 | Kimi K2.7 Code HighSpeed | $1.90 | $0.38 | no additional fee | $8.00 |
+| Kimi K3 | $3.00 | $0.30 | $3.00 / $6.00 | $15.00 |
 | Kimi K3.1 Pro | $2.00 | $0.20 | $2.00 / $4.00 | $10.00 |
+| Kimi K3.1 Pro HighSpeed | $4.00 | $0.20 | $4.00 / $8.00 | $20.00 |
+| Kimi K3.2 Flash | $0.30 | $0.006 | $0.30 / $0.60 | $1.20 |
+| MiniMax-M4 | $0.80 | $0.05 | no additional fee | $3.10 |
+| MiniMax-M4-Highspeed | $1.60 | $0.10 | no additional fee | $6.20 |
 | MiniMax-M3 | $0.30 | $0.06 | no additional fee | $1.20 |
 | MiniMax-M3.1-Flash | $0.15 | $0.015 | no additional fee | $0.60 |
 | MiMo-V2.6-Pro | $0.435 | $0.0036 | free | $0.87 |
 | MiMo-V2.6-Flash | $0.14 | $0.0028 | free | $0.28 |
 | MiMo-V2.6-Pro-UltraSpeed | $4.35 | $0.036 | free | $8.70 |
 | Qwen4-Max | $1.50 | $0.075 | $1.875 / $3.00 | $4.50 |
+| Qwen4 35B A3B | $0.06 | $0.003 | $0.075 / $0.12 | $0.36 |
 | Qwen3.8 2.4T A95B | $2.00 | $0.25 | $2.50 | $6.00 |
 | Qwen3.8 27B | $0.50 | $0.10 | $0.625 | $3.00 |
 | Qwen3.5 397B A17B | $0.60 | no cache | no cache | $3.60 |
@@ -166,7 +187,7 @@ provider does not publish a first-party API token price for that model slug.
 | Qwen3.6 27B | $0.60 | no cache | no cache | $3.60 |
 | Qwen3.5 35B A3B | $0.25 | no cache | no cache | $2.00 |
 | Qwen3.5 27B | $0.30 | no cache | no cache | $2.40 |
-| Step 5 Preview | $1.00 | $0.10 | no additional fee | $2.70 |
+| Step 5, Step 5 Preview | $1.00 | $0.10 | no additional fee | $2.70 |
 | Step 3.7 Flash | $0.20 | $0.04 | no additional fee | $1.15 |
 | Step 3.5 Flash | $0.10 | $0.02 | no additional fee | $0.30 |
 | Hy4, Hy4 preview | $0.834 | $0.042 | no additional fee | $2.501 |
@@ -177,23 +198,27 @@ provider does not publish a first-party API token price for that model slug.
 | Grok 4.3, Grok 4.20 (`0309` reasoning, non-reasoning, multi-agent) | $1.25 | $0.20 | no additional fee | $2.50 |
 | Grok Build 0.1 | $1.00 | $0.20 | no additional fee | $2.00 |
 | Beam 1.0 | free | free | free | free |
-| `deepseek-chat`, `deepseek-reasoner`, Kimi K2.5, Kimi K3 and K3.1, MiniMax M2.x, MiMo V2.5, Qwen3.8-Flash, Qwen3.8-Flash-Next, `qwen4-max-preview`, `hy3-preview`, `grok-code-fast-1` | — | — | — | — |
+| `deepseek-chat`, `deepseek-reasoner`, Kimi K2.5, Kimi K3.1, MiniMax M2.x, MiMo V2.5, Qwen3.8-Flash, Qwen3.8-Flash-Next, `hy3-preview`, `grok-code-fast-1` | — | — | — | — |
 | Ling 3.1 Flash, Muse Spark Open, Nemotron 3.5 Super VL, Nemotron 3 Ultra, Inkling, K2 Horizon | — | — | — | — |
 
-The two cache-write figures for Claude, Kimi K3.1 Pro, and Qwen4-Max are the
-5-minute and 1-hour rates. Kimi K3.1 Pro uses flat rates across its full context window.
+The two cache-write figures for Claude, the Kimi K3 models, and the Qwen4 models
+are the 5-minute and 1-hour rates. The Kimi K3 models use flat rates across
+their full context window.
 OpenAI cache writes before GPT-5.6 have no additional fee. The GPT-5.6, GPT-6,
 GPT-6.1, GPT-6.2, and GPT-6.3 models above bill cache writes at 1.25 times the
 uncached-input rate, which OpenAI lists as the 30-minute cache write. OpenAI
-also lists a 12-hour cache write at $20.00 for GPT-6.3 Astra and GPT-6.2 Astra
-and $5.00 for GPT-6.2 Sol. Codex does not report the retention period, so
+also lists a 12-hour cache write at twice that price for most of them, such as
+$20.00 for GPT-6.3 Astra and GPT-6.2 Astra, $5.00 for GPT-6.2 Sol, $100.00 for
+GPT-6.2 Cyber, and $12.50 for GPT-5.6 Sol. Codex does not report the retention period, so
 Decant estimates every write at the 30-minute rate. For Gemini models with explicit
 caching, Google bills cache storage by the token-hour. Decant approximates
 that charge at the input rate for typical session-length holds. Gemini 4 Neon
-uses implicit caching. If an imported record reports Neon tokens separately as
-cache writes, Decant values them at the input rate with no storage surcharge.
-The `low`, `medium`, `high`, and `xhigh` Neon IDs use the same standard API
-rates.
+and Gemini Helium use implicit caching. If an imported record reports their
+tokens separately as cache writes, Decant values them at the input rate with no
+storage surcharge. The `low`, `medium`, `high`, and `xhigh` Neon and Helium IDs
+use the same standard API rates. From January 12, 2027, Google will bill cache
+writes on all Gemini 4 models at 1.25 times the input rate. Decant does not
+apply that yet.
 
 Z.ai and Meta charge no separate cache-write fee, so Decant bills cache writes
 for GLM and Muse models at the input rate. Z.ai lists cached-input storage as
@@ -215,6 +240,9 @@ MiMo, Qwen, StepFun, Hy, Grok, and Beam IDs, so `moonshotai/kimi-k2.6`,
 `qwen3.8:27b` stays unpriced. Meta lists Muse Ember 1.0's rate above for
 prompts up to 200,000 tokens and three times it for longer prompts. Decant
 applies the shorter-prompt rate only, so estimates for longer requests are low.
+Muse Ember 1.1 has one rate at any length. Meta removed the Contributor variants
+of Muse Spark from pay-as-you-go on December 16, 2026, so Decant keeps their last
+published rate.
 
 DeepSeek charges the rates above during peak hours, 01:00 to 04:00 and 06:00
 to 10:00 UTC on weekdays, and half those rates at all other times. Decant
@@ -222,7 +250,7 @@ prices every DeepSeek request at the peak rate, so its estimates are an upper
 bound. DeepSeek now serves `deepseek-v4-flash` and
 `deepseek-v4-flash-vision-exp` as `deepseek-flash` at the Flash rate.
 OpenRouter names the same models by the version DeepSeek serves, so
-`deepseek-v4.1-flash-1017` and `deepseek-v4.1-flash` bill at the Flash rate
+`deepseek-v4.1-flash-1214`, `deepseek-v4.1-flash-1017`, and `deepseek-v4.1-flash` bill at the Flash rate
 and `deepseek-v4-pro-0813` at the V4 Pro rate. `deepseek-chat` and
 `deepseek-reasoner` were scheduled for discontinuation on July 24, 2026 and no
 longer appear on the pricing page, so they stay unpriced. DeepSeek's
@@ -235,10 +263,11 @@ its list price, and Decant uses the discounted rates it actually charges.
 Prompts above 512,000 tokens bill at twice those rates, and the Priority
 service tier at 1.5 times. Decant applies neither modifier, so estimates for
 those requests are low. MiniMax lists no cache-write fee for
-MiniMax-M3.1-Flash. Moonshot's Kimi K2 models do not support cache writes,
-and Moonshot retires all K2 models by the end of December 2026. Kimi K3 and
-K3.1 are not open-weight and are not yet priced. Kimi K3.1 Pro has its own
-published rates and is priced above.
+MiniMax-M3.1-Flash or MiniMax-M4. MiniMax-M4's US-hosted endpoint costs 1.5
+times the rates above, and Decant does not apply that. Moonshot's Kimi K2 models do not support cache writes,
+and Moonshot retires all K2 models by the end of December 2026. Moonshot
+publishes a Kimi K3.2 Flash rate but still offers the model only through sales.
+It lists no plain `kimi-k3.1` model, so that ID stays unpriced.
 
 Xiaomi lists MiMo cache writes as free for a limited time with no end date, so
 Decant bills them at zero. Alibaba prices Qwen at the international
@@ -250,14 +279,14 @@ the hosted `qwen3.8-flash` built on it is a commercial model, so neither is
 priced. Qwen4-Max, released November 16, 2026, is the first Qwen flagship
 without open weights. Decant prices it because it is Alibaba's current
 flagship. Its implicit and explicit cache reads both bill at $0.075, and
-explicit cache writes bill by TTL. Its preview, `qwen4-max-preview`, was
-offered only through Alibaba's Token Plan with no per-token rate, so it stays
-unpriced. Alibaba has said smaller open-weight Qwen4 models will follow but
-has not named or priced them.
+explicit cache writes bill by TTL. Alibaba retired its preview on November 25,
+2026 and bills `qwen4-max-preview` requests as Qwen4-Max, so Decant does too.
+Qwen4 35B A3B, the open-weight Qwen4 model released in December 2026, uses the
+same cache-price ratios.
 
 Tencent lists the Hy4 and Hy4 flash rates above as list prices and charges
-half of them for usage through December 31, 2026 for Hy4 and through
-November 30, 2026 for Hy4 flash, both on Beijing time. Decant prices them at
+half of the Hy4 rate for usage through December 31, 2026, Beijing time. A
+matching Hy4 flash promotion ended on November 30, 2026. Decant prices both at
 list rate, so estimates for usage during those promotions are twice what
 Tencent bills. StepFun's cache-miss input price includes writing to the cache.
 
@@ -265,7 +294,8 @@ xAI bills every token in a request at twice the rates above once the prompt
 reaches 200,000 tokens, and charges 1.1 times for its US regional endpoint.
 Decant applies neither modifier. xAI retired `grok-code-fast-1` on May 15,
 2026 and now routes its requests to Grok Build 0.1 without saying what they
-bill, so that ID and its aliases stay unpriced.
+bill, so that ID and its aliases stay unpriced. xAI no longer lists Grok Build
+0.1, so Decant keeps its last published rate.
 
 Reflection's Beam API is free during its beta, subject to daily limits, so Decant prices `Beam-1.0-501B-A23B` at zero. The preview ID
 `Beam-501B-A23B` is not documented as an alias and stays unpriced.
@@ -284,30 +314,37 @@ on September 1, 2026, so the previously announced increase did not take
 effect. Claude Sonnet 5.5 launched on September 28, 2026 at the same rates as
 Sonnet 5. Anthropic halved its cache-read rate to $0.10 starting October 7,
 2026, per the Claude Haiku 5.5 announcement; the pricing page's model table
-still listed $0.20 when checked that day. Claude Opus 5.5 has a lower input,
+still listed $0.20 when checked that day. Claude Opus 5.6 and Sonnet 5.6
+launched on December 21, 2026 at the same rates as Opus 5.5 and Sonnet 5.5.
+Claude Opus 5.5 has a lower input,
 output, and cache-read rate than Opus 5. Claude Haiku 5.5 launched on October
 7, 2026 with prompt-length pricing: the rates above apply to prompts up to
 100,000 tokens, and every rate is five times higher for longer prompts. Claude Fable 5.1 and Mythos 5.1 keep
 Fable 5's input, cache-write, and output rates but reduce cache reads from
 $1.00 to $0.25. Claude Fable 5.2 and Mythos 5.2 launched on November 9, 2026
 at rates 20% below Fable 5.1, with the same 0.025x cache-read multiplier.
-OpenAI describes the
-current GPT-5.6 Sol rate as promotional through November 30, 2026. GPT-6 Cyber
-and GPT-5.5 Cyber Preview are available only through OpenAI's Daybreak trusted
+OpenAI's
+promotional GPT-5.6 Sol rate of $4.00 input and $20.00 output has ended. Decant
+reprices stored usage at the current rate, so estimates for usage during the
+promotion are higher than OpenAI billed. GPT-6.2 Cyber, GPT-6 Cyber, and GPT-5.5
+Cyber Preview are available only through OpenAI's Daybreak trusted
 access program. GPT-5.5 Cyber Preview lists no cache-write fee and has its own
 rate, so Decant no longer bills it at GPT-5.5's rate.
-Google prices Gemini 4 Argon and Gemini 4 Carbon at $2.00 input, $0.10 cached,
+Google priced Gemini 4 Argon and Gemini 4 Carbon at $2.00 input, $0.10 cached,
 and $10.00 output through November 30, 2026. The rate above applies from
 December 1, 2026, and Decant reprices stored Argon and Carbon usage at it on
-the next sync, as it does for every rate change. Gemini 4 Hydrogen launched on
-November 12, 2026 with no promotion. The Gemini 4 models support implicit
-caching only.
+the next sync, as it does for every rate change. Since December 15, 2026, Google
+routes Argon requests to Carbon at Carbon's rates. Gemini 4 Hydrogen launched on
+November 12, 2026 with no promotion, and Gemini Helium launched on December 18,
+2026 at the same rates. The Gemini 4 models and Helium support implicit caching
+only.
 Google's Gemini 3.8 Flash, 3.7 Flash, and 3.6 Flash listed above carry a promotional rate
 through December 31, 2026; they rise to $1.50 input / $0.15 cached / $7.50
 output on January 1, 2027. Google deprecated Gemini 3.7 Flash and Gemini 3.5
 Flash on October 8, 2026 and routes their requests to Gemini 3.8 Flash and
 3.6 Flash. It does not say what routed requests bill, so Decant keeps each
-model's last published rate. Google no longer lists the Gemini 2.0 line or Gemini 3
+model's last published rate. The same applies to Gemini 2.5 Pro and Gemini 2.5
+Flash, which Google no longer lists. Google also no longer lists the Gemini 2.0 line or Gemini 3
 Pro Preview on the pricing page, and Gemini versions without a published rate stay unpriced
 rather than inheriting a neighbor's rate.
 
@@ -315,9 +352,10 @@ Claude 3 model IDs such as `claude-3-5-haiku-20241022` place the tier after
 the version, so Decant recognizes that form as well as tier-first IDs like
 `claude-haiku-4-5`. Anthropic's pricing page no longer lists the fully retired
 Claude Opus 3, Sonnet 3.7, Sonnet 3.5, Sonnet 3, or Haiku 3, so Decant leaves
-them unpriced instead of assigning a current tier's rate. Haiku 3.5, Opus 4.1,
-Opus 4, and Sonnet 4 are retired on the Claude API but remain listed because
-partner clouds still serve them.
+them unpriced instead of assigning a current tier's rate. Opus 4.1, Opus 4,
+Sonnet 4.5, and Sonnet 4 are retired on the Claude API but remain listed because
+partner clouds still serve them. Haiku 3.5 is no longer listed, so Decant keeps
+its last published rate.
 
 `codex-auto-review` is a hidden routing slug, not a public billable model ID.
 OpenAI does not document which underlying model or rate applies. Decant leaves
@@ -337,8 +375,9 @@ request-level modifiers where the source records what they need:
 - **Fast mode.** A Claude request whose usage reports `speed: "fast"` is billed
   at twice the standard rate for every token category, cache reads and writes
   included, on Claude Fable 5.2 and Mythos 5.2 ($16.00 input / $80.00 output),
-  Opus 5.5 ($8.00 / $40.00), Opus 5, and Opus 4.8 ($10.00 / $50.00). Opus 4.6
-  bills fast requests at standard rates.
+  Opus 5.6 and Opus 5.5 ($8.00 / $40.00), Opus 5, and Opus 4.8 ($10.00 /
+  $50.00). Anthropic no longer lists fast mode for Opus 4.8, so Decant keeps its
+  last published rate. Opus 4.6 bills fast requests at standard rates.
 - **Claude Haiku 5.5 long prompts.** A request whose prompt (uncached input
   plus cache reads and cache writes) exceeds 100,000 tokens is billed at five
   times every rate above.

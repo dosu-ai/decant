@@ -111,6 +111,7 @@ describe("estimateCost", () => {
   test("current claude version-specific prices are represented", () => {
     const pricing = defaultPricing();
     const u = usage1m();
+    expect(estimateCost("claude-opus-5-6", u, pricing)).toBeCloseTo(24.0, 6);
     expect(estimateCost("claude-opus-5-5", u, pricing)).toBeCloseTo(24.0, 6);
     expect(estimateCost("claude-opus-5", u, pricing)).toBeCloseTo(30.0, 6);
     expect(estimateCost("claude-opus-4-1", u, pricing)).toBeCloseTo(90.0, 6);
@@ -124,10 +125,10 @@ describe("estimateCost", () => {
   test("gpt family is priced", () => {
     const pricing = defaultPricing();
     const u = usage1m();
-    expect(estimateCost("gpt-5.6-sol", u, pricing)).toBeCloseTo(24.0, 6);
-    expect(estimateCost("gpt-5.6", u, pricing)).toBeCloseTo(24.0, 6);
-    expect(estimateCost("openai/gpt-5.6", u, pricing)).toBeCloseTo(24.0, 6);
-    expect(estimateCost("gpt-daybreak-blue-latest", u, pricing)).toBeCloseTo(24.0, 6);
+    expect(estimateCost("gpt-5.6-sol", u, pricing)).toBeCloseTo(35.0, 6);
+    expect(estimateCost("gpt-5.6", u, pricing)).toBeCloseTo(35.0, 6);
+    expect(estimateCost("openai/gpt-5.6", u, pricing)).toBeCloseTo(35.0, 6);
+    expect(estimateCost("gpt-daybreak-blue-latest", u, pricing)).toBeCloseTo(35.0, 6);
     expect(estimateCost("gpt-5.6-terra", u, pricing)).toBeCloseTo(14.0, 6);
     expect(estimateCost("gpt-5.6-luna", u, pricing)).toBeCloseTo(1.4, 6);
     expect(estimateCost("gpt-5.6-cyber", u, pricing)).toBeCloseTo(87.5, 6);
@@ -148,6 +149,13 @@ describe("estimateCost", () => {
   test("Cyber trusted-access models use their own rates, not the base model's", () => {
     const pricing = defaultPricing();
     const usage = { ...usage1m(), cacheRead: 1_000_000, cacheCreation: 1_000_000 };
+    expect(estimateCostParts("gpt-6.2-cyber", usage, pricing)).toEqual({
+      input: 40,
+      output: 200,
+      cacheRead: 2,
+      cacheCreation: 50,
+    });
+    expect(isPriceable("gpt-6.2-cyber-preview")).toBe(false);
     expect(estimateCostParts("gpt-6-cyber", usage, pricing)).toEqual({
       input: 20,
       output: 100,
@@ -221,7 +229,7 @@ describe("estimateCost", () => {
     }
   });
 
-  test("Opus 5.5 uses its reduced cache-read rate and both cache-write TTLs", () => {
+  test("Opus 5.6 and 5.5 use their reduced cache-read rate and both cache-write TTLs", () => {
     const pricing = defaultPricing();
     const usage = {
       ...usage1m(),
@@ -230,6 +238,12 @@ describe("estimateCost", () => {
       cacheCreation1h: 1_000_000,
     };
     for (const model of [
+      "claude-opus-5-6",
+      "claude-opus-5.6",
+      "claude-opus-5-6[1m]",
+      "claude-opus-5-6@20261221",
+      "claude-opus-5-6-20261221",
+      "global.anthropic.claude-opus-5-6",
       "claude-opus-5-5",
       "claude-opus-5.5",
       "claude-opus-5-5[1m]",
@@ -248,7 +262,7 @@ describe("estimateCost", () => {
     expect(estimateCost("claude-opus-5", usage, pricing)).toBeCloseTo(53.5, 6);
   });
 
-  test("Sonnet 5.5 uses its published input, reduced cache-read, and output rates", () => {
+  test("Sonnet 5.6 and 5.5 use their published input, reduced cache-read, and output rates", () => {
     const pricing = defaultPricing();
     const usage = {
       ...usage1m(),
@@ -264,6 +278,12 @@ describe("estimateCost", () => {
       cacheWrite1hPerMtok: 4,
     });
     for (const model of [
+      "claude-sonnet-5-6",
+      "claude-sonnet-5.6",
+      "claude-sonnet-5-6[1m]",
+      "claude-sonnet-5-6@20261221",
+      "claude-sonnet-5-6-20261221",
+      "global.anthropic.claude-sonnet-5-6",
       "claude-sonnet-5-5",
       "claude-sonnet-5.5",
       "claude-sonnet-5-5[1m]",
@@ -348,6 +368,9 @@ describe("estimateCost", () => {
     const small = { ...usage1m(), input: 40_000, cacheRead: 40_000, cacheCreation: 20_000 };
     const large = { ...small, cacheCreation: 20_001 };
     for (const model of [
+      "claude-opus-5-6",
+      "claude-opus-5.6",
+      "claude-opus-5-6[1m]",
       "claude-opus-5-5",
       "claude-opus-5-5[1m]",
       "claude-opus-5",
@@ -369,6 +392,7 @@ describe("estimateCost", () => {
       "claude-fable-5-1",
       "claude-fable-5-20",
       "claude-sonnet-5-5",
+      "claude-sonnet-5-6",
       "gpt-6-sol",
     ]) {
       expect(requestPriceTier(model, small, "fast")).toBe("standard");
@@ -440,11 +464,11 @@ describe("estimateCost", () => {
   test("gpt-5.6 uses the published input, cache, and output rates", () => {
     const pricing = defaultPricing();
     expect(pricing.get("gpt-5.6-sol")).toEqual({
-      inputPerMtok: 4,
-      outputPerMtok: 20,
-      cacheReadPerMtok: 0.4,
-      cacheWritePerMtok: 5,
-      cacheWrite1hPerMtok: 5,
+      inputPerMtok: 5,
+      outputPerMtok: 30,
+      cacheReadPerMtok: 0.5,
+      cacheWritePerMtok: 6.25,
+      cacheWrite1hPerMtok: 6.25,
     });
     expect(pricing.get("gpt-5.6-terra")).toEqual({
       inputPerMtok: 2,
@@ -768,9 +792,43 @@ describe("isPriceable", () => {
       expect(isPriceable(model)).toBe(false);
     }
   });
+
+  test("prices Gemini Helium and its reasoning-level IDs at the standard API rate", () => {
+    const pricing = defaultPricing();
+    const usage = {
+      ...emptyUsage(),
+      input: 1_000_000,
+      output: 1_000_000,
+      cacheRead: 1_000_000,
+      cacheCreation: 1_000_000,
+    };
+    for (const model of [
+      "gemini-helium",
+      "models/gemini-helium",
+      "gemini-helium-latest",
+      "gemini-helium-20261218",
+      "gemini-helium-low",
+      "gemini-helium-medium",
+      "gemini-helium-high",
+      "gemini-helium-xhigh",
+      "google/gemini-helium:floor",
+      "gemini-helium[1m]",
+    ]) {
+      expect(isPriceable(model)).toBe(true);
+      expect(estimateCostParts(model, usage, pricing)).toEqual({
+        input: 1.5,
+        output: 7.5,
+        cacheRead: 0.075,
+        cacheCreation: 1.5,
+      });
+    }
+    for (const model of ["gemini-helium-lite", "gemini-helium-live", "gemini-helium-image"]) {
+      expect(isPriceable(model)).toBe(false);
+    }
+  });
 });
 
-describe("Kimi K3.1 Pro pricing", () => {
+describe("Kimi K3 pricing", () => {
   test("prices input, output, cache reads, and both cache-write TTLs separately", () => {
     const usage = {
       ...usage1m(),
@@ -786,6 +844,23 @@ describe("Kimi K3.1 Pro pricing", () => {
       cacheCreation: 6,
     });
     expect(estimateCost("kimi-k3.1-pro", usage, pricing)).toBeCloseTo(18.2, 6);
+    expect(estimateCostParts("kimi-k3", usage, pricing)).toEqual({
+      input: 3,
+      output: 15,
+      cacheRead: 0.3,
+      cacheCreation: 9,
+    });
+    expect(estimateCostParts("moonshotai/kimi-k3.1-pro-highspeed", usage, pricing)).toEqual({
+      input: 4,
+      output: 20,
+      cacheRead: 0.2,
+      cacheCreation: 12,
+    });
+    const flash = estimateCostParts("kimi-k3.2-flash", usage, pricing);
+    expect(flash.input).toBeCloseTo(0.3, 9);
+    expect(flash.output).toBeCloseTo(1.2, 9);
+    expect(flash.cacheRead).toBeCloseTo(0.006, 9);
+    expect(flash.cacheCreation).toBeCloseTo(0.9, 9);
   });
 
   test("recognizes provider prefixes and hosted routing variants", () => {
@@ -807,10 +882,9 @@ describe("Kimi K3.1 Pro pricing", () => {
 
   test("leaves other Kimi models and local builds unpriced", () => {
     for (const model of [
-      "kimi-k3",
       "kimi-k3.1",
-      "kimi-k3.1-pro-highspeed",
-      "moonshotai/kimi-k3.1-pro-highspeed",
+      "kimi-k3.2",
+      "kimi-k3-highspeed",
       "kimi-k3.1-pro-preview",
       "kimi-k3.10-pro",
       "kimi-k3.1-pro:q4_K_M",
@@ -828,6 +902,7 @@ describe("Z.ai GLM and Meta Muse pricing", () => {
   test("prices every published model at its first-party rate", () => {
     const pricing = defaultPricing();
     const cases: Array<[string, number]> = [
+      ["glm-5.4", 5.8],
       ["glm-5.3", 5.8],
       ["glm-5.2", 5.8],
       ["glm-5.1", 5.8],
@@ -850,6 +925,7 @@ describe("Z.ai GLM and Meta Muse pricing", () => {
       ["muse-spark-1.3-contributor", 0.3],
       ["muse-spark-1.2-contributor", 0.3],
       ["muse-ember-1.0", 0.6],
+      ["muse-ember-1.1", 0.42],
     ];
     for (const [model, expected] of cases) {
       expect(isPriceable(model)).toBe(true);
@@ -971,6 +1047,8 @@ describe("open-weight lab pricing", () => {
       ["kimi-k2.7-code", 4.95, 0.19, 0.95],
       ["kimi-k2.7-code-highspeed", 9.9, 0.38, 1.9],
       ["kimi-k2.6", 4.95, 0.16, 0.95],
+      ["minimax-m4", 3.9, 0.05, 0.8],
+      ["minimax-m4-highspeed", 7.8, 0.1, 1.6],
       ["minimax-m3", 1.5, 0.06, 0.3],
       // Xiaomi lists MiMo cache writes as free for a limited time.
       ["mimo-v2.6-pro", 1.305, 0.0036, 0],
@@ -983,6 +1061,7 @@ describe("open-weight lab pricing", () => {
       ["qwen3.5-397b-a17b", 4.2, 0.6, 0.6],
       ["qwen3.5-122b-a10b", 3.6, 0.4, 0.4],
       ["qwen3.6-35b-a3b", 2.625, 0.375, 0.375],
+      ["step-5", 3.7, 0.1, 1.0],
       ["step-5-preview", 3.7, 0.1, 1.0],
       ["hy3", 0.66, 0.033, 0.132],
       ["minimax-m3.1-flash", 0.75, 0.015, 0.15],
@@ -1011,7 +1090,7 @@ describe("open-weight lab pricing", () => {
     }
   });
 
-  test("prices Qwen4-Max cache reads and both explicit cache-write TTLs", () => {
+  test("prices Qwen4 cache reads and both explicit cache-write TTLs", () => {
     const usage = {
       ...usage1m(),
       cacheRead: 1_000_000,
@@ -1024,6 +1103,11 @@ describe("open-weight lab pricing", () => {
       cacheRead: 0.075,
       cacheCreation: 4.875,
     });
+    const open = estimateCostParts("qwen/qwen4-35b-a3b", usage, defaultPricing());
+    expect(open.input).toBeCloseTo(0.06, 9);
+    expect(open.output).toBeCloseTo(0.36, 9);
+    expect(open.cacheRead).toBeCloseTo(0.003, 9);
+    expect(open.cacheCreation).toBeCloseTo(0.195, 9);
   });
 
   test("prices Reflection's free beta at zero while keeping it priceable", () => {
@@ -1038,6 +1122,7 @@ describe("open-weight lab pricing", () => {
       // OpenRouter names DeepSeek models by the version behind the API ID.
       ["deepseek/deepseek-v4-pro-0813", 5.28],
       ["deepseek/deepseek-v4.1-flash-1017", 1.5],
+      ["deepseek/deepseek-v4.1-flash-1214", 1.5],
       ["deepseek/deepseek-v4.1-flash", 1.5],
       ["deepseek-v4-pro[1m]", 5.28],
       ["deepseek-v4-pro:cloud", 5.28],
@@ -1054,6 +1139,7 @@ describe("open-weight lab pricing", () => {
       ["tencent/hy4", 3.335],
       ["Qwen4-Max", 6.0],
       ["qwen/qwen4-max:nitro", 6.0],
+      ["qwen4-max-preview", 6.0],
       ["minimax/minimax-m3.1-flash", 0.75],
       ["stepfun/step-3.5-flash-2603", 0.4],
       ["x-ai/grok-4.7", 8.0],
@@ -1079,12 +1165,13 @@ describe("open-weight lab pricing", () => {
       "mimo-v2.5-pro",
       "hy3-preview",
       "hunyuan-hy3",
-      "step-5",
+      "step-5-flash",
+      "minimax-m4-flash",
+      "qwen4:35b-a3b",
       "beam-501b-a23b",
       "grok-code-fast-1",
       "x-ai/grok-code-fast-1-0825",
       "grok-4.7-fast",
-      "qwen4-max-preview",
       "muse-ember",
       "kimi-k3.1",
       "qwen3.8-flash",

@@ -901,11 +901,12 @@ export function sync(
               prior != null &&
               prior.size === stats.size &&
               prior.mtime === mtimeSecs(stats) &&
-              prior.ingest_revision === INGEST_PIPELINE_REVISION;
+              prior.ingest_revision === INGEST_PIPELINE_REVISION &&
+              (!isNoRecordsHash(prior.hash) || prior.hash === noRecordsHash(statsBig));
             if (
               transcriptUnchanged &&
               file.tool === "claude_code" &&
-              prior.hash !== NO_RECORDS_HASH
+              !isNoRecordsHash(prior.hash)
             ) {
               changedSidecar = changedClaudeSidecar(db, file.path, prior, namedPaths);
             }
@@ -2690,12 +2691,23 @@ function writeIngestedFileIfPriorMatches(
     if (!ingestSourceMatchesPrior(db, prepared.file.path, expectedPrior)) {
       return { kind: "conflict" };
     }
-    const kept = holdsRecords ? null : keepArchivedSessionInTx(db, prepared, parsed);
-    return kept ?? writeIngestedFileInTx(db, prepared, parsed, undefined, checkpointFull);
+    if (holdsRecords) {
+      return writeIngestedFileInTx(db, prepared, parsed, undefined, checkpointFull);
+    }
+    const marked = { ...prepared, hash: noRecordsHash(sourceStats) };
+    return keepArchivedSessionInTx(db, marked, parsed) ?? writeIngestedFileInTx(db, marked, parsed);
   });
 }
 
-const NO_RECORDS_HASH = "no-records";
+const NO_RECORDS_PREFIX = "no-records:";
+
+function noRecordsHash(stats: BigIntStats): string {
+  return `${NO_RECORDS_PREFIX}${stats.mtimeNs}`;
+}
+
+function isNoRecordsHash(hash: string | null): boolean {
+  return hash?.startsWith(NO_RECORDS_PREFIX) === true;
+}
 
 interface KeptOutcome {
   kind: "kept";
@@ -2742,7 +2754,7 @@ function keepArchivedSessionInTx(
     queryRow(db, "SELECT 1 FROM ingest_issue WHERE source_path = ?1 LIMIT 1", [path]) != null;
   writeIngestSource(
     db,
-    { ...prepared, hash: prepared.hash ?? NO_RECORDS_HASH },
+    prepared,
     sessionId,
     source?.status === "skipped_deleted" ? "skipped_deleted" : hasIssues ? "ok_with_issues" : "ok",
   );
@@ -2845,31 +2857,72 @@ function releasePlaceholderSession(
   if (parsed.session.sourceSessionId === placeholderId) {
     return;
   }
-  // Codex moves a rollout from sessions/ to archived_sessions/ under the same name.
-  const placeholder = queryRow<{ id: number; raw_meta: string | null }>(
+  const placeholder = queryRow<Record<string, string | number | null>>(
     db,
-    `SELECT id, raw_meta FROM session
-      WHERE tool = ?1 AND source_session_id = ?2 AND (source_path = ?3 OR tool = 'codex')
-        AND COALESCE(started_at, ended_at, model, title, cwd, git_branch, cli_version) IS NULL
-        AND total_input_tokens = 0 AND total_output_tokens = 0
-        AND total_cache_read_tokens = 0 AND total_cache_creation_tokens = 0
-        AND total_reasoning_tokens = 0 AND estimated_cost_usd = 0
+    `SELECT * FROM session
+      WHERE tool = ?1 AND source_session_id = ?2
         AND NOT EXISTS (SELECT 1 FROM message WHERE message.session_id = session.id)`,
-    [file.tool, placeholderId, file.path],
+    [file.tool, placeholderId],
   );
-  if (placeholder != null && holdsOnlyLocationMeta(file.tool, placeholder.raw_meta)) {
-    deleteSessionRow(db, placeholder.id, affectedOut);
+  const path = placeholder?.source_path;
+  if (
+    placeholder == null ||
+    typeof path !== "string" ||
+    (path !== file.path && !movedToCodexArchive(path, file)) ||
+    !recordedNothing(file.tool, placeholder)
+  ) {
+    return;
+  }
+  deleteSessionRow(db, Number(placeholder.id), affectedOut);
+  if (path !== file.path) {
+    runStatement(db, "DELETE FROM ingest_issue WHERE source_path = ?1", [path]);
+    runStatement(db, "DELETE FROM ingest_checkpoint WHERE path = ?1", [path]);
+    runStatement(db, "DELETE FROM ingest_source WHERE path = ?1", [path]);
   }
 }
 
-const LOCATION_META_KEYS: Partial<Record<Tool, readonly string[]>> = {
-  gemini: ["parentSessionId"],
-  vscode_copilot: ["storage", "workspace"],
+function movedToCodexArchive(from: string, file: SourceFile): boolean {
+  return file.tool === "codex" && file.archived && !existsSync(from);
+}
+
+const COLUMNS_SET_WITHOUT_RECORDS: ReadonlySet<string> = new Set([
+  "id",
+  "tool",
+  "source_session_id",
+  "project_id",
+  "parent_session_id",
+  "source_path",
+  "source_mtime",
+  "source_size",
+  "source_hash",
+  "ingested_at",
+  "is_archived",
+  "is_subagent",
+  "agent_id",
+  "reasoning_effort_checked",
+  "reasoning_source",
+]);
+
+const LOCATION_FACTS: Partial<Record<Tool, { columns: string[]; meta: string[] }>> = {
+  gemini: { columns: ["cwd"], meta: ["parentSessionId"] },
+  vscode_copilot: { columns: ["cwd"], meta: ["storage", "workspace"] },
 };
 
-function holdsOnlyLocationMeta(tool: Tool, rawMeta: string | null): boolean {
-  const locationKeys = LOCATION_META_KEYS[tool] ?? [];
-  return Object.keys(parseObject(rawMeta) ?? {}).every((key) => locationKeys.includes(key));
+function recordedNothing(tool: Tool, session: Record<string, string | number | null>): boolean {
+  const location = LOCATION_FACTS[tool] ?? { columns: [], meta: [] };
+  return Object.entries(session).every(([column, value]) => {
+    if (column === "raw_meta") {
+      const meta = parseObject(typeof value === "string" ? value : null);
+      return Object.keys(meta ?? {}).every((key) => location.meta.includes(key));
+    }
+    return (
+      value === null ||
+      value === 0 ||
+      value === "[]" ||
+      COLUMNS_SET_WITHOUT_RECORDS.has(column) ||
+      location.columns.includes(column)
+    );
+  });
 }
 
 function fallbackSessionId(file: SourceFile): string {
@@ -3156,12 +3209,17 @@ function writeSession(
   if (existing != null) {
     unsettled = unsettledRequests(db, existing.id);
     if (useDiff) {
-      runStatement(
-        db,
-        `DELETE FROM ingest_checkpoint
-          WHERE path IN (SELECT path FROM ingest_source WHERE session_id = ?1 AND path != ?2)`,
-        [existing.id, sourcePath],
-      );
+      for (const [table, column] of [
+        ["ingest_checkpoint", "path"],
+        ["ingest_issue", "source_path"],
+      ]) {
+        runStatement(
+          db,
+          `DELETE FROM ${table}
+            WHERE ${column} IN (SELECT path FROM ingest_source WHERE session_id = ?1 AND path != ?2)`,
+          [existing.id, sourcePath],
+        );
+      }
       runStatement(
         db,
         "UPDATE ingest_source SET session_id = NULL WHERE session_id = ?1 AND path != ?2",

@@ -401,7 +401,9 @@ size and modification time, so later syncs skip it until it changes. A changed
 Claude Code `.meta.json` file does not make Decant read an emptied transcript
 again. An unparsed line is reported once as an `unparsed_line` diagnostic, which
 goes away when the file is emptied or written again. An empty or blank file is
-not reported, and neither is a file whose session you deleted in Decant.
+not reported, and neither is a file whose session you deleted in Decant. An ATIF
+file recognized only by its content is not found once it is empty, so its last
+diagnostic stays.
 
 A file that still holds at least one record is a rewrite, even if that record is
 only session metadata. Decant removes the messages the file no longer has. The
@@ -410,9 +412,11 @@ a deleted file's path. A session they continue then holds the new records only.
 
 When Decant first sees a file with no records, it files a blank session under
 the file's name (the directory's name for Copilot CLI). If records arrive later
-and name a different session ID, that session replaces the blank one. A session
-with no messages that recorded anything else, such as a start time, a model, or
-usage, is not blank, and Decant keeps it.
+and name a different session ID, that session replaces the blank one, also when
+Codex has moved the file to `archived_sessions/` in between. A session with no
+messages that recorded anything else, such as a start time, a model, or usage,
+is not blank, and Decant keeps it. A working directory read from the workspace
+around a Gemini CLI or VS Code file does not count as recorded.
 
 An empty OpenCode, Hermes, or Cursor database with nothing in its `-wal` file
 also leaves its archived sessions alone, with no failure or warning. If another

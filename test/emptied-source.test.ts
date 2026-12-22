@@ -405,6 +405,35 @@ describe("diagnostics and re-parsing", () => {
     });
   });
 
+  test("a transcript first seen torn is reported once when its sidecar changes", () => {
+    withArchive((db, roots) => {
+      const path = join(roots.claudeDir, "project", ORIGINAL, "subagents", "agent-one.jsonl");
+      const sidecar = path.replace(/\.jsonl$/, ".meta.json");
+      write(path, jsonl(claudeTurn(ORIGINAL, 1)).slice(0, 40));
+      write(sidecar, JSON.stringify({ agentType: "Explore" }));
+      expect(sync(db, roots).issuesByCode).toEqual({ unparsed_line: 1 });
+      write(sidecar, JSON.stringify({ agentType: "Plan" }));
+      expect(sync(db, roots)).toMatchObject({ ingested: 0, skipped: 1, issues: 0 });
+    });
+  });
+
+  test("records of the same size written in the same second are read", () => {
+    withArchive((db, roots) => {
+      const path = claudePath(roots, ORIGINAL);
+      const content = jsonl(claudeTurn(ORIGINAL, 1));
+      const second = 1_793_534_400;
+      write(path, content);
+      sync(db, roots);
+      write(path, " ".repeat(Buffer.byteLength(content)));
+      utimesSync(path, second + 0.25, second + 0.25);
+      sync(db, roots);
+      write(path, content.replace("Question 1", "Question 9"));
+      utimesSync(path, second + 0.75, second + 0.75);
+      expect(sync(db, roots).ingested).toBe(1);
+      expect(texts(db)).toEqual(["Question 9", "Answer 1"]);
+    });
+  });
+
   test.each(["", "\n  \n"])("a new blank ATIF file (%j) is not reported", (content) => {
     withArchive((db, roots) => {
       write(join(roots.atifDir, "blank.atif.json"), content);
@@ -450,6 +479,110 @@ describe("a file whose session ID changes", () => {
       });
     },
   );
+
+  test("a session that recorded only its reasoning effort stays", () => {
+    withArchive((db, roots) => {
+      const effortOnly = { type: "turn_context", payload: { effort: "high" } };
+      write(join(roots.codexDir, "sessions", "rollout-sample.jsonl"), jsonl([effortOnly]));
+      sync(db, roots);
+      const before = db.query("SELECT * FROM session").get();
+      expect(before).toMatchObject({ message_count: 0, reasoning_effort: "high" });
+
+      write(
+        join(roots.codexDir, "sessions", "other", "rollout-sample.jsonl"),
+        fixture("codex", "sample.jsonl"),
+      );
+      sync(db, roots);
+      expect(count(db, "session")).toBe(2);
+
+      write(
+        join(roots.codexDir, "sessions", "rollout-sample.jsonl"),
+        fixture("codex", "enriched.jsonl"),
+      );
+      sync(db, roots);
+      expect(
+        db
+          .query("SELECT reasoning_effort FROM session WHERE source_session_id = 'rollout-sample'")
+          .get(),
+      ).toEqual({ reasoning_effort: "high" });
+    });
+  });
+
+  test("a blank Codex session stays while its own file is still there", () => {
+    withArchive((db, roots) => {
+      write(join(roots.codexDir, "sessions", "rollout-sample.jsonl"), "");
+      sync(db, roots);
+      write(
+        join(roots.codexDir, "archived_sessions", "rollout-sample.jsonl"),
+        fixture("codex", "sample.jsonl"),
+      );
+      sync(db, roots);
+      expect(count(db, "session")).toBe(2);
+    });
+  });
+
+  const WORKSPACES: { name: string; describe: (path: string) => void }[] = [
+    {
+      name: "Gemini CLI",
+      describe: (path) =>
+        write(join(dirname(dirname(path)), ".project_root"), "/synthetic/workspace"),
+    },
+    {
+      name: "VS Code pretty-printed JSON",
+      describe: (path) =>
+        write(
+          join(dirname(dirname(path)), "workspace.json"),
+          JSON.stringify({ folder: "file:///synthetic/workspace" }),
+        ),
+    },
+  ];
+  test.each(WORKSPACES)("$name replaces a blank session that has a workspace", (workspace) => {
+    withArchive((db, roots) => {
+      const source = FILE_SOURCES.find((candidate) => candidate.name === workspace.name);
+      if (source == null) {
+        throw new Error(`no ${workspace.name} source`);
+      }
+      const path =
+        workspace.name === "Gemini CLI"
+          ? source.path(roots)
+          : join(roots.vscodeCopilotDir, "workspaceStorage", "abc", "chatSessions", "copied.json");
+      workspace.describe(path);
+      write(path, "");
+      sync(db, roots);
+      expect(db.query("SELECT cwd FROM session").all()).toEqual([{ cwd: "/synthetic/workspace" }]);
+      write(path, source.content);
+      sync(db, roots);
+      expect(count(db, "session")).toBe(1);
+      expect(count(db, "message")).toBeGreaterThan(0);
+    });
+  });
+
+  test.each([
+    ["first seen torn", false],
+    ["torn after it was archived", true],
+  ])("a Codex rollout %s and then moved leaves no text after it is deleted", (_, seenFirst) => {
+    withArchive((db, roots) => {
+      const path = join(roots.codexDir, "sessions", "rollout-sample.jsonl");
+      const content = fixture("codex", "sample.jsonl");
+      if (seenFirst) {
+        write(path, content);
+        sync(db, roots);
+      }
+      write(path, content.slice(0, 40));
+      sync(db, roots);
+      expect(count(db, "ingest_issue")).toBe(1);
+      const moved = join(roots.codexDir, "archived_sessions", "rollout-sample.jsonl");
+      mkdirSync(dirname(moved), { recursive: true });
+      renameSync(path, moved);
+      write(moved, content);
+      sync(db, roots);
+      expect(count(db, "session")).toBe(1);
+      const { id } = db.query("SELECT id FROM session").get() as { id: number };
+      setSessionUserState(db, id, "deleted");
+      expect(count(db, "ingest_issue")).toBe(0);
+      expect(db.query("SELECT path FROM ingest_checkpoint WHERE path = ?1").all(path)).toEqual([]);
+    });
+  });
 
   test("a Codex rollout first seen empty and then archived is one session", () => {
     withArchive((db, roots) => {

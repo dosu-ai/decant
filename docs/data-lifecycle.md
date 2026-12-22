@@ -411,13 +411,14 @@ only session metadata. Decant removes the messages the file no longer has. The
 same applies when new records are written to an emptied file or to a new file at
 a deleted file's path. A session they continue then holds the new records only.
 
-An emptied Codex file that moves to `archived_sessions/` keeps its session, which
-Decant then files under the new path.
+An emptied Codex file that moves between `sessions/` and `archived_sessions/` in
+the same Codex directory keeps its session, which Decant then files under the new
+path.
 
 When Decant first sees a file with no records, it files a blank session under
 the file's name (the directory's name for Copilot CLI). If records arrive later
 and name a different session ID, that session replaces the blank one, also when
-Codex has moved the file to `archived_sessions/` in between. A session with no
+Codex has moved the file into or out of `archived_sessions/` in between. A session with no
 messages that recorded anything else, such as a start time, a model, or usage,
 is not blank, and Decant keeps it. A working directory read from the workspace
 around a Gemini CLI or VS Code file does not count as recorded.

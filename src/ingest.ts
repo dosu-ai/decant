@@ -2721,7 +2721,7 @@ function keepArchivedSessionInTx(
   parsed: ParsedSession,
 ): KeptOutcome | null {
   const { path, tool } = prepared.file;
-  const moved = followCodexArchiveMove(db, prepared.file);
+  const moved = followCodexMove(db, prepared.file);
   const source = queryRow<{
     session_id: number | null;
     status: IngestStatus | null;
@@ -2763,35 +2763,46 @@ function keepArchivedSessionInTx(
   return { kind: "kept", changedSessionId: changed ? sessionId : null, issues };
 }
 
-function followCodexArchiveMove(db: Database, file: SourceFile): boolean {
-  if (
-    file.tool !== "codex" ||
-    !file.archived ||
-    queryRow(db, "SELECT 1 FROM ingest_source WHERE path = ?1", [file.path]) != null
-  ) {
+function followCodexMove(db: Database, file: SourceFile): boolean {
+  if (file.tool !== "codex") {
     return false;
   }
-  const name = pathBasename(file.path);
+  const target = queryRow<{ session_id: number | null; status: IngestStatus | null }>(
+    db,
+    "SELECT session_id, status FROM ingest_source WHERE path = ?1",
+    [file.path],
+  );
+  if (target != null && (target.session_id != null || target.status === "skipped_deleted")) {
+    return false;
+  }
   const origins = queryRows<{ path: string; session_id: number | null }>(
     db,
     `SELECT path, session_id FROM ingest_source
       WHERE tool = 'codex' AND (session_id IS NOT NULL OR status = 'skipped_deleted')`,
-  ).filter((row) => pathBasename(row.path) === name && movedToCodexArchive(row.path, file));
+  ).filter((row) => isMovedCodexFile(row.path, file));
   const origin = origins[0];
   if (origin == null || origins.length > 1) {
     return false;
   }
+  deleteSourceRecords(db, file.path);
+  runStatement(db, "DELETE FROM ingest_checkpoint WHERE path = ?1", [origin.path]);
   runStatement(db, "UPDATE ingest_source SET path = ?2 WHERE path = ?1", [origin.path, file.path]);
   runStatement(db, "UPDATE ingest_issue SET source_path = ?2 WHERE source_path = ?1", [
     origin.path,
     file.path,
   ]);
-  runStatement(db, "DELETE FROM ingest_checkpoint WHERE path = ?1", [origin.path]);
-  runStatement(db, "UPDATE session SET source_path = ?2, is_archived = 1 WHERE id = ?1", [
+  runStatement(db, "UPDATE session SET source_path = ?2, is_archived = ?3 WHERE id = ?1", [
     origin.session_id,
     file.path,
+    file.archived ? 1 : 0,
   ]);
   return true;
+}
+
+function deleteSourceRecords(db: Database, path: string): void {
+  runStatement(db, "DELETE FROM ingest_issue WHERE source_path = ?1", [path]);
+  runStatement(db, "DELETE FROM ingest_checkpoint WHERE path = ?1", [path]);
+  runStatement(db, "DELETE FROM ingest_source WHERE path = ?1", [path]);
 }
 
 function insertIngestIssues(db: Database, path: string, issues: readonly Issue[]): void {
@@ -2900,7 +2911,7 @@ function releasePlaceholderSession(
   if (
     placeholder == null ||
     typeof path !== "string" ||
-    (path !== file.path && !movedToCodexArchive(path, file)) ||
+    (path !== file.path && !isMovedCodexFile(path, file)) ||
     !recordedNothing(file.tool, placeholder)
   ) {
     return;
@@ -2912,14 +2923,29 @@ function releasePlaceholderSession(
     ]) != null;
   deleteSessionRow(db, Number(placeholder.id), affectedOut);
   if (path !== file.path && ownsPath) {
-    runStatement(db, "DELETE FROM ingest_issue WHERE source_path = ?1", [path]);
-    runStatement(db, "DELETE FROM ingest_checkpoint WHERE path = ?1", [path]);
-    runStatement(db, "DELETE FROM ingest_source WHERE path = ?1", [path]);
+    deleteSourceRecords(db, path);
   }
 }
 
-function movedToCodexArchive(from: string, file: SourceFile): boolean {
-  return file.tool === "codex" && file.archived && !existsSync(from);
+// Codex moves a rollout between sessions/ and archived_sessions/ under one name.
+function isMovedCodexFile(from: string, file: SourceFile): boolean {
+  if (file.tool !== "codex" || pathBasename(from) !== pathBasename(file.path)) {
+    return false;
+  }
+  const origin = codexFolder(from);
+  const target = codexFolder(file.path);
+  return (
+    origin != null &&
+    target != null &&
+    origin.home === target.home &&
+    origin.name !== target.name &&
+    !existsSync(from)
+  );
+}
+
+function codexFolder(path: string): { home: string; name: string } | null {
+  const match = /^(.*)[\\/](sessions|archived_sessions)[\\/]/.exec(path);
+  return match?.[1] == null || match[2] == null ? null : { home: match[1], name: match[2] };
 }
 
 const COLUMNS_SET_WITHOUT_RECORDS: ReadonlySet<string> = new Set([

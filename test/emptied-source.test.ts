@@ -717,6 +717,99 @@ describe("a file whose session ID changes", () => {
       });
     });
 
+    test("keeps its one session when it is emptied and moved before the next sync", () => {
+      withArchive((db, roots) => {
+        const path = join(roots.codexDir, "sessions", "2026", "05", "02", "rollout-sample.jsonl");
+        write(path, original);
+        sync(db, roots);
+        const before = db.query("SELECT id, message_count FROM session").all();
+        rmSync(path);
+        write(join(roots.codexDir, "archived_sessions", "rollout-sample.jsonl"), content(original));
+        expect(sync(db, roots)).toMatchObject({ ingested: 0, skipped: 1, failed: 0 });
+        expect(db.query("SELECT id, message_count FROM session").all()).toEqual(before);
+        expect(sync(db, roots)).toMatchObject({ ingested: 0, skipped: 1, issues: 0 });
+      });
+    });
+
+    test("keeps its one session when it moves back and forth", () => {
+      withArchive((db, roots) => {
+        const target = emptyThenMove(db, roots);
+        const path = join(roots.codexDir, "sessions", "rollout-sample.jsonl");
+        for (const [from, to, archivedFlag] of [
+          [target, path, 0],
+          [path, target, 1],
+          [target, path, 0],
+        ] as const) {
+          renameSync(from, to);
+          sync(db, roots);
+          expect(
+            db.query("SELECT source_session_id, source_path, is_archived FROM session").all(),
+          ).toEqual([
+            { source_session_id: "sess-codex-1", source_path: to, is_archived: archivedFlag },
+          ]);
+        }
+        const { id } = db.query("SELECT id FROM session").get() as { id: number };
+        setSessionUserState(db, id, "deleted");
+        expect(count(db, "ingest_issue")).toBe(0);
+        expect(count(db, "session")).toBe(0);
+      });
+    });
+
+    test("is found again where Decant once read it whole", () => {
+      withArchive((db, roots) => {
+        const target = join(roots.codexDir, "archived_sessions", "rollout-sample.jsonl");
+        const path = join(roots.codexDir, "sessions", "rollout-sample.jsonl");
+        write(target, original);
+        sync(db, roots);
+        mkdirSync(dirname(path), { recursive: true });
+        renameSync(target, path);
+        sync(db, roots);
+        write(path, content(original));
+        sync(db, roots);
+        renameSync(path, target);
+        sync(db, roots);
+        expect(
+          db.query("SELECT source_path, is_archived, message_count FROM session").all(),
+        ).toEqual([{ source_path: target, is_archived: 1, message_count: 4 }]);
+      });
+    });
+
+    test("is not mistaken for a file of the same name in another Codex home", () => {
+      withArchive((db, roots, dir) => {
+        const path = join(roots.codexDir, "sessions", "rollout-sample.jsonl");
+        write(path, original);
+        sync(db, roots);
+        rmSync(path);
+        const other = join(dir, "other-codex");
+        write(join(other, "archived_sessions", "rollout-sample.jsonl"), content(original));
+        sync(db, { ...roots, codexDir: other });
+        expect(
+          db
+            .query("SELECT source_path FROM session WHERE source_session_id = 'sess-codex-1'")
+            .get(),
+        ).toEqual({ source_path: path });
+      });
+    });
+
+    test("is one session when it was never read whole and moves there and back", () => {
+      withArchive((db, roots) => {
+        const path = join(roots.codexDir, "sessions", "rollout-sample.jsonl");
+        const target = join(roots.codexDir, "archived_sessions", "rollout-sample.jsonl");
+        write(path, content(original));
+        sync(db, roots);
+        mkdirSync(dirname(target), { recursive: true });
+        renameSync(path, target);
+        sync(db, roots);
+        rmSync(target);
+        write(path, original);
+        sync(db, roots);
+        expect(db.query("SELECT source_session_id FROM session").all()).toEqual([
+          { source_session_id: "sess-codex-1" },
+        ]);
+        expect(count(db, "ingest_issue")).toBe(0);
+      });
+    });
+
     test("stays deleted when it moves to the archive", () => {
       withArchive((db, roots) => {
         const target = emptyThenMove(db, roots, () => {

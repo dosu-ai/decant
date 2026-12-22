@@ -246,24 +246,29 @@ export interface CopilotCompactionBackfillResult {
   unreadableMessageIds: number[];
 }
 
+const COMPACTION_NEEDS_REPAIR_SQL = `m.role = 'system'
+  AND json_extract(${MESSAGE_METADATA_SQL}, '$.type') = 'session.compaction_complete'
+  AND json_type(m.raw_meta, '$.data.preCompactionTokens') IS NULL`;
+
 export function backfillCopilotCompactionMetadata(db: Database): CopilotCompactionBackfillResult {
-  const ids = db.prepare(`SELECT m.id FROM message m JOIN session s ON s.id = m.session_id
-    WHERE s.tool = 'copilot' AND m.id > ?1 AND m.role = 'system'
-      AND json_extract(${MESSAGE_METADATA_SQL}, '$.type') = 'session.compaction_complete'
-      AND json_type(m.raw_meta, '$.data.preCompactionTokens') IS NULL
-    ORDER BY m.id LIMIT ?2`);
-  const read = db.prepare("SELECT raw, session_id FROM message WHERE id = ?1");
+  const candidates = db.prepare(`SELECT m.id FROM session s
+    CROSS JOIN message m INDEXED BY idx_message_session ON m.session_id = s.id
+    WHERE s.tool = 'copilot' AND ${COMPACTION_NEEDS_REPAIR_SQL}
+    ORDER BY m.id`);
+  const read = db.prepare(
+    `SELECT m.raw, m.session_id FROM message m WHERE m.id = ?1 AND ${COMPACTION_NEEDS_REPAIR_SQL}`,
+  );
   const update = db.prepare("UPDATE message SET raw_meta = ?1 WHERE id = ?2");
   const invalidate = db.prepare("UPDATE session SET peak_context_tokens = NULL WHERE id = ?1");
-  let after = 0;
   const result: CopilotCompactionBackfillResult = { repaired: 0, unreadableMessageIds: [] };
   try {
-    while (true) {
-      const batch = ids.all(after, COMPACT_BATCH_SIZE) as { id: number }[];
-      if (batch.length === 0) break;
+    const pending = candidates.all() as { id: number }[];
+    for (let start = 0; start < pending.length; start += COMPACT_BATCH_SIZE) {
+      const batch = pending.slice(start, start + COMPACT_BATCH_SIZE);
       withImmediateTransaction(db, () => {
         for (const { id } of batch) {
-          const row = read.get(id) as { raw: string | Uint8Array; session_id: number };
+          const row = read.get(id) as { raw: string | Uint8Array; session_id: number } | null;
+          if (row == null) continue;
           let raw: Json;
           try {
             raw = JSON.parse(decodeMessageRaw(row.raw)) as Json;
@@ -276,10 +281,9 @@ export function backfillCopilotCompactionMetadata(db: Database): CopilotCompacti
           result.repaired += 1;
         }
       });
-      after = batch[batch.length - 1]?.id ?? after;
     }
   } finally {
-    ids.finalize();
+    candidates.finalize();
     read.finalize();
     update.finalize();
     invalidate.finalize();

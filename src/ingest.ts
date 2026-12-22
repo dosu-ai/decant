@@ -28,7 +28,6 @@ import { refreshPlannerStatistics, withImmediateTransaction } from "./db.ts";
 import { countToolUseBlocks, facets, fileRefs, isRenderableReply } from "./enrich.ts";
 import {
   buildAndPersistCheckpointAfterFullWrite,
-  checkpointHasSidecarMeta,
   type FullParseWithCheckpointResult,
   type FullWriteArtifact,
   isIncrementalTool,
@@ -39,7 +38,15 @@ import {
   tryIncrementalIngest,
 } from "./incremental-ingest.ts";
 import { FILE_LIMIT_MESSAGE, readSourceFile } from "./ingest-limits.ts";
-import { asBoolean, asInteger, asString, byteLength, canonicalJson, get } from "./json.ts";
+import {
+  asBoolean,
+  asInteger,
+  asString,
+  byteLength,
+  canonicalJson,
+  get,
+  isObject,
+} from "./json.ts";
 import { getDecantLogger } from "./logging.ts";
 import {
   backfillCopilotCompactionMetadata,
@@ -71,7 +78,7 @@ import { regenerate as regenerateRecommendations } from "./recommendations.ts";
 import { resolveProjectRemotes } from "./repo-remote.ts";
 import { inheritDeletedSessionTombstone } from "./session-user-state.ts";
 import { parseAtifDocument } from "./sources/atif.ts";
-import { parseClaudeSession } from "./sources/claude.ts";
+import { claudeSidecarMatchesSession, parseClaudeSession } from "./sources/claude.ts";
 import { forkHistoryStart, parseCodexSession } from "./sources/codex.ts";
 import { parseCopilotSession } from "./sources/copilot.ts";
 import {
@@ -195,6 +202,7 @@ interface Prepared {
   mtime: number;
   size: number;
   hash?: string | null;
+  readStartedAt?: number;
 }
 
 interface ToolUseBlock {
@@ -298,13 +306,14 @@ function discoverConfiguredCandidatePaths(
   const codexSessionsDir = join(config.codexDir, "sessions");
   const codexArchivedDir = join(config.codexDir, "archived_sessions");
   const out: SourceFile[] = [];
-  for (const candidatePath of candidatePaths) {
-    const rawPath = isInside(resolve(config.claudeDir), resolve(candidatePath))
-      ? claudeTranscriptPath(candidatePath)
-      : candidatePath;
+  for (const rawPath of candidatePaths) {
     const name = pathBasename(rawPath);
-    if (isRegularFileNoSymlinks(config.claudeDir, rawPath) && isSessionJsonl(name)) {
-      out.push({ tool: "claude_code", path: rawPath, archived: false });
+    const transcriptPath = claudeTranscriptPath(rawPath);
+    if (
+      isRegularFileNoSymlinks(config.claudeDir, transcriptPath) &&
+      isSessionJsonl(pathBasename(transcriptPath))
+    ) {
+      out.push({ tool: "claude_code", path: transcriptPath, archived: false });
       continue;
     }
     if (isRegularFileNoSymlinks(codexSessionsDir, rawPath) && isCodexRollout(name)) {
@@ -799,9 +808,11 @@ export function sync(
           continue;
         }
         let bypassCoarseSkip = false;
+        let changedSidecar: Json | null = null;
         for (let fileAttempt = 0; fileAttempt < MAX_FILE_CONFLICT_ATTEMPTS; fileAttempt += 1) {
           const skipCoarseCheck = bypassCoarseSkip;
           bypassCoarseSkip = false;
+          const readStartedAt = Math.trunc(Date.now() / 1000);
           let fd: number;
           try {
             fd = openSync(file.path, "r");
@@ -846,22 +857,21 @@ export function sync(
                     sessionId: prior.session_id,
                     hash: prior.hash,
                   };
-            if (
+            const transcriptUnchanged =
               !skipCoarseCheck &&
               prior != null &&
               prior.size === stats.size &&
               prior.mtime === mtimeSecs(stats) &&
-              prior.ingest_revision === INGEST_PIPELINE_REVISION &&
-              !(
-                file.tool === "claude_code" &&
-                claudeSidecarChanged(db, file.path, prior.ingested_at, namedPaths)
-              )
-            ) {
+              prior.ingest_revision === INGEST_PIPELINE_REVISION;
+            if (transcriptUnchanged && file.tool === "claude_code") {
+              changedSidecar = changedClaudeSidecar(db, file.path, prior, namedPaths);
+            }
+            if (transcriptUnchanged && changedSidecar == null) {
               report.skipped += 1;
               fileAction = "done";
             } else if (isIncrementalTool(file.tool)) {
               if (file.tool === "claude_code") {
-                sidecarMeta = readClaudeSidecarMeta(file.path);
+                sidecarMeta = readClaudeSidecarMeta(file.path) ?? changedSidecar;
               }
               if (
                 prior != null &&
@@ -884,6 +894,7 @@ export function sync(
                   expectedRevision: INGEST_PIPELINE_REVISION,
                   sidecarMeta,
                   codexTitles: titles,
+                  readStartedAt,
                 });
                 if (inc.kind === "conflict") {
                   if (inc.liveChanged) {
@@ -1053,6 +1064,7 @@ export function sync(
             lineCount: totalLineCount,
             mtime: mtimeSecs(stats),
             size: stats.size,
+            readStartedAt,
           };
 
           const outcome = writeIngestedFileIfPriorMatches(
@@ -2819,11 +2831,12 @@ function writeIngestSource(
        path, tool, size, mtime, ingest_revision, session_id, line_count, status,
        last_ingested_at, hash
      )
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, datetime('now'), ?9)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+             COALESCE(datetime(?10, 'unixepoch'), datetime('now')), ?9)
      ON CONFLICT(path) DO UPDATE SET
        tool = ?2, size = ?3, mtime = ?4, hash = ?9, ingest_revision = ?5,
        session_id = ?6, line_count = ?7, status = ?8, error = NULL,
-       last_ingested_at = datetime('now')`,
+       last_ingested_at = excluded.last_ingested_at`,
     [
       prepared.file.path,
       prepared.file.tool,
@@ -2834,6 +2847,7 @@ function writeIngestSource(
       prepared.lineCount,
       status,
       prepared.hash ?? null,
+      prepared.readStartedAt ?? null,
     ],
   );
 }
@@ -4349,27 +4363,40 @@ function claudeTranscriptPath(path: string): string {
     : path;
 }
 
-function claudeSidecarChanged(
+function changedClaudeSidecar(
   db: Database,
   path: string,
-  ingestedAt: number | null,
+  prior: { session_id: number | null; ingested_at: number | null },
   namedPaths: ReadonlySet<string>,
-): boolean {
+): Json | null {
+  if (prior.session_id == null) {
+    return null;
+  }
   const sidecarPath = claudeSidecarPath(path);
-  if (!namedPaths.has(sidecarPath) && !modifiedSince(sidecarPath, ingestedAt)) {
-    return false;
+  let stats: Stats | undefined;
+  try {
+    stats = lstatSync(sidecarPath, { throwIfNoEntry: false });
+  } catch {
+    return null;
+  }
+  if (
+    stats?.isFile() !== true ||
+    (!namedPaths.has(sidecarPath) && mtimeSecs(stats) < (prior.ingested_at ?? 0))
+  ) {
+    return null;
   }
   const meta = readClaudeSidecarMeta(path);
-  return meta != null && !checkpointHasSidecarMeta(db, path, meta);
-}
-
-function modifiedSince(path: string, epochSecs: number | null): boolean {
-  try {
-    const stats = statSync(path, { throwIfNoEntry: false });
-    return stats != null && mtimeSecs(stats) >= (epochSecs ?? 0);
-  } catch {
-    return false;
+  if (!isObject(meta)) {
+    return null;
   }
+  const session = queryRow<{ raw_meta: string | null }>(
+    db,
+    "SELECT raw_meta FROM session WHERE id = ?1 AND source_path = ?2",
+    [prior.session_id, path],
+  );
+  return session == null || claudeSidecarMatchesSession(meta, parseObject(session.raw_meta) ?? null)
+    ? null
+    : meta;
 }
 
 function readClaudeSidecarMeta(path: string): Json | null {

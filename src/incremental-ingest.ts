@@ -1895,11 +1895,6 @@ function externalKeyFor(
   return "";
 }
 
-export function checkpointHasSidecarMeta(db: Database, path: string, sidecarMeta: Json): boolean {
-  const loaded = loadCheckpoint(db, path);
-  return loaded?.state.externalKey === externalKeyFor("claude_code", sidecarMeta, null);
-}
-
 function durationBetween(start: string | null, end: string | null): number | null {
   if (start == null || end == null) return null;
   const startMs = Date.parse(start);
@@ -2404,6 +2399,7 @@ export interface TryIncrementalInput {
   expectedRevision: number;
   sidecarMeta: Json | null;
   codexTitles: ReadonlyMap<string, string>;
+  readStartedAt?: number;
 }
 
 export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAttemptResult {
@@ -3558,7 +3554,7 @@ export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAtt
               line_count = ?6,
               status = ?7,
               error = NULL,
-              last_ingested_at = datetime('now')
+              last_ingested_at = COALESCE(datetime(?8, 'unixepoch'), datetime('now'))
         WHERE path = ?1`,
         [
           sourcePath,
@@ -3568,6 +3564,7 @@ export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAtt
           sessionId,
           scanned.totalLines,
           status,
+          input.readStartedAt ?? null,
         ],
       );
 

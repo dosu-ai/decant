@@ -170,7 +170,7 @@ type EventFilter = (filename: string | null) => boolean;
 const anyEvent: EventFilter = () => true;
 
 /** Claude Code writes large tool output to `tool-results/` beside a session's
- * transcripts. Ingest reads only `.jsonl` files there. */
+ * transcripts. Ingest treats only a `.jsonl` file there as a transcript. */
 const claudeEvents: EventFilter = (filename) =>
   filename == null ||
   filename.endsWith(".jsonl") ||

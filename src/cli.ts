@@ -20,6 +20,7 @@ import {
   toCliError,
   usageError,
 } from "./cli/errors.ts";
+import { exitOnceIdleOrAfterGrace } from "./cli/exit.ts";
 import { installHelp } from "./cli/help.ts";
 import { assertFormatSupported, installValueValidation, parseOutputFormat } from "./cli/parse.ts";
 import {
@@ -222,8 +223,8 @@ if (import.meta.main) {
   configureLogging({ level: process.env.DECANT_LOG_LEVEL });
   const result = await runCli(process.argv.slice(2), { liveOutput: true });
   if (result.serverStopped === true) {
-    // Bun keeps a process alive while any worker is blocked in a system call.
-    process.exit(result.code);
+    exitOnceIdleOrAfterGrace(result.code);
+  } else {
+    process.exitCode = result.code;
   }
-  process.exitCode = result.code;
 }

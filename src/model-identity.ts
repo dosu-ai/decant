@@ -1,12 +1,20 @@
-const CONTEXT_MARKER = /\[[^\]]*\]$/;
+import { compareCodePoints } from "./order.ts";
+
+const CONTEXT_MARKER = /\[\d+[km]\]$/i;
 // OpenRouter's routing variants, and Ollama's tag for its hosted service. Any
 // other `:tag` names a local Ollama or LM Studio build.
-const HOSTED_ROUTE = /:(?:free|nitro|floor|online|extended|beta|thinking|exacto|cloud)$/;
-const OLLAMA_CLOUD = /:cloud(?:\[[^\]]*\])?$/;
+const HOSTED_ROUTE = /:(?:batch|free|nitro|floor|online|extended|beta|tee|thinking|exacto|cloud)$/;
+const OLLAMA_CLOUD = /:cloud(?:\[\d+[km]\])?$/;
 const LOCAL_RUNTIME =
-  /^(?:ollama|ollama_chat|lmstudio|lm-studio|lm_studio|llamafile|vllm|hosted_vllm)\//;
+  /(?:^|\/)(?:ollama|ollama_chat|lmstudio|lm-studio|lm_studio|llamafile|vllm|hosted_vllm)\//;
+// Requesty's region suffix, such as `claude-haiku-5-5@eu`.
+const REGION = /@(?:eu|us|global|[a-z]+-[a-z]+-?\d+)$/;
+// Vercel AI Gateway publishes Batch and fast-mode requests under these suffixes.
+const BATCH = /-batch$/;
+const FAST = /-fast$/;
 const PROVIDER_SCHEME = /^(?:openai|anthropic|google(?:-[a-z]+)?|bedrock|openrouter):/;
-const ROUTE_NAME_PREFIX = /^(?:antigravity-|databricks-|(?:[a-z-]+\.)?anthropic\.)/;
+const ROUTE_NAME_PREFIX =
+  /^(?:antigravity-|databricks-|system\.ai\.|(?:[a-z-]+\.)?(?:anthropic|openai)\.)+/;
 
 const ROUTE_SEGMENTS: ReadonlySet<string> = new Set([
   "amazon",
@@ -47,10 +55,7 @@ const ROUTE_SEGMENTS: ReadonlySet<string> = new Set([
  * never merges with another model. */
 export function canonicalModelId(recorded: string): string {
   const id = recorded.trim();
-  const unrouted = id
-    .replace(CONTEXT_MARKER, "")
-    .replace(HOSTED_ROUTE, "")
-    .replace(CONTEXT_MARKER, "");
+  const unrouted = withoutSettings(id);
   const lower = unrouted.toLowerCase();
   if (LOCAL_RUNTIME.test(lower) && !OLLAMA_CLOUD.test(id.toLowerCase())) {
     return id;
@@ -58,7 +63,9 @@ export function canonicalModelId(recorded: string): string {
   const name = lower
     .slice(lower.lastIndexOf("/") + 1)
     .replace(PROVIDER_SCHEME, "")
-    .replace(ROUTE_NAME_PREFIX, "");
+    .replace(ROUTE_NAME_PREFIX, "")
+    .replace(REGION, "")
+    .replace(BATCH, "");
   const claude = claudeModelId(name);
   if (claude != null) {
     return claude;
@@ -67,6 +74,44 @@ export function canonicalModelId(recorded: string): string {
     return id;
   }
   return openAiModelId(name) ?? geminiModelId(name) ?? labModelId(name) ?? withoutRoute(unrouted);
+}
+
+function withoutSettings(id: string): string {
+  return id.replace(CONTEXT_MARKER, "").replace(HOSTED_ROUTE, "").replace(CONTEXT_MARKER, "");
+}
+
+/** Whether the ID itself asks for fast mode, as `claude-opus-5.5-fast` does. */
+export function isFastModeId(recorded: string): boolean {
+  return FAST.test(withoutSettings(recorded.trim()).toLowerCase());
+}
+
+/** The recorded ID of the model with the most requests. Spellings of one model
+ * count together, and its most used spelling stands for it. */
+export function mostUsedModel(requestsById: Iterable<readonly [string, number]>): string | null {
+  const models = new Map<
+    string,
+    { requests: number; spelling: string; spellingRequests: number }
+  >();
+  for (const [recorded, requests] of requestsById) {
+    const id = canonicalModelId(recorded);
+    const model = models.get(id) ?? { requests: 0, spelling: recorded, spellingRequests: 0 };
+    model.requests += requests;
+    if (
+      requests > model.spellingRequests ||
+      (requests === model.spellingRequests && compareCodePoints(recorded, model.spelling) < 0)
+    ) {
+      model.spelling = recorded;
+      model.spellingRequests = requests;
+    }
+    models.set(id, model);
+  }
+  const [best] = [...models.values()].sort(
+    (left, right) =>
+      Number(isRecordedModel(right.spelling)) - Number(isRecordedModel(left.spelling)) ||
+      right.requests - left.requests ||
+      compareCodePoints(left.spelling, right.spelling),
+  );
+  return best?.spelling ?? null;
 }
 
 /** Claude Code writes "<synthetic>" on locally generated assistant records,
@@ -78,7 +123,7 @@ export function isRecordedModel(model: string | null): model is string {
 const CLAUDE_TIER = "(opus|sonnet|haiku|fable|mythos)";
 const CLAUDE_VERSION = "(\\d+)(?:[-.](\\d{1,2}))?";
 const CLAUDE_RELEASE =
-  "(?:[-@](?:\\d{8}|latest|default))?(?:-v\\d+(?::\\d+k?)*)?(?:-1m)?(?:-(?:low|medium|high|xhigh|max))?(?:-thinking)?";
+  "(?:[-@](?:\\d{8}|latest|default))?(?:-v\\d+(?::\\d+k?)*)?(?:-1m)?(?:-(?:low|medium|high|xhigh|max|thinking)){0,2}(?:-fast)?";
 const CLAUDE_TIER_FIRST = new RegExp(`^claude-${CLAUDE_TIER}-${CLAUDE_VERSION}${CLAUDE_RELEASE}$`);
 const CLAUDE_VERSION_FIRST = new RegExp(
   `^claude-${CLAUDE_VERSION}-${CLAUDE_TIER}${CLAUDE_RELEASE}$`,
@@ -110,7 +155,7 @@ function claudeId(
 const OPENAI_FAMILY = /^(?:gpt-|o\d(?:$|-)|codex-)/;
 const OPENAI_REASONING_LEVEL = /^((?:gpt-[5-9]|o\d).*)-(?:minimal|low|medium|high|xhigh)$/;
 // OpenAI publishes no dated GPT-6 snapshots.
-const OPENAI_SNAPSHOT = /^((?:gpt-[345]|o\d).*)-\d{4}-\d{2}-\d{2}$/;
+const OPENAI_SNAPSHOT = /^((?:gpt-[345]|o\d).*)-20\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])$/;
 const OPENAI_SHORT_SNAPSHOT = /^(gpt-4-32k|gpt-3\.5-turbo-instruct)-\d{4}$/;
 // OpenAI bills these snapshots at their own rates.
 const OPENAI_SEPARATE_SNAPSHOTS: ReadonlySet<string> = new Set([
@@ -118,16 +163,31 @@ const OPENAI_SEPARATE_SNAPSHOTS: ReadonlySet<string> = new Set([
   "gpt-4-turbo-2024-04-09",
 ]);
 
+// OpenRouter's name for a GPT-5.6 model with `reasoning.mode` set to `pro`.
+// Earlier `-pro` IDs are models of their own.
+const OPENAI_PRO_MODE = /^(gpt-5\.6-(?:sol|terra|luna))-pro$/;
+const OPENAI_ALIASES: ReadonlyMap<string, string> = new Map([
+  ["gpt-5.6", "gpt-5.6-sol"],
+  ["gpt-5.3-chat", "gpt-5.3-chat-latest"],
+  ["gpt-5.2-chat", "gpt-5.2-chat-latest"],
+  ["gpt-5.1-chat", "gpt-5.1-chat-latest"],
+  ["gpt-5-chat", "gpt-5-chat-latest"],
+  ["gpt-5.1-thinking", "gpt-5.1"],
+]);
+
 function openAiModelId(name: string): string | null {
   if (!OPENAI_FAMILY.test(name)) {
     return null;
   }
-  const model = name.replace(OPENAI_REASONING_LEVEL, "$1");
+  const model = name
+    .replace(FAST, "")
+    .replace(OPENAI_REASONING_LEVEL, "$1")
+    .replace(OPENAI_PRO_MODE, "$1");
   if (OPENAI_SEPARATE_SNAPSHOTS.has(model)) {
     return model;
   }
   const undated = model.replace(OPENAI_SNAPSHOT, "$1").replace(OPENAI_SHORT_SNAPSHOT, "$1");
-  return undated === "gpt-5.6" ? "gpt-5.6-sol" : undated;
+  return OPENAI_ALIASES.get(undated) ?? undated;
 }
 
 const GEMINI_FAMILY = /^gemini-(?:\d|helium)/;
@@ -138,7 +198,10 @@ function geminiModelId(name: string): string | null {
   if (!GEMINI_FAMILY.test(name)) {
     return null;
   }
-  const model = name.replace(GEMINI_RELEASE, "");
+  let model = name;
+  while (GEMINI_RELEASE.test(model)) {
+    model = model.replace(GEMINI_RELEASE, "");
+  }
   // Google now serves gemini-2.5-pro with another model. Its preview IDs shut
   // down before that.
   return model === "gemini-2.5-pro" && /-(?:preview|exp)/.test(name)

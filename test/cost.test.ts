@@ -398,6 +398,12 @@ describe("estimateCost", () => {
       expect(requestPriceTier(model, small, "fast")).toBe("standard");
     }
     // The threshold counts uncached input plus cache reads and writes.
+    for (const model of ["anthropic/claude-opus-5.5-fast", "azure/claude-opus-5-5-fast"]) {
+      expect(requestPriceTier(model, small, null)).toBe("fast");
+    }
+    expect(requestPriceTier("claude-opus-4-6-fast", small, null)).toBe("standard");
+    expect(requestPriceTier("system.ai.claude-opus-5-6", small, "fast")).toBe("fast");
+    expect(requestPriceTier("claude-haiku-5-5@eu", large, null)).toBe("long_prompt");
     expect(requestPriceTier("claude-haiku-5-5", small, null)).toBe("standard");
     expect(requestPriceTier("claude-haiku-5-5", large, null)).toBe("long_prompt");
     expect(requestPriceTier("claude-haiku-5-5-20261007", large, "standard")).toBe("long_prompt");
@@ -1366,7 +1372,6 @@ describe("one rate per model, whatever the route", () => {
       "openrouter/openai/gpt-5.6-latest",
       "gpt-5.3",
       "gpt-5.7",
-      "gpt-5.4-high-fast",
       "gpt-3.5-turbo-16k",
       "gpt-4o-transcribe",
       "gpt-4o-mini-tts",
@@ -1374,7 +1379,6 @@ describe("one rate per model, whatever the route", () => {
       "claude-opus-5-7",
       "claude-sonnet-6",
       "claude-opus-3",
-      "claude-opus-4-8-fast",
       "claude-mythos-preview",
       "gemini-3.8-ultra",
       "gemini-3.8-flash-cyber",

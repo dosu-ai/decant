@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { canonicalModelId } from "../src/model-identity.ts";
+import { canonicalModelId, isFastModeId, mostUsedModel } from "../src/model-identity.ts";
 
 describe("canonicalModelId", () => {
   const SPELLINGS: Record<string, string[]> = {
@@ -15,7 +15,14 @@ describe("canonicalModelId", () => {
       "gpt-5.6-sol:nitro",
       "gpt-5.6-sol[1m]:floor",
       "gpt-5.6-sol-xhigh",
+      "openai/gpt-5.6-sol:batch",
+      "openai/gpt-5.6-sol-fast",
+      "openai/gpt-5.6-sol-pro",
+      "us.openai.gpt-5.6-sol",
+      "arn:aws:bedrock:us-east-1:1:inference-profile/us.openai.gpt-5.6-sol",
     ],
+    "gpt-5.2-chat-latest": ["openai/gpt-5.2-chat"],
+    "gpt-5.1": ["openai/gpt-5.1-thinking", "openai/gpt-5.1-thinking-fast"],
     "gpt-5.5": ["gpt-5.5-2026-04-23", "openrouter/openai/gpt-5.5-2026-04-23-high"],
     "gpt-4-32k": ["gpt-4-32k-0613"],
     "claude-opus-5-6": [
@@ -31,6 +38,12 @@ describe("canonicalModelId", () => {
       "us.anthropic.claude-opus-5-6-v1:0",
       "arn:aws:bedrock:us-east-1:1:inference-profile/us.anthropic.claude-opus-5-6-v1:0",
       "databricks-claude-opus-5-6",
+      "system.ai.claude-opus-5-6",
+      "claude-opus-5-6@eu",
+      "claude-opus-5-6@us-east5",
+      "anthropic/claude-opus-5.6-batch",
+      "anthropic/claude-opus-5.6-fast",
+      "claude-opus-5-6-thinking-high-fast",
     ],
     "claude-opus-4": ["claude-opus-4-20250514", "claude-opus-4-0", "claude-4-opus"],
     "claude-haiku-3-5": [
@@ -42,11 +55,19 @@ describe("canonicalModelId", () => {
     "gemini-3.1-pro": [
       "gemini-3.1-pro-preview",
       "gemini-3.1-pro-preview-customtools",
+      "google/gemini-3.1-pro-preview-high",
+      "google/gemini-3.1-pro-preview-batch",
       "models/gemini-3.1-pro",
       "google/antigravity-gemini-3.1-pro-high",
     ],
     "gemini-2.5-pro-preview": ["gemini-2.5-pro-preview-06-05", "gemini-2.5-pro-exp-03-25"],
-    "glm-5.4": ["GLM-5.4", "openrouter/z-ai/glm-5.4", "opencode/glm-5.4-free", "glm-5.4-20261215"],
+    "glm-5.4": [
+      "GLM-5.4",
+      "openrouter/z-ai/glm-5.4",
+      "opencode/glm-5.4-free",
+      "glm-5.4-20261215",
+      "z-ai/glm-5.4:tee",
+    ],
     "deepseek-flash": ["deepseek/deepseek-v4.1-flash-1214", "deepseek-v4.1-flash"],
     "nemotron-3.5-super-vl": [
       "nvidia/nemotron-3.5-super-vl:free",
@@ -76,7 +97,9 @@ describe("canonicalModelId", () => {
       "gpt-daybreak-blue-latest",
       "gpt-5.4",
       "gpt-5.4-mini",
-      "gpt-5.4-fast",
+      "gpt-5.4-pro",
+      "gpt-5.4-2099-99-99",
+      "gpt-5.4[local]",
       "gpt-5.1-codex",
       "gpt-5.1-codex-max",
       "gpt-5.1-codex-mini",
@@ -85,7 +108,7 @@ describe("canonicalModelId", () => {
       "claude-opus-5",
       "claude-opus-5-6",
       "claude-opus-5-60",
-      "claude-opus-5-6-fast",
+      "claude-opus-5-6-faster",
       "claude-fable-5-2",
       "claude-mythos-5-2",
       "gemini-2.5-pro",
@@ -111,6 +134,7 @@ describe("canonicalModelId", () => {
       "claude-opus-5-6:q4_K_M",
       "qwen3.8:27b",
       "ollama/glm-5.4",
+      "opencode/ollama/qwen3.5-27b",
       "lmstudio/qwen3.8-27b",
       "hf.co/example/GLM-5.4-GGUF:Q4_K_M",
     ]) {
@@ -130,5 +154,37 @@ describe("canonicalModelId", () => {
     ]) {
       expect(canonicalModelId(model)).toBe(model);
     }
+  });
+});
+
+describe("isFastModeId", () => {
+  test("reads fast mode from the ID, whatever route it came through", () => {
+    expect(isFastModeId("anthropic/claude-opus-5.5-fast")).toBe(true);
+    expect(isFastModeId("openrouter/anthropic/claude-opus-5.5-fast:nitro")).toBe(true);
+    expect(isFastModeId("claude-opus-5-5")).toBe(false);
+  });
+});
+
+describe("mostUsedModel", () => {
+  test("counts the spellings of a model together and returns the most used one", () => {
+    expect(
+      mostUsedModel([
+        ["private-model", 3],
+        ["claude-opus-5-6", 1],
+        ["anthropic/claude-opus-5.6", 2],
+        ["claude-opus-5-6[1m]", 1],
+      ]),
+    ).toBe("anthropic/claude-opus-5.6");
+  });
+
+  test("prefers a served model to a locally generated record", () => {
+    expect(
+      mostUsedModel([
+        ["<synthetic>", 5],
+        ["claude-opus-5-6", 1],
+      ]),
+    ).toBe("claude-opus-5-6");
+    expect(mostUsedModel([["<synthetic>", 5]])).toBe("<synthetic>");
+    expect(mostUsedModel([])).toBeNull();
   });
 });

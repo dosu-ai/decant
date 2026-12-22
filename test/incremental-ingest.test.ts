@@ -3352,6 +3352,112 @@ describe("model rates across an upgrade and an append", () => {
   }
 });
 
+describe("Claude session model across an upgrade and an append", () => {
+  function request(turn: number, model: string | null, records = 1): string {
+    return Array.from({ length: records }, (_, part) =>
+      JSON.stringify({
+        type: "assistant",
+        uuid: `a-${turn}-${part}`,
+        requestId: `req-${turn}`,
+        sessionId: "c-model",
+        cwd: "/home/dev/work/app",
+        timestamp: `2026-11-01T10:0${turn}:0${part}.000Z`,
+        message: {
+          id: `msg-${turn}`,
+          role: "assistant",
+          ...(model == null ? {} : { model }),
+          usage: { input_tokens: 1_000_000, output_tokens: 0 },
+          content: [{ type: "text", text: `Reply ${turn} part ${part}` }],
+        },
+      }),
+    )
+      .map((line) => `${line}\n`)
+      .join("");
+  }
+
+  const cases = [
+    {
+      name: "one request split over three records counts once",
+      requests: [
+        request(1, "claude-sonnet-4-6"),
+        request(2, "private-model", 3),
+        request(3, null),
+        request(4, "claude-sonnet-4-6"),
+      ],
+      expected: { model: "claude-sonnet-4-6", estimated_cost_usd: 9 },
+    },
+    {
+      name: "the spellings of one model count together",
+      requests: [
+        request(1, "claude-opus-5-6"),
+        request(2, "private-model"),
+        request(3, "private-model"),
+        request(4, null),
+        request(5, "claude-opus-5-6[1m]"),
+        request(6, "anthropic/claude-opus-5.6"),
+      ],
+      expected: { model: "anthropic/claude-opus-5.6", estimated_cost_usd: 16 },
+    },
+    {
+      name: "a model without a rate can be the most used one",
+      requests: [
+        request(1, "claude-sonnet-4-6"),
+        request(2, "private-model"),
+        request(3, "private-model"),
+        request(4, null),
+      ],
+      expected: { model: "private-model", estimated_cost_usd: 3 },
+    },
+  ];
+
+  function session(db: Database): unknown {
+    return db.query("SELECT model, estimated_cost_usd FROM session").get();
+  }
+
+  for (const { name, requests, expected } of cases) {
+    test(`${name}, on a full import and after appends`, () => {
+      const { dbPath, config } = freshCase();
+      const file = join(config.claudeDir, "proj", "c-model.jsonl");
+      writeFileSync(file, requests[0] ?? "");
+      const db = openDb(dbPath);
+      const freshDb = openDb(join(config.claudeDir, "..", "fresh.db"));
+      try {
+        sync(db, config);
+        for (const next of requests.slice(1)) {
+          appendFileSync(file, next);
+          sync(db, config);
+        }
+        sync(freshDb, config);
+        expect(session(freshDb)).toEqual(expected);
+        expect(session(db)).toEqual(expected);
+      } finally {
+        closeDb(db);
+        closeDb(freshDb);
+      }
+    });
+
+    test(`${name}, on an upgrade when the source file is gone`, () => {
+      const { dbPath, config } = freshCase();
+      const file = join(config.claudeDir, "proj", "c-model.jsonl");
+      writeFileSync(file, requests.join(""));
+      const db = openDb(dbPath);
+      try {
+        sync(db, config);
+        db.exec("UPDATE session SET model = 'claude-haiku-4-5', estimated_cost_usd = 1");
+        db.exec("UPDATE session_model_usage SET format_version = 4");
+        rmSync(file);
+        sync(db, config);
+        expect(session(db)).toEqual(expected);
+        expect(db.query("SELECT peak_context_tokens FROM session").get()).toEqual({
+          peak_context_tokens: 1_000_000,
+        });
+      } finally {
+        closeDb(db);
+      }
+    });
+  }
+});
+
 describe("economics totals across appends", () => {
   const SENTINEL_MS = 1_000_000_000;
 

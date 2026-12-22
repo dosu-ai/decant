@@ -384,24 +384,29 @@ model's rate by exact match. The route does not change either answer, so
 ID name a route or a setting, not a model:
 
 - Path prefixes such as `openrouter/`, `openai/`, `azure/`, and `z-ai/`, and
-  the Amazon Bedrock and Google Vertex AI forms of Claude IDs.
-- Hosted routing suffixes, such as OpenRouter's `:nitro` and `:free` and
-  Ollama's `:cloud`.
+  the Amazon Bedrock, Databricks, and Google Vertex AI forms of an ID.
+- Hosted routing suffixes, such as OpenRouter's `:nitro`, `:free`, and `:batch`,
+  Ollama's `:cloud`, and a region such as `@eu`.
+- Vercel AI Gateway's `-batch`, and `-fast` on an OpenAI or Claude ID. A `-fast`
+  Claude ID bills at the fast-mode rate where the model has one. Decant applies
+  no Batch or OpenAI Fast rates, so the others use the standard rate.
 - Claude Code's `[1m]` context marker.
 - A reasoning level on a GPT-5 or later, o-series, Gemini, or Claude ID, such as
-  `gpt-5.4-high`.
+  `gpt-5.4-high`, and OpenRouter's `-pro` on a GPT-5.6 ID, which turns on that
+  model's pro mode.
 - A dated snapshot, such as `gpt-5.4-2026-03-05`. OpenAI publishes no dated
   GPT-6 snapshots, so Decant does not recognize one. `gpt-4o-2024-05-13` and
   `gpt-4-turbo-2024-04-09` have their own rates, so they count as separate
   models.
 
-Any other difference names another model. `-mini`, `-flash`, `-highspeed`,
-`-cyber`, and `-fast` never share the base model's rate unless the provider
-publishes one for them. An ID that no provider documents stays unpriced rather
-than taking a neighbor's rate. OpenAI documents `gpt-5.6` as an alias of GPT-5.6
-Sol but does not document `gpt-5.6-latest`, so only the first has a price. A
-Claude version newer than this release knows stays unpriced until its rate is
-added.
+Any other difference names another model. `-mini`, `-flash`, `-highspeed`, and
+`-cyber` never share the base model's rate unless the provider publishes the
+same rate for them. An ID that no provider documents stays unpriced rather than
+taking a neighbor's rate. OpenAI documents `gpt-5.6` as an alias of GPT-5.6 Sol
+but does not document `gpt-5.6-latest`, so only the first has a price.
+OpenRouter's `~anthropic/claude-opus-latest` names a different model over time,
+so it has no rate either. A Claude version newer than this release knows stays
+unpriced until its rate is added.
 
 A tag that is not a hosted route, such as `:q4_K_M` or `:27b`, names a local
 Ollama or LM Studio build with no API spend. So does a local runtime prefix such

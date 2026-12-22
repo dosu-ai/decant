@@ -13,7 +13,7 @@ import { withImmediateTransaction } from "./db.ts";
 import { asInteger, asString, isObject } from "./json.ts";
 import { MESSAGE_METADATA_SQL } from "./message-storage.ts";
 import { type CostSource, emptyUsage, type Json, type TokenUsage } from "./model.ts";
-import { isRecordedModel } from "./model-identity.ts";
+import { isRecordedModel, mostUsedModel } from "./model-identity.ts";
 import { compareCodePoints } from "./order.ts";
 import { queryRow, queryRows, runStatement } from "./sqlite-statements.ts";
 
@@ -200,6 +200,27 @@ export function materializeModelUsage(db: Database, sessionId: number): ModelUsa
   return rows;
 }
 
+function relabelClaudeSession(db: Database, sessionId: number): void {
+  const requests = queryRows<{ model: string; requests: number }>(
+    db,
+    `SELECT m.model, COUNT(DISTINCT COALESCE(
+              CASE WHEN json_valid(${MESSAGE_METADATA_SQL})
+                THEN json_extract(${MESSAGE_METADATA_SQL}, '$.message.id') END, m.id)) AS requests
+       FROM message m JOIN session s ON s.id = m.session_id
+      WHERE m.session_id = ?1 AND s.tool = 'claude_code' AND m.model IS NOT NULL
+      GROUP BY m.model`,
+    [sessionId],
+  );
+  const model = mostUsedModel(requests.map((row) => [row.model, row.requests]));
+  if (model != null) {
+    runStatement(
+      db,
+      "UPDATE session SET model = ?2, peak_context_tokens = NULL WHERE id = ?1 AND model IS NOT ?2",
+      [sessionId, model],
+    );
+  }
+}
+
 export function materializeMissingModelUsage(
   db: Database,
   prepare?: (sessionId: number) => void,
@@ -226,6 +247,7 @@ export function materializeMissingModelUsage(
       }
     }
     for (const id of ids) {
+      relabelClaudeSession(db, id);
       materializeModelUsage(db, id);
     }
     return ids.length;

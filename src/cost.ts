@@ -1,5 +1,5 @@
 import type { TokenUsage } from "./model.ts";
-import { canonicalModelId } from "./model-identity.ts";
+import { canonicalModelId, isFastModeId } from "./model-identity.ts";
 
 export interface Price {
   inputPerMtok: number;
@@ -397,7 +397,7 @@ export function requestPriceTier(
     return "standard";
   }
   const id = canonicalModelId(model);
-  if (speed === "fast" && FAST_MODE_MODELS.has(id)) {
+  if ((speed === "fast" || isFastModeId(model)) && FAST_MODE_MODELS.has(id)) {
     return "fast";
   }
   const prompt = usage.input + usage.cacheRead + usage.cacheCreation;

@@ -384,11 +384,11 @@ split; token-economics totals carry it as `reported_cost_usd`, and activity
 buckets receive it by context-window share.
 
 For Claude Code, a session's `model` is the model that served most of its
-requests, and for Pi the one with the most output tokens; other sources use the
-model their session metadata records. Whether Decant has a rate for a model does
-not affect that choice. The model
-breakdown counts each session once, under that label, but splits tokens and
-estimated cost by the model behind each request. A model can therefore show
+requests, counting every spelling of a model's ID together, and for Pi the one
+with the most output tokens; other sources use the model their session metadata
+records. Whether Decant has a rate for a model does not affect that choice. The
+model breakdown counts each session once, under that label, but splits tokens
+and estimated cost by the model behind each request. A model can therefore show
 tokens and cost with zero sessions. Each session's stored cost is divided among
 its models in proportion to what their requests cost at current rates, so the
 breakdown sums to the archive total. Reasoning tokens are recorded per session

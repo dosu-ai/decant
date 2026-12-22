@@ -344,6 +344,27 @@ export function stepClaudeLine(
   return {};
 }
 
+function claudeSpawnFields(sidecarMeta: Json | null) {
+  const meta = isObject(sidecarMeta) ? sidecarMeta : {};
+  return {
+    spawnToolUseId: asString(meta.toolUseId),
+    agentType:
+      asString(meta.subagent_type) ?? asString(meta.subagentType) ?? asString(meta.agentType),
+    spawnDepth: asInteger(meta.spawnDepth),
+  };
+}
+
+export function claudeSidecarMatchesSession(sidecarMeta: Json, sessionRawMeta: Json): boolean {
+  const fields = claudeSpawnFields(sidecarMeta);
+  return (
+    isObject(sessionRawMeta) &&
+    sessionRawMeta.isSubagent === true &&
+    sessionRawMeta.spawnToolUseId === fields.spawnToolUseId &&
+    sessionRawMeta.agentType === fields.agentType &&
+    sessionRawMeta.spawnDepth === fields.spawnDepth
+  );
+}
+
 export function claudeSessionFromState(
   state: ClaudeStepperState,
   messages: NormalizedMessage[] = [],
@@ -358,11 +379,7 @@ export function claudeSessionFromState(
   const anyThinking = state.settledHasThinking || turns.some((turn) => turn.hasThinking);
 
   const model = primaryModelFromCounts(state.modelCounts) ?? state.sessionModel;
-  const meta = isObject(state.sidecarMeta) ? state.sidecarMeta : {};
-  const spawnToolUseId = asString(meta.toolUseId);
-  const agentType =
-    asString(meta.subagent_type) ?? asString(meta.subagentType) ?? asString(meta.agentType);
-  const spawnDepth = asInteger(meta.spawnDepth);
+  const { spawnToolUseId, agentType, spawnDepth } = claudeSpawnFields(state.sidecarMeta);
   const isSubagent =
     state.pathIndicatesSubagent || (state.sawSidechainRecord && !state.sawMainRecord);
   const rawMeta: Json = {
@@ -461,6 +478,14 @@ function turnReasoningTokens(turn: TurnAcc): number {
   return turn.hasThinking
     ? Math.max(0, turn.output - Math.trunc(turn.visible / CHARS_PER_TOKEN))
     : 0;
+}
+
+export function claudeTurnsReasoningSum(turns: Readonly<Record<string, TurnAcc>>): number {
+  let tokens = 0;
+  for (const turn of Object.values(turns)) {
+    tokens += turnReasoningTokens(turn);
+  }
+  return tokens;
 }
 
 function reasoningEstimate(turns: Iterable<TurnAcc>): number {

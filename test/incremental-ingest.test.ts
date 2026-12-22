@@ -30,8 +30,11 @@ import {
   extendPrefixSamples,
   MAX_CHECKPOINT_ORPHAN_RESULT_IDS,
   MAX_CHECKPOINT_UNMATCHED_CALLS,
+  parseFullForCheckpoint,
+  parseFullForCheckpointFromFd,
   readSourceBuffer,
   scanLinesFromBuffer,
+  scanLinesFromFd,
   sourceFileStats,
   tryIncrementalIngest,
 } from "../src/incremental-ingest.ts";
@@ -42,6 +45,7 @@ import {
   type SyncReport,
   sync,
 } from "../src/ingest.ts";
+import { MAX_JSON_DEPTH } from "../src/json.ts";
 import type { Issue } from "../src/model.ts";
 import { getSession, search } from "../src/query.ts";
 import { ReadConnection } from "../src/read-connection.ts";
@@ -457,6 +461,390 @@ describe("serve watch & cache incremental helpers", () => {
     } finally {
       closeDb(db);
     }
+  });
+
+  describe("Claude metadata beside an unchanged transcript", () => {
+    function seedSubagent() {
+      const { dir, dbPath, config } = freshCase();
+      const subagents = join(config.claudeDir, "proj", "root", "subagents");
+      mkdirSync(subagents, { recursive: true });
+      const transcript = join(subagents, "agent-a.jsonl");
+      const sidecar = join(subagents, "agent-a.meta.json");
+      writeFileSync(transcript, claudeTurn("root", 1, "req-1"));
+      writeFileSync(sidecar, JSON.stringify({ agentType: "explorer" }));
+      const longAgo = new Date("2026-01-01T00:00:00Z");
+      utimesSync(sidecar, longAgo, longAgo);
+      const db = openDb(dbPath);
+      expect(sync(db, config).ingested).toBe(1);
+      const session = () =>
+        db.query("SELECT id, agent_type FROM session").get() as { id: number; agent_type: string };
+      return { dir, config, db, transcript, sidecar, session, longAgo };
+    }
+
+    test("a targeted sync naming the metadata file re-reads its transcript's session", () => {
+      const { config, db, sidecar, session, longAgo } = seedSubagent();
+      try {
+        const { id } = session();
+        writeFileSync(sidecar, JSON.stringify({ agentType: "reviewer" }));
+        utimesSync(sidecar, longAgo, longAgo);
+        const options = { candidatePaths: [sidecar], deferDerivedRefresh: true };
+        expect(sync(db, config, undefined, undefined, options)).toMatchObject({
+          scanned: 1,
+          ingested: 1,
+        });
+        expect(session()).toEqual({ id, agent_type: "reviewer" });
+        expect(sync(db, config, undefined, undefined, options)).toMatchObject({
+          scanned: 1,
+          ingested: 0,
+          skipped: 1,
+        });
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    test("naming a transcript and its metadata file scans the transcript once", () => {
+      const { config, db, transcript, sidecar, session } = seedSubagent();
+      try {
+        appendFileSync(transcript, claudeTurn("root", 2, "req-2"));
+        writeFileSync(sidecar, JSON.stringify({ agentType: "reviewer" }));
+        expect(
+          sync(db, config, undefined, undefined, {
+            candidatePaths: [transcript, sidecar],
+            deferDerivedRefresh: true,
+          }),
+        ).toMatchObject({ scanned: 1, ingested: 1 });
+        expect(session().agent_type).toBe("reviewer");
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    test("a full scan picks up metadata changed since the last ingest, once", () => {
+      const { config, db, sidecar, session } = seedSubagent();
+      try {
+        expect(sync(db, config)).toMatchObject({ ingested: 0, skipped: 1 });
+        writeFileSync(sidecar, JSON.stringify({ agentType: "reviewer" }));
+        expect(sync(db, config)).toMatchObject({ ingested: 1, skipped: 0 });
+        expect(session().agent_type).toBe("reviewer");
+        expect(sync(db, config)).toMatchObject({ ingested: 0, skipped: 1 });
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    test("removed or half-written metadata keeps what the archive has", () => {
+      const { config, db, sidecar, session } = seedSubagent();
+      try {
+        const options = { candidatePaths: [sidecar], deferDerivedRefresh: true };
+        writeFileSync(sidecar, '{"agentType":');
+        expect(sync(db, config, undefined, undefined, options)).toMatchObject({ skipped: 1 });
+        expect(sync(db, config)).toMatchObject({ skipped: 1 });
+        rmSync(sidecar);
+        expect(sync(db, config, undefined, undefined, options)).toMatchObject({ skipped: 1 });
+        expect(sync(db, config)).toMatchObject({ skipped: 1 });
+        expect(session().agent_type).toBe("explorer");
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    test("a full scan recovers metadata written while its transcript was being ingested", () => {
+      const { config, db, transcript, sidecar, session } = seedSubagent();
+      const read = fs.readFileSync;
+      let raced = false;
+      let racedAt = 0;
+      const spy = spyOn(fs, "readFileSync").mockImplementation(((...args: [string]) => {
+        const data = read(...args);
+        if (args[0] === sidecar && !raced) {
+          raced = true;
+          writeFileSync(sidecar, JSON.stringify({ agentType: "reviewer" }));
+          racedAt = Math.trunc(Date.now() / 1000);
+          Bun.sleepSync(1_100);
+        }
+        return data;
+      }) as typeof fs.readFileSync);
+      try {
+        appendFileSync(transcript, claudeTurn("root", 2, "req-2"));
+        expect(sync(db, config)).toMatchObject({ ingested: 1 });
+        expect(raced).toBe(true);
+        const { startedAt } = db
+          .query(
+            "SELECT unixepoch(last_ingested_at) AS startedAt FROM ingest_source WHERE path = ?1",
+          )
+          .get(transcript) as { startedAt: number };
+        expect(startedAt).toBeLessThanOrEqual(racedAt);
+        expect(session().agent_type).toBe("explorer");
+        expect(sync(db, config)).toMatchObject({ ingested: 1 });
+        expect(session().agent_type).toBe("reviewer");
+      } finally {
+        spy.mockRestore();
+        closeDb(db);
+      }
+    });
+
+    test("a full scan recovers metadata that a slow retry could not read", () => {
+      const { config, db, transcript, sidecar, session } = seedSubagent();
+      writeFileSync(sidecar, JSON.stringify({ agentType: "reviewer" }));
+      const now = Date.now;
+      let clockOffset = 0;
+      const clock = spyOn(Date, "now").mockImplementation(() => now() + clockOffset);
+      const read = fs.readFileSync;
+      let reads = 0;
+      const spy = spyOn(fs, "readFileSync").mockImplementation(((...args: [string]) => {
+        if (args[0] !== sidecar) {
+          return read(...args);
+        }
+        reads += 1;
+        if (reads === 2) {
+          throw Object.assign(new Error("busy"), { code: "EBUSY" });
+        }
+        const data = read(...args);
+        if (reads === 1) {
+          writeFileSync(sidecar, JSON.stringify({ agentType: "planner" }));
+          appendFileSync(transcript, claudeTurn("root", 2, "req-2"));
+          clockOffset = 10_000;
+        }
+        return data;
+      }) as typeof fs.readFileSync);
+      try {
+        expect(sync(db, config)).toMatchObject({ ingested: 1 });
+        expect(reads).toBe(2);
+        expect(session().agent_type).toBe("reviewer");
+        expect(sync(db, config)).toMatchObject({ ingested: 1 });
+        expect(session().agent_type).toBe("planner");
+      } finally {
+        spy.mockRestore();
+        clock.mockRestore();
+        closeDb(db);
+      }
+    });
+
+    test("metadata truncated after it was validated is not lost", () => {
+      const { config, db, sidecar, session } = seedSubagent();
+      writeFileSync(sidecar, JSON.stringify({ agentType: "reviewer" }));
+      const read = fs.readFileSync;
+      const spy = spyOn(fs, "readFileSync").mockImplementation(((...args: [string]) => {
+        const data = read(...args);
+        if (args[0] === sidecar) {
+          writeFileSync(sidecar, '{"agentType":');
+        }
+        return data;
+      }) as typeof fs.readFileSync);
+      try {
+        expect(
+          sync(db, config, undefined, undefined, {
+            candidatePaths: [sidecar],
+            deferDerivedRefresh: true,
+          }),
+        ).toMatchObject({ ingested: 1 });
+        expect(session().agent_type).toBe("reviewer");
+      } finally {
+        spy.mockRestore();
+        closeDb(db);
+      }
+    });
+
+    for (const replacement of ["an array", "a symlink"]) {
+      test(`metadata replaced by ${replacement} after it was validated is not read again`, () => {
+        const { dir, config, db, sidecar, session } = seedSubagent();
+        const outside = join(dir, "outside.meta.json");
+        writeFileSync(outside, JSON.stringify({ agentType: "outside" }));
+        writeFileSync(sidecar, JSON.stringify({ agentType: "reviewer" }));
+        const read = fs.readFileSync;
+        let replaced = false;
+        const spy = spyOn(fs, "readFileSync").mockImplementation(((...args: [string]) => {
+          const data = read(...args);
+          if (args[0] === sidecar && !replaced) {
+            replaced = true;
+            rmSync(sidecar);
+            if (replacement === "a symlink") {
+              symlinkSync(outside, sidecar);
+            } else {
+              writeFileSync(sidecar, "[]");
+            }
+          }
+          return data;
+        }) as typeof fs.readFileSync);
+        try {
+          expect(sync(db, config)).toMatchObject({ ingested: 1 });
+          expect(replaced).toBe(true);
+          expect(session().agent_type).toBe("reviewer");
+          expect(sync(db, config)).toMatchObject({ ingested: 0 });
+          expect(session().agent_type).toBe("reviewer");
+        } finally {
+          spy.mockRestore();
+          closeDb(db);
+        }
+      });
+    }
+
+    test("metadata nested too deeply does not stop other transcripts from syncing", () => {
+      const { config, db, transcript, sidecar, session } = seedSubagent();
+      const nested = (depth: number) =>
+        `{"agentType":"reviewer","unused":${"[".repeat(depth)}0${"]".repeat(depth)}}`;
+      try {
+        for (const depth of [MAX_JSON_DEPTH, MAX_JSON_DEPTH + 1, 200_000]) {
+          writeFileSync(sidecar, nested(depth));
+          expect(
+            sync(db, config, undefined, undefined, {
+              candidatePaths: [sidecar],
+              deferDerivedRefresh: true,
+            }),
+          ).toMatchObject({ ingested: 0, failed: 0 });
+          const other = join(config.claudeDir, "proj", `other-${depth}.jsonl`);
+          writeFileSync(other, claudeTurn(`other-${depth}`, 1, `req-${depth}`));
+          expect(sync(db, config)).toMatchObject({ ingested: 1, failed: 0 });
+          expect(session().agent_type).toBe("explorer");
+        }
+        for (const depth of [MAX_JSON_DEPTH - 1, MAX_JSON_DEPTH - 2, MAX_JSON_DEPTH - 3]) {
+          writeFileSync(sidecar, nested(depth));
+          appendFileSync(transcript, claudeTurn("root", depth, `req-near-${depth}`));
+          expect(sync(db, config)).toMatchObject({ ingested: 1, failed: 0 });
+          expect(session().agent_type).toBe("reviewer");
+        }
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    test("a full scan recovers metadata stamped just before the read started", () => {
+      const { config, db, transcript, sidecar, session } = seedSubagent();
+      try {
+        const { startedAt } = db
+          .query(
+            "SELECT unixepoch(last_ingested_at) AS startedAt FROM ingest_source WHERE path = ?1",
+          )
+          .get(transcript) as { startedAt: number };
+        writeFileSync(sidecar, JSON.stringify({ agentType: "reviewer" }));
+        utimesSync(sidecar, startedAt - 0.01, startedAt - 0.01);
+        expect(sync(db, config)).toMatchObject({ ingested: 1 });
+        expect(session().agent_type).toBe("reviewer");
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    test("a transcript too large to checkpoint is re-read once per metadata change", () => {
+      const { config, db, transcript, sidecar, session } = seedSubagent();
+      try {
+        appendFileSync(
+          transcript,
+          `${JSON.stringify({
+            type: "assistant",
+            uuid: "a-many",
+            requestId: "req-many",
+            sessionId: "root",
+            timestamp: "2026-11-01T10:05:00.000Z",
+            message: {
+              role: "assistant",
+              content: Array.from({ length: MAX_CHECKPOINT_UNMATCHED_CALLS + 1 }, (_, i) => ({
+                type: "tool_use",
+                id: `call-${i}`,
+                name: "Read",
+                input: {},
+              })),
+            },
+          })}\n`,
+        );
+        expect(sync(db, config).ingested).toBe(1);
+        expect(db.query("SELECT COUNT(*) AS n FROM ingest_checkpoint").get()).toEqual({ n: 0 });
+        writeFileSync(sidecar, JSON.stringify({ agentType: "reviewer" }));
+        const tomorrow = new Date(Date.now() + 86_400_000);
+        utimesSync(sidecar, tomorrow, tomorrow);
+        expect([1, 2, 3].map(() => sync(db, config).ingested)).toEqual([1, 0, 0]);
+        expect(session().agent_type).toBe("reviewer");
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    test("changed metadata leaves a deleted session alone", () => {
+      const { config, db, sidecar, session } = seedSubagent();
+      try {
+        expect(setSessionUserState(db, session().id, "deleted")).toBe(true);
+        writeFileSync(sidecar, JSON.stringify({ agentType: "reviewer" }));
+        let tombstoned = 0;
+        const report = sync(db, config, undefined, undefined, {
+          onTombstoned: () => {
+            tombstoned += 1;
+          },
+        });
+        expect(report).toMatchObject({ ingested: 0, skipped: 1 });
+        expect(tombstoned).toBe(0);
+        expect(session()).toBeNull();
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    test("a metadata symlink does not re-ingest an unchanged transcript", () => {
+      const { dir, config, db, sidecar, session } = seedSubagent();
+      try {
+        const outside = join(dir, "outside.meta.json");
+        writeFileSync(outside, JSON.stringify({ agentType: "outside" }));
+        rmSync(sidecar);
+        symlinkSync(outside, sidecar);
+        const options = { candidatePaths: [sidecar], deferDerivedRefresh: true };
+        expect(sync(db, config, undefined, undefined, options)).toMatchObject({ skipped: 1 });
+        expect(sync(db, config)).toMatchObject({ skipped: 1 });
+        expect(session().agent_type).toBe("explorer");
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    test("an ATIF document named like metadata syncs from a root inside the Claude root", () => {
+      const { config, db } = seedSubagent();
+      try {
+        const atifDir = join(config.claudeDir, "atif");
+        mkdirSync(atifDir);
+        const document = join(atifDir, "run.meta.json");
+        writeFileSync(
+          document,
+          readFileSync(join(import.meta.dir, "..", "fixtures", "atif", "embedded.atif.json")),
+        );
+        expect(
+          sync(db, { ...config, atifDir }, undefined, undefined, { candidatePaths: [document] }),
+        ).toMatchObject({ scanned: 1, ingested: 1 });
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    test("an ATIF document that shares a transcript's name syncs with it", () => {
+      const { config, db, transcript, sidecar } = seedSubagent();
+      try {
+        writeFileSync(
+          sidecar,
+          readFileSync(join(import.meta.dir, "..", "fixtures", "atif", "embedded.atif.json")),
+        );
+        const atifDir = join(transcript, "..");
+        expect(
+          sync(db, { ...config, atifDir }, undefined, undefined, { candidatePaths: [sidecar] })
+            .scanned,
+        ).toBe(2);
+        expect(
+          db.query("SELECT COUNT(*) AS n FROM ingest_source WHERE path = ?1").get(sidecar),
+        ).toEqual({ n: 1 });
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    test("metadata without a transcript scans nothing", () => {
+      const { config, db, sidecar } = seedSubagent();
+      try {
+        const lone = sidecar.replace("agent-a", "agent-b");
+        writeFileSync(lone, JSON.stringify({ agentType: "reviewer" }));
+        expect(sync(db, config, undefined, undefined, { candidatePaths: [lone] })).toMatchObject({
+          scanned: 0,
+          failed: 0,
+        });
+      } finally {
+        closeDb(db);
+      }
+    });
   });
 
   test("materialized session reply_count, tool_call_count, and search_count match SQL fallback across appends", () => {
@@ -4332,6 +4720,741 @@ describe("Codex parent thread on append", () => {
       expect(sync(freshDb, config)).toMatchObject({ ingested: 3, failed: 0 });
       expect(link(freshDb)).toEqual({ spawn_tool_use_id: "call_b", parent: parentB });
       expect(link(db)).toEqual(link(freshDb));
+      expect(captureCanonicalSnapshot(db)).toEqual(captureCanonicalSnapshot(freshDb));
+    } finally {
+      closeDb(db);
+      closeDb(freshDb);
+    }
+  });
+});
+
+describe("forked Claude sessions with unbilled_request stay incremental", () => {
+  const attemptClaudeIncremental = (db: Database, file: string) => {
+    const prior = db
+      .query("SELECT size, mtime, session_id, ingest_revision FROM ingest_source WHERE path = ?1")
+      .get(file) as {
+      size: number;
+      mtime: number;
+      session_id: number;
+      ingest_revision: number;
+    };
+    const fd = openSync(file, "r");
+    try {
+      const statsBig = fstatSync(fd, { bigint: true });
+      return tryIncrementalIngest({
+        db,
+        fd,
+        stats: sourceFileStats(statsBig),
+        mtimeNs: statsBig.mtimeNs,
+        ctimeNs: statsBig.ctimeNs,
+        sourcePath: file,
+        tool: "claude_code",
+        archived: false,
+        priorSize: prior.size,
+        priorMtime: prior.mtime,
+        priorSessionId: prior.session_id,
+        ingestRevision: prior.ingest_revision,
+        expectedRevision: INGEST_PIPELINE_REVISION,
+        sidecarMeta: null,
+        codexTitles: new Map(),
+      });
+    } finally {
+      closeSync(fd);
+    }
+  };
+
+  test("appends to a forked session with unbilled_request read only anchors plus delta and preserve row IDs", () => {
+    const { dir, dbPath, config } = freshCase();
+    const parentFile = join(config.claudeDir, "proj", "c-parent-inc.jsonl");
+    const forkFile = join(config.claudeDir, "proj", "c-fork-inc.jsonl");
+    const pad = "x".repeat(4_000);
+    const makeRecord = (
+      sessionId: string,
+      turn: number,
+      msgId: string,
+      reqId: string,
+      ts: string,
+      forkedFrom?: string,
+    ) =>
+      `${JSON.stringify({
+        type: "user",
+        uuid: `u-${sessionId}-${turn}`,
+        sessionId,
+        cwd: "/home/dev/work/app",
+        timestamp: ts,
+        ...(forkedFrom != null ? { forkedFrom: { sessionId: forkedFrom } } : {}),
+        message: { role: "user", content: `Prompt ${turn} ${pad}` },
+      })}\n${JSON.stringify({
+        type: "assistant",
+        uuid: `a-${sessionId}-${turn}`,
+        parentUuid: `u-${sessionId}-${turn}`,
+        requestId: reqId,
+        sessionId,
+        cwd: "/home/dev/work/app",
+        timestamp: ts,
+        ...(forkedFrom != null ? { forkedFrom: { sessionId: forkedFrom } } : {}),
+        message: {
+          id: msgId,
+          role: "assistant",
+          model: "claude-sonnet-4-6",
+          stop_reason: "end_turn",
+          usage: {
+            input_tokens: 1_000 + turn,
+            output_tokens: 200,
+            cache_read_input_tokens: 5_000,
+            cache_creation_input_tokens: 100,
+          },
+          content: [
+            { type: "thinking", thinking: `Reason ${turn}` },
+            { type: "text", text: `Answer ${turn} ${pad}` },
+          ],
+        },
+      })}\n`;
+
+    writeFileSync(
+      parentFile,
+      makeRecord(
+        "c-parent-inc",
+        1,
+        "msg_shared_inc_1",
+        "req_shared_inc_1",
+        "2026-11-01T10:00:00.000Z",
+      ) +
+        makeRecord(
+          "c-parent-inc",
+          2,
+          "msg_shared_inc_2",
+          "req_shared_inc_2",
+          "2026-11-01T10:01:00.000Z",
+        ),
+    );
+
+    let forkContent =
+      makeRecord(
+        "c-fork-inc",
+        1,
+        "msg_shared_inc_1",
+        "req_shared_inc_1",
+        "2026-11-01T10:00:00.000Z",
+        "c-parent-inc",
+      ) +
+      makeRecord(
+        "c-fork-inc",
+        2,
+        "msg_shared_inc_2",
+        "req_shared_inc_2",
+        "2026-11-01T10:01:00.000Z",
+        "c-parent-inc",
+      );
+    for (let t = 3; t <= 35; t += 1) {
+      const min = String(t).padStart(2, "0");
+      forkContent += makeRecord(
+        "c-fork-inc",
+        t,
+        `msg_fork_own_${t}`,
+        `req_fork_own_${t}`,
+        `2026-11-01T10:${min}:00.000Z`,
+      );
+    }
+    writeFileSync(forkFile, forkContent);
+    const initialForkBytes = Buffer.byteLength(forkContent);
+    expect(initialForkBytes).toBeGreaterThan(250_000);
+
+    const db = openDb(dbPath);
+    const freshDb = openDb(join(dir, "fresh.db"));
+    try {
+      expect(sync(db, config).ingested).toBe(2);
+      const forkSession = db
+        .query("SELECT id FROM session WHERE source_session_id = 'c-fork-inc'")
+        .get() as { id: number };
+      expect(
+        (
+          db
+            .query("SELECT COUNT(*) AS n FROM unbilled_request WHERE session_id = ?1")
+            .get(forkSession.id) as { n: number }
+        ).n,
+      ).toBe(2);
+      const msgIdsBefore = (
+        db
+          .query("SELECT id FROM message WHERE session_id = ?1 ORDER BY seq")
+          .all(forkSession.id) as { id: number }[]
+      ).map((r) => r.id);
+
+      const appended = makeRecord(
+        "c-fork-inc",
+        36,
+        "msg_fork_own_36",
+        "req_fork_own_36",
+        "2026-11-01T10:36:00.000Z",
+      );
+      appendFileSync(forkFile, appended);
+
+      const incResult = attemptClaudeIncremental(db, forkFile);
+      expect(incResult.kind).toBe("ingested");
+
+      appendFileSync(
+        forkFile,
+        makeRecord(
+          "c-fork-inc",
+          37,
+          "msg_fork_own_37",
+          "req_fork_own_37",
+          "2026-11-01T10:37:00.000Z",
+        ),
+      );
+      const readSpy = spyOn(fs, "readSync");
+      try {
+        expect(
+          sync(db, config, undefined, undefined, {
+            candidatePaths: [forkFile],
+            deferDerivedRefresh: true,
+          }).ingested,
+        ).toBe(1);
+        const bytesRead = readSpy.mock.results.reduce(
+          (sum, result) => sum + (typeof result.value === "number" ? result.value : 0),
+          0,
+        );
+        expect(bytesRead).toBeGreaterThan(0);
+        expect(bytesRead).toBeLessThan(initialForkBytes / 4);
+      } finally {
+        readSpy.mockRestore();
+      }
+
+      const msgIdsAfter = (
+        db
+          .query("SELECT id FROM message WHERE session_id = ?1 ORDER BY seq")
+          .all(forkSession.id) as { id: number }[]
+      ).map((r) => r.id);
+      expect(msgIdsAfter.slice(0, msgIdsBefore.length)).toEqual(msgIdsBefore);
+
+      const cpRow = db
+        .query("SELECT state_blob FROM ingest_checkpoint WHERE path = ?1")
+        .get(forkFile) as { state_blob: Uint8Array } | null;
+      expect(cpRow).not.toBeNull();
+      if (cpRow == null) throw new Error("expected checkpoint row");
+      const cp = JSON.parse(new TextDecoder().decode(Bun.zstdDecompressSync(cpRow.state_blob))) as {
+        economics: { valid: boolean };
+        claudeUnbilledFingerprint?: string;
+      };
+      expect(cp.economics.valid).toBe(true);
+      expect(cp.claudeUnbilledFingerprint).toBeDefined();
+
+      expect(sync(freshDb, config).ingested).toBe(2);
+      assertDatabaseIntegrity(db);
+      expect(captureCanonicalSnapshot(db)).toEqual(captureCanonicalSnapshot(freshDb));
+    } finally {
+      closeDb(db);
+      closeDb(freshDb);
+    }
+  });
+
+  test("forked session stays incremental after a late parent arrives and claims copied requests", () => {
+    const { dir, dbPath, config } = freshCase();
+    const parentFile = join(config.claudeDir, "proj", "c-late-parent.jsonl");
+    const forkFile = join(config.claudeDir, "proj", "c-late-fork.jsonl");
+    const line = (
+      sessionId: string,
+      turn: number,
+      msgId: string,
+      reqId: string,
+      ts: string,
+      forkedFrom?: string,
+    ) =>
+      `${JSON.stringify({
+        type: "user",
+        uuid: `u-${sessionId}-${turn}`,
+        sessionId,
+        cwd: "/home/dev/work/app",
+        timestamp: ts,
+        ...(forkedFrom != null ? { forkedFrom: { sessionId: forkedFrom } } : {}),
+        message: { role: "user", content: `Turn ${turn}` },
+      })}\n${JSON.stringify({
+        type: "assistant",
+        uuid: `a-${sessionId}-${turn}`,
+        parentUuid: `u-${sessionId}-${turn}`,
+        requestId: reqId,
+        sessionId,
+        cwd: "/home/dev/work/app",
+        timestamp: ts,
+        ...(forkedFrom != null ? { forkedFrom: { sessionId: forkedFrom } } : {}),
+        message: {
+          id: msgId,
+          role: "assistant",
+          model: "claude-sonnet-4-6",
+          stop_reason: "end_turn",
+          usage: {
+            input_tokens: 800,
+            output_tokens: 150,
+            cache_read_input_tokens: 2000,
+            cache_creation_input_tokens: 0,
+          },
+          content: [
+            { type: "thinking", thinking: `Plan ${turn}` },
+            { type: "text", text: `Done ${turn}` },
+          ],
+        },
+      })}\n`;
+
+    writeFileSync(
+      forkFile,
+      line(
+        "c-late-fork",
+        1,
+        "msg_late_1",
+        "req_late_1",
+        "2026-11-01T10:00:00.000Z",
+        "c-late-parent",
+      ) + line("c-late-fork", 2, "msg_late_own_2", "req_late_own_2", "2026-11-01T10:05:00.000Z"),
+    );
+
+    const db = openDb(dbPath);
+    const freshDb = openDb(join(dir, "fresh.db"));
+    try {
+      expect(sync(db, config).ingested).toBe(1);
+
+      writeFileSync(
+        parentFile,
+        line("c-late-parent", 1, "msg_late_1", "req_late_1", "2026-11-01T10:00:00.000Z"),
+      );
+      expect(sync(db, config).ingested).toBe(1);
+
+      const forkSession = db
+        .query("SELECT id FROM session WHERE source_session_id = 'c-late-fork'")
+        .get() as { id: number };
+      const msgIdsBefore = (
+        db
+          .query("SELECT id FROM message WHERE session_id = ?1 ORDER BY seq")
+          .all(forkSession.id) as { id: number }[]
+      ).map((r) => r.id);
+
+      appendFileSync(
+        forkFile,
+        line("c-late-fork", 3, "msg_late_own_3", "req_late_own_3", "2026-11-01T10:10:00.000Z"),
+      );
+      expect(attemptClaudeIncremental(db, forkFile).kind).toBe("ingested");
+
+      appendFileSync(
+        forkFile,
+        line("c-late-fork", 4, "msg_late_own_4", "req_late_own_4", "2026-11-01T10:15:00.000Z"),
+      );
+      expect(attemptClaudeIncremental(db, forkFile).kind).toBe("ingested");
+
+      const msgIdsAfter = (
+        db
+          .query("SELECT id FROM message WHERE session_id = ?1 ORDER BY seq")
+          .all(forkSession.id) as { id: number }[]
+      ).map((r) => r.id);
+      expect(msgIdsAfter.slice(0, msgIdsBefore.length)).toEqual(msgIdsBefore);
+
+      expect(sync(freshDb, config).ingested).toBe(2);
+      assertDatabaseIntegrity(db);
+      expect(captureCanonicalSnapshot(db)).toEqual(captureCanonicalSnapshot(freshDb));
+    } finally {
+      closeDb(db);
+      closeDb(freshDb);
+    }
+  });
+
+  test("forked session with an SDK result record falls back cleanly and matches fresh ingest", () => {
+    const { dir, dbPath, config } = freshCase();
+    const parentFile = join(config.claudeDir, "proj", "c-sdk-parent.jsonl");
+    const forkFile = join(config.claudeDir, "proj", "c-sdk-fork.jsonl");
+    const turn = (
+      sessionId: string,
+      msgId: string,
+      reqId: string,
+      ts: string,
+      forkedFrom?: string,
+    ) =>
+      `${JSON.stringify({
+        type: "user",
+        uuid: `u-${sessionId}-${msgId}`,
+        sessionId,
+        cwd: "/home/dev/work/app",
+        timestamp: ts,
+        ...(forkedFrom != null ? { forkedFrom: { sessionId: forkedFrom } } : {}),
+        message: { role: "user", content: `Prompt ${msgId}` },
+      })}\n${JSON.stringify({
+        type: "assistant",
+        uuid: `a-${sessionId}-${msgId}`,
+        parentUuid: `u-${sessionId}-${msgId}`,
+        requestId: reqId,
+        sessionId,
+        cwd: "/home/dev/work/app",
+        timestamp: ts,
+        ...(forkedFrom != null ? { forkedFrom: { sessionId: forkedFrom } } : {}),
+        message: {
+          id: msgId,
+          role: "assistant",
+          model: "claude-sonnet-4-6",
+          stop_reason: "end_turn",
+          usage: {
+            input_tokens: 500,
+            output_tokens: 100,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+          },
+          content: [{ type: "text", text: `Reply ${msgId}` }],
+        },
+      })}\n`;
+
+    writeFileSync(
+      parentFile,
+      turn("c-sdk-parent", "msg_sdk_shared", "req_sdk_shared", "2026-11-01T10:00:00.000Z"),
+    );
+    writeFileSync(
+      forkFile,
+      turn(
+        "c-sdk-fork",
+        "msg_sdk_shared",
+        "req_sdk_shared",
+        "2026-11-01T10:00:00.000Z",
+        "c-sdk-parent",
+      ) + turn("c-sdk-fork", "msg_sdk_own", "req_sdk_own", "2026-11-01T10:02:00.000Z"),
+    );
+
+    const db = openDb(dbPath);
+    const freshDb = openDb(join(dir, "fresh.db"));
+    try {
+      expect(sync(db, config).ingested).toBe(2);
+      appendFileSync(
+        forkFile,
+        `${JSON.stringify({
+          type: "result",
+          sessionId: "c-sdk-fork",
+          timestamp: "2026-11-01T10:03:00.000Z",
+          usage: {
+            input_tokens: 500,
+            output_tokens: 100,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+          },
+        })}\n`,
+      );
+      expect(attemptClaudeIncremental(db, forkFile).kind).toBe("fallback");
+      expect(sync(db, config).ingested).toBe(1);
+      expect(sync(freshDb, config).ingested).toBe(2);
+      assertDatabaseIntegrity(db);
+      expect(captureCanonicalSnapshot(db)).toEqual(captureCanonicalSnapshot(freshDb));
+    } finally {
+      closeDb(db);
+      closeDb(freshDb);
+    }
+  });
+});
+
+describe("bounded full-parse memory and per-row diff writes", () => {
+  test("streaming full parse reads in bounded chunks without retaining scanned lines", () => {
+    const { dbPath, config } = freshCase();
+    const file = join(config.claudeDir, "proj", "c-stream-large.jsonl");
+    const unicodePad = "αβγδεζηθ🚀".repeat(500);
+    const lines: string[] = [];
+    for (let i = 1; i <= 140; i += 1) {
+      const min = String(Math.floor(i / 60)).padStart(2, "0");
+      const sec = String(i % 60).padStart(2, "0");
+      lines.push(
+        JSON.stringify({
+          type: "user",
+          uuid: `u-stream-${i}`,
+          sessionId: "c-stream-large",
+          cwd: "/home/dev/work/app",
+          timestamp: `2026-11-01T10:${min}:${sec}.000Z`,
+          message: { role: "user", content: `Prompt ${i} ${unicodePad}` },
+        }),
+      );
+      lines.push(
+        JSON.stringify({
+          type: "assistant",
+          uuid: `a-stream-${i}`,
+          parentUuid: `u-stream-${i}`,
+          requestId: `req_stream_${i}`,
+          sessionId: "c-stream-large",
+          cwd: "/home/dev/work/app",
+          timestamp: `2026-11-01T10:${min}:${sec}.500Z`,
+          message: {
+            id: `msg_stream_${i}`,
+            role: "assistant",
+            model: "claude-sonnet-4-6",
+            stop_reason: "end_turn",
+            usage: {
+              input_tokens: 500 + i,
+              output_tokens: 100,
+              cache_read_input_tokens: 0,
+              cache_creation_input_tokens: 0,
+            },
+            content: [{ type: "text", text: `Reply ${i} ${unicodePad}` }],
+          },
+        }),
+      );
+    }
+    const content = Buffer.from(`${lines.join("\n")}\n`);
+    writeFileSync(file, content);
+    const fileSize = content.byteLength;
+    expect(fileSize).toBeGreaterThan(2_500_000);
+
+    const fd = openSync(file, "r");
+    let streamed: ReturnType<typeof parseFullForCheckpointFromFd>;
+    const readSpy = spyOn(fs, "readSync");
+    try {
+      streamed = parseFullForCheckpointFromFd({
+        tool: "claude_code",
+        fd,
+        size: fileSize,
+        sourcePath: file,
+        stem: "c-stream-large",
+        archived: false,
+        sidecarMeta: null,
+        codexTitles: new Map(),
+      });
+      const requestedLengths = readSpy.mock.calls.map((call) =>
+        Number((call as readonly unknown[])[3] ?? 0),
+      );
+      expect(requestedLengths.length).toBeGreaterThanOrEqual(3);
+      expect(Math.max(...requestedLengths)).toBeLessThanOrEqual(1024 * 1024);
+    } finally {
+      readSpy.mockRestore();
+      closeSync(fd);
+    }
+
+    expect(streamed.kind).toBe("ok");
+    if (streamed.kind !== "ok") throw new Error("expected ok result");
+    expect("lines" in streamed.result.scanned).toBe(false);
+
+    const inMemory = parseFullForCheckpoint({
+      tool: "claude_code",
+      sourcePath: file,
+      stem: "c-stream-large",
+      rawBuffer: content,
+      archived: false,
+      sidecarMeta: null,
+      codexTitles: new Map(),
+    });
+    expect(streamed.result.prefixHash).toBe(inMemory.prefixHash);
+    expect(streamed.result.scanned).toEqual(inMemory.scanned);
+    expect(streamed.result.parsed).toEqual(inMemory.parsed);
+
+    const db = openDb(dbPath);
+    try {
+      const syncReadSpy = spyOn(fs, "readSync");
+      try {
+        expect(sync(db, config).ingested).toBe(1);
+        const maxReadDuringSync = Math.max(
+          0,
+          ...syncReadSpy.mock.calls.map((call) => Number((call as readonly unknown[])[3] ?? 0)),
+        );
+        expect(maxReadDuringSync).toBeGreaterThan(0);
+        expect(maxReadDuringSync).toBeLessThanOrEqual(1024 * 1024);
+      } finally {
+        syncReadSpy.mockRestore();
+      }
+      assertDatabaseIntegrity(db);
+    } finally {
+      closeDb(db);
+    }
+  });
+
+  test("scanLinesFromFd matches scanLinesFromBuffer across empty, no-newline, and torn-tail inputs", () => {
+    const { dir } = freshCase();
+    const cases: { name: string; bytes: Buffer }[] = [
+      { name: "empty", bytes: Buffer.alloc(0) },
+      { name: "single-lf", bytes: Buffer.from("\n") },
+      { name: "two-lines-lf", bytes: Buffer.from('{"a":1}\n{"b":2}\n') },
+      { name: "valid-tail-no-lf", bytes: Buffer.from('{"a":1}\n{"b":2}') },
+      { name: "blank-tail", bytes: Buffer.from('{"a":1}\n   ') },
+      { name: "torn-json-tail", bytes: Buffer.from('{"a":1}\n{"b":') },
+      {
+        name: "torn-utf8-tail",
+        bytes: Buffer.concat([Buffer.from('{"a":1}\n'), Buffer.from([0xf0, 0x9f])]),
+      },
+      {
+        name: "records-longer-than-a-chunk",
+        bytes: Buffer.from(
+          `{"a":1}\n{"b":"${"é🚀".repeat(500_000)}"}\n\n{"c":"${"z".repeat(2_500_000)}"}\n{"d":4}\n`,
+        ),
+      },
+      {
+        name: "long-valid-tail-no-lf",
+        bytes: Buffer.from(`{"a":1}\n{"b":"${"é🚀".repeat(500_000)}"}`),
+      },
+      {
+        name: "newline-is-first-byte-of-a-chunk",
+        bytes: Buffer.from(`"${"x".repeat(1024 * 1024 - 2)}"\n{"b":2}\n`),
+      },
+    ];
+    for (const c of cases) {
+      const path = join(dir, `${c.name}.jsonl`);
+      writeFileSync(path, c.bytes);
+      const fd = openSync(path, "r");
+      const gotLines: { line: string; lineNo: number }[] = [];
+      let fdMeta: ReturnType<typeof scanLinesFromFd>;
+      try {
+        fdMeta = scanLinesFromFd(fd, c.bytes.length, (line, lineNo) => {
+          gotLines.push({ line, lineNo });
+        });
+      } finally {
+        closeSync(fd);
+      }
+      const bufScanned = scanLinesFromBuffer(c.bytes, 0, 1);
+      const { lines: expectedLines, ...expectedMeta } = bufScanned;
+      expect(fdMeta).toEqual(expectedMeta);
+      expect(gotLines).toEqual(expectedLines);
+    }
+  });
+
+  test.each([
+    ["finished", "\n"],
+    ["unfinished", ""],
+  ])("copies a long %s record once, however many chunks it spans", (name, ending) => {
+    const { dir } = freshCase();
+    const path = join(dir, `long-${name}.jsonl`);
+    const content = Buffer.from(`"${"x".repeat(8 * 1024 * 1024)}"${ending}`);
+    writeFileSync(path, content);
+    const fd = openSync(path, "r");
+    const concat = spyOn(Buffer, "concat");
+    try {
+      const lengths: number[] = [];
+      scanLinesFromFd(fd, content.byteLength, (line) => {
+        lengths.push(line.length);
+      });
+      expect(lengths).toEqual([content.byteLength - ending.length]);
+      const joinedBytes = concat.mock.results.reduce(
+        (total, result) => total + (result.value as Buffer).byteLength,
+        0,
+      );
+      expect(joinedBytes).toBeLessThanOrEqual(content.byteLength);
+    } finally {
+      concat.mockRestore();
+      closeSync(fd);
+    }
+  });
+
+  test("in-place diff write streams message, block, and tool_call payloads per row instead of loading whole sessions", () => {
+    const { dir, dbPath, config } = freshCase();
+    const file = join(config.claudeDir, "proj", "c-per-row-diff.jsonl");
+    const bigResult = `tool-output-${"payload-line-".repeat(300)}`;
+    const makeToolTurn = (idx: number, toolName: string, resultSuffix: string) =>
+      `${JSON.stringify({
+        type: "user",
+        uuid: `u-diff-${idx}`,
+        sessionId: "c-per-row-diff",
+        cwd: "/home/dev/work/app",
+        timestamp: `2026-11-01T10:0${idx}:00.000Z`,
+        message: { role: "user", content: `Run tool ${idx} ${"q".repeat(1500)}` },
+      })}\n${JSON.stringify({
+        type: "assistant",
+        uuid: `a-diff-${idx}`,
+        parentUuid: `u-diff-${idx}`,
+        requestId: `req_diff_${idx}`,
+        sessionId: "c-per-row-diff",
+        cwd: "/home/dev/work/app",
+        timestamp: `2026-11-01T10:0${idx}:01.000Z`,
+        message: {
+          id: `msg_diff_${idx}`,
+          role: "assistant",
+          model: "claude-sonnet-4-6",
+          stop_reason: "tool_use",
+          usage: {
+            input_tokens: 1000,
+            output_tokens: 120,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+          },
+          content: [
+            {
+              type: "tool_use",
+              id: `tu_${idx}`,
+              name: toolName,
+              input: { file_path: `/home/dev/work/app/f${idx}.ts`, content: "z".repeat(1500) },
+            },
+          ],
+        },
+      })}\n${JSON.stringify({
+        type: "user",
+        uuid: `tr-diff-${idx}`,
+        parentUuid: `a-diff-${idx}`,
+        sessionId: "c-per-row-diff",
+        cwd: "/home/dev/work/app",
+        timestamp: `2026-11-01T10:0${idx}:02.000Z`,
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: `tu_${idx}`,
+              content: `${bigResult}${resultSuffix}`,
+            },
+          ],
+        },
+      })}\n`;
+
+    writeFileSync(
+      file,
+      makeToolTurn(1, "Read", "-v1") +
+        makeToolTurn(2, "Edit", "-v1") +
+        makeToolTurn(3, "Bash", "-v1"),
+    );
+
+    const db = openDb(dbPath);
+    const freshDb = openDb(join(dir, "fresh.db"));
+    try {
+      expect(sync(db, config).ingested).toBe(1);
+      const session = db
+        .query("SELECT id FROM session WHERE source_session_id = 'c-per-row-diff'")
+        .get() as { id: number };
+      const turn1MsgIdsBefore = (
+        db
+          .query("SELECT id FROM message WHERE session_id = ?1 ORDER BY seq LIMIT 3")
+          .all(session.id) as { id: number }[]
+      ).map((r) => r.id);
+
+      writeFileSync(file, makeToolTurn(1, "Read", "-v1") + makeToolTurn(2, "Edit", "-v2"));
+      utimesSync(file, Date.now() / 1000 + 10, Date.now() / 1000 + 10);
+      db.query("UPDATE ingest_source SET ingest_revision = 0 WHERE path = ?1").run(file);
+      db.query("DELETE FROM ingest_checkpoint WHERE path = ?1").run(file);
+
+      const preparedSql: string[] = [];
+      const prepSpy = spyOn(db, "prepare");
+      try {
+        expect(
+          sync(db, config, undefined, undefined, {
+            candidatePaths: [file],
+            deferDerivedRefresh: true,
+          }).ingested,
+        ).toBe(1);
+        for (const call of prepSpy.mock.calls) {
+          if (typeof call[0] === "string") {
+            preparedSql.push(call[0].replace(/\s+/g, " ").trim());
+          }
+        }
+      } finally {
+        prepSpy.mockRestore();
+      }
+
+      expect(
+        preparedSql.some((sql) =>
+          /SELECT[^;]*\braw\b[^;]*FROM message WHERE session_id/i.test(sql),
+        ),
+      ).toBe(false);
+      expect(
+        preparedSql.some((sql) =>
+          /SELECT[^;]*\btool_result\b[^;]*FROM block WHERE session_id/i.test(sql),
+        ),
+      ).toBe(false);
+      expect(
+        preparedSql.some((sql) =>
+          /SELECT[^;]*\binput\b[^;]*FROM tool_call WHERE session_id/i.test(sql),
+        ),
+      ).toBe(false);
+
+      const turn1MsgIdsAfter = (
+        db
+          .query("SELECT id FROM message WHERE session_id = ?1 ORDER BY seq LIMIT 3")
+          .all(session.id) as { id: number }[]
+      ).map((r) => r.id);
+      expect(turn1MsgIdsAfter).toEqual(turn1MsgIdsBefore);
+
+      expect(sync(freshDb, config).ingested).toBe(1);
+      assertDatabaseIntegrity(db);
       expect(captureCanonicalSnapshot(db)).toEqual(captureCanonicalSnapshot(freshDb));
     } finally {
       closeDb(db);

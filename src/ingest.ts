@@ -31,14 +31,22 @@ import {
   type FullParseWithCheckpointResult,
   type FullWriteArtifact,
   isIncrementalTool,
-  parseFullForCheckpoint,
-  readSourceBuffer,
+  parseFullForCheckpointFromFd,
   type SourceFileStats,
   sourceFileStats,
   tryIncrementalIngest,
 } from "./incremental-ingest.ts";
 import { FILE_LIMIT_MESSAGE, readSourceFile } from "./ingest-limits.ts";
-import { asBoolean, asInteger, asString, byteLength, canonicalJson, get } from "./json.ts";
+import {
+  asBoolean,
+  asInteger,
+  asString,
+  assertJsonDepth,
+  byteLength,
+  canonicalJson,
+  get,
+  isObject,
+} from "./json.ts";
 import { getDecantLogger } from "./logging.ts";
 import {
   backfillCopilotCompactionMetadata,
@@ -70,7 +78,7 @@ import { regenerate as regenerateRecommendations } from "./recommendations.ts";
 import { resolveProjectRemotes } from "./repo-remote.ts";
 import { inheritDeletedSessionTombstone } from "./session-user-state.ts";
 import { parseAtifDocument } from "./sources/atif.ts";
-import { parseClaudeSession } from "./sources/claude.ts";
+import { claudeSidecarMatchesSession, parseClaudeSession } from "./sources/claude.ts";
 import { forkHistoryStart, parseCodexSession } from "./sources/codex.ts";
 import { parseCopilotSession } from "./sources/copilot.ts";
 import {
@@ -194,6 +202,7 @@ interface Prepared {
   mtime: number;
   size: number;
   hash?: string | null;
+  readStartedAt?: number;
 }
 
 interface ToolUseBlock {
@@ -299,9 +308,15 @@ function discoverConfiguredCandidatePaths(
   const out: SourceFile[] = [];
   for (const rawPath of candidatePaths) {
     const name = pathBasename(rawPath);
-    if (isRegularFileNoSymlinks(config.claudeDir, rawPath) && isSessionJsonl(name)) {
-      out.push({ tool: "claude_code", path: rawPath, archived: false });
-      continue;
+    const transcriptPath = claudeTranscriptPath(rawPath);
+    if (
+      isRegularFileNoSymlinks(config.claudeDir, transcriptPath) &&
+      isSessionJsonl(pathBasename(transcriptPath))
+    ) {
+      out.push({ tool: "claude_code", path: transcriptPath, archived: false });
+      if (transcriptPath === rawPath) {
+        continue;
+      }
     }
     if (isRegularFileNoSymlinks(codexSessionsDir, rawPath) && isCodexRollout(name)) {
       out.push({ tool: "codex", path: rawPath, archived: false });
@@ -691,6 +706,7 @@ export function sync(
   const files = targeted
     ? discoverConfiguredCandidatePaths(config, candidatePaths)
     : discover(config);
+  const namedPaths = new Set(candidatePaths);
   const needsCodexTitles = files.some((file) => file.tool === "codex");
   const titles = needsCodexTitles ? codexTitles(config) : new Map<string, string>();
   const mcpServers = new OpenCodeMcpServerNames({
@@ -716,6 +732,8 @@ export function sync(
   let touchedOpenCode = false;
   let touchedProject = false;
   let ingestedAtStatisticsRefresh = 0;
+  let fullParseBytesSinceGc = 0;
+  let totalFullParseBytes = 0;
   const emitProgress = (): void =>
     onProgress?.({
       scanned: inspected,
@@ -768,6 +786,13 @@ export function sync(
             for (const sid of outcome.sessionIds) {
               options?.onSessionChanged?.(sid);
             }
+            const bytes = outcome.bytes ?? 1024 * 1024;
+            fullParseBytesSinceGc += bytes;
+            totalFullParseBytes += bytes;
+            if (fullParseBytesSinceGc >= INGEST_GC_THRESHOLD_BYTES) {
+              reclaimIngestMemory();
+              fullParseBytesSinceGc = 0;
+            }
           } else if (outcome.kind === "failed") {
             report.failed += 1;
             if (outcome.sessionIds != null && outcome.sessionIds.length > 0) {
@@ -794,6 +819,8 @@ export function sync(
           continue;
         }
         let bypassCoarseSkip = false;
+        let changedSidecar: Json | null = null;
+        const readStartedAt = Math.trunc(Date.now() / 1000);
         for (let fileAttempt = 0; fileAttempt < MAX_FILE_CONFLICT_ATTEMPTS; fileAttempt += 1) {
           const skipCoarseCheck = bypassCoarseSkip;
           bypassCoarseSkip = false;
@@ -810,7 +837,7 @@ export function sync(
           let statsBig: BigIntStats | null = null;
           let priorSnapshot: ExpectedIngestSourcePrior = { exists: false };
           let content: string | null = null;
-          let rawBuffer: Buffer | null = null;
+          let checkpointFull: FullParseWithCheckpointResult | undefined;
           let sidecarMeta: Json | null = null;
           let fileAction: "parse" | "done" | "retry" = "parse";
           try {
@@ -822,9 +849,12 @@ export function sync(
               ingest_revision: number;
               session_id: number | null;
               hash: string | null;
+              ingested_at: number | null;
             }>(
               db,
-              "SELECT size, mtime, ingest_revision, session_id, hash FROM ingest_source WHERE path = ?1",
+              `SELECT size, mtime, ingest_revision, session_id, hash,
+                      unixepoch(last_ingested_at) AS ingested_at
+               FROM ingest_source WHERE path = ?1`,
               [file.path],
             );
             priorSnapshot =
@@ -838,18 +868,23 @@ export function sync(
                     sessionId: prior.session_id,
                     hash: prior.hash,
                   };
-            if (
+            const transcriptUnchanged =
               !skipCoarseCheck &&
               prior != null &&
               prior.size === stats.size &&
               prior.mtime === mtimeSecs(stats) &&
-              prior.ingest_revision === INGEST_PIPELINE_REVISION
-            ) {
+              prior.ingest_revision === INGEST_PIPELINE_REVISION;
+            if (transcriptUnchanged && file.tool === "claude_code") {
+              changedSidecar = changedClaudeSidecar(db, file.path, prior, namedPaths);
+            }
+            if (transcriptUnchanged && changedSidecar == null) {
               report.skipped += 1;
               fileAction = "done";
             } else if (isIncrementalTool(file.tool)) {
               if (file.tool === "claude_code") {
-                sidecarMeta = readClaudeSidecarMeta(file.path);
+                sidecarMeta = transcriptUnchanged
+                  ? changedSidecar
+                  : (readClaudeSidecarMeta(file.path) ?? changedSidecar);
               }
               if (
                 prior != null &&
@@ -872,6 +907,7 @@ export function sync(
                   expectedRevision: INGEST_PIPELINE_REVISION,
                   sidecarMeta,
                   codexTitles: titles,
+                  readStartedAt,
                 });
                 if (inc.kind === "conflict") {
                   if (inc.liveChanged) {
@@ -905,8 +941,18 @@ export function sync(
                 }
               }
               if (fileAction === "parse") {
-                const limitedBuf = readSourceBuffer(fd, stats.size);
-                if (limitedBuf === null) {
+                const stem = fileStem(file.path);
+                const fullRes = parseFullForCheckpointFromFd({
+                  tool: file.tool,
+                  fd,
+                  size: stats.size,
+                  sourcePath: file.path,
+                  stem: file.tool === "pi" ? piSessionIdFromStem(stem) : stem,
+                  archived: file.archived,
+                  sidecarMeta,
+                  codexTitles: titles,
+                });
+                if (fullRes.kind === "oversized") {
                   report.failed += 1;
                   logger.warning("Source file could not be read.", {
                     "event.name": "decant.ingest.source_read_failed",
@@ -914,8 +960,11 @@ export function sync(
                     "error.message": FILE_LIMIT_MESSAGE,
                   });
                   fileAction = "done";
+                } else if (fullRes.kind === "short_read") {
+                  bypassCoarseSkip = true;
+                  fileAction = "retry";
                 } else {
-                  rawBuffer = limitedBuf;
+                  checkpointFull = fullRes.result;
                 }
               }
             } else {
@@ -994,22 +1043,13 @@ export function sync(
 
           const stem = fileStem(file.path);
           let parsed: ParsedSession;
-          let checkpointFull: FullParseWithCheckpointResult | undefined;
           let totalLineCount: number;
-          if (isIncrementalTool(file.tool) && rawBuffer != null) {
-            checkpointFull = parseFullForCheckpoint({
-              tool: file.tool,
-              sourcePath: file.path,
-              stem: file.tool === "pi" ? piSessionIdFromStem(stem) : stem,
-              rawBuffer,
-              archived: file.archived,
-              sidecarMeta,
-              codexTitles: titles,
-            });
+          if (checkpointFull != null) {
             parsed = checkpointFull.parsed;
             totalLineCount = checkpointFull.scanned.totalLines;
           } else {
             const textContent = content ?? "";
+            content = null;
             if (file.tool === "claude_code") {
               parsed = parseClaudeSession(stem, textContent, {
                 sourcePath: file.path,
@@ -1041,6 +1081,7 @@ export function sync(
             lineCount: totalLineCount,
             mtime: mtimeSecs(stats),
             size: stats.size,
+            readStartedAt,
           };
 
           const outcome = writeIngestedFileIfPriorMatches(
@@ -1051,6 +1092,8 @@ export function sync(
             statsBig,
             checkpointFull,
           );
+          const ingestedBytes = stats.size;
+          checkpointFull = undefined;
           if (outcome.kind === "conflict") {
             if (fileAttempt + 1 >= MAX_FILE_CONFLICT_ATTEMPTS) {
               report.skipped += 1;
@@ -1081,7 +1124,13 @@ export function sync(
               options?.onSessionChanged?.(peerId);
             }
           }
+          fullParseBytesSinceGc += ingestedBytes;
+          totalFullParseBytes += ingestedBytes;
           break;
+        }
+        if (fullParseBytesSinceGc >= INGEST_GC_THRESHOLD_BYTES) {
+          reclaimIngestMemory();
+          fullParseBytesSinceGc = 0;
         }
       } finally {
         inspected += 1;
@@ -1098,6 +1147,9 @@ export function sync(
   }
 
   if (!report.cancelled) {
+    if (totalFullParseBytes >= INGEST_GC_THRESHOLD_BYTES) {
+      reclaimIngestMemory();
+    }
     refreshDerivedState(db, report, repriced, {
       lineageMayHaveChanged,
       touchedCopilot,
@@ -1251,7 +1303,7 @@ export function upsertSession(
 type SessionSyncOutcome =
   | { kind: "skipped" }
   | { kind: "tombstoned" | "failed"; sessionIds?: number[] }
-  | { kind: "ingested"; issues: Issue[]; sessionIds: number[] };
+  | { kind: "ingested"; issues: Issue[]; sessionIds: number[]; bytes?: number };
 
 const WITHOUT_CATALOG = "|no-catalog";
 
@@ -1643,6 +1695,7 @@ function syncCursorStore(db: Database, file: SourceFile): SessionSyncOutcome {
         kind: "ingested",
         issues: parsed.issues,
         sessionIds: [outcome.sessionId, ...outcome.affectedSessionIds],
+        bytes: signature.size,
       };
 }
 
@@ -1767,6 +1820,7 @@ function syncAtifFile(db: Database, file: SourceFile): SessionSyncOutcome {
     kind: "ingested",
     issues: [...root.issues, ...issues],
     sessionIds: [rootOutcome.sessionId, ...rootOutcome.affectedSessionIds, ...subSessionIds],
+    bytes: stats.size,
   };
 }
 
@@ -2807,11 +2861,12 @@ function writeIngestSource(
        path, tool, size, mtime, ingest_revision, session_id, line_count, status,
        last_ingested_at, hash
      )
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, datetime('now'), ?9)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+             COALESCE(datetime(?10, 'unixepoch'), datetime('now')), ?9)
      ON CONFLICT(path) DO UPDATE SET
        tool = ?2, size = ?3, mtime = ?4, hash = ?9, ingest_revision = ?5,
        session_id = ?6, line_count = ?7, status = ?8, error = NULL,
-       last_ingested_at = datetime('now')`,
+       last_ingested_at = excluded.last_ingested_at`,
     [
       prepared.file.path,
       prepared.file.tool,
@@ -2822,6 +2877,7 @@ function writeIngestSource(
       prepared.lineCount,
       status,
       prepared.hash ?? null,
+      prepared.readStartedAt ?? null,
     ],
   );
 }
@@ -3174,7 +3230,8 @@ function writeSession(
       blockId: number;
       order: number;
       isError: boolean | null;
-      text: string;
+      outputPreview: string;
+      outputBytes: number;
       timestamp: string | null;
     }[]
   >();
@@ -3244,54 +3301,28 @@ function writeSession(
     timestamp: string | null;
   }
 
-  let existingMsgBySeq: Map<number, ExistingMsgRow> | null = null;
-  let existingBlocksByMsg: Map<number, Map<number, ExistingBlockRow>> | null = null;
-  let existingCallsByCallBlock: Map<number | null, ExistingToolCallRow[]> | null = null;
+  let existingMsgIdBySeq: Map<number, number> | null = null;
+  let remainingToolCallIds: Set<number> | null = null;
   let existingRefsByMsg: Map<number | null, ExistingFileRefRow[]> | null = null;
   const blocksToDelete: number[] = [];
   const messagesToDelete: number[] = [];
 
   if (useDiff) {
-    existingMsgBySeq = new Map();
-    for (const row of queryRows<ExistingMsgRow>(
+    existingMsgIdBySeq = new Map();
+    for (const row of queryRows<{ id: number; seq: number }>(
       db,
-      `SELECT id, seq, source_uuid, parent_source_uuid, role, model, stop_reason, timestamp,
-              input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
-              raw, raw_meta, raw_bytes
-         FROM message WHERE session_id = ?1 ORDER BY seq`,
+      "SELECT id, seq FROM message WHERE session_id = ?1 ORDER BY seq",
       [sessionId],
     )) {
-      existingMsgBySeq.set(row.seq, row);
+      existingMsgIdBySeq.set(row.seq, row.id);
     }
-    existingBlocksByMsg = new Map();
-    for (const row of queryRows<ExistingBlockRow>(
+    remainingToolCallIds = new Set();
+    for (const row of queryRows<{ id: number }>(
       db,
-      `SELECT id, message_id, ordinal, type, text, tool_name, tool_use_id, tool_input, tool_result, tool_result_bytes
-         FROM block WHERE session_id = ?1 ORDER BY message_id, ordinal`,
+      "SELECT id FROM tool_call WHERE session_id = ?1",
       [sessionId],
     )) {
-      let byOrd = existingBlocksByMsg.get(row.message_id);
-      if (byOrd == null) {
-        byOrd = new Map();
-        existingBlocksByMsg.set(row.message_id, byOrd);
-      }
-      byOrd.set(row.ordinal, row);
-    }
-    existingCallsByCallBlock = new Map();
-    for (const row of queryRows<ExistingToolCallRow>(
-      db,
-      `SELECT id, message_id, call_block_id, result_block_id, tool_kind, tool_name,
-              mcp_server, tool_base_name, tool_use_id, input, input_bytes, is_error,
-              has_result, output_preview, output_bytes, duration_ms, ordinal, timestamp
-         FROM tool_call WHERE session_id = ?1 ORDER BY id`,
-      [sessionId],
-    )) {
-      let list = existingCallsByCallBlock.get(row.call_block_id);
-      if (list == null) {
-        list = [];
-        existingCallsByCallBlock.set(row.call_block_id, list);
-      }
-      list.push(row);
+      remainingToolCallIds.add(row.id);
     }
     existingRefsByMsg = new Map();
     for (const row of queryRows<ExistingFileRefRow>(
@@ -3309,6 +3340,20 @@ function writeSession(
     }
   }
 
+  const selectExistingMsg = useDiff
+    ? db.prepare<ExistingMsgRow, [number]>(
+        `SELECT id, seq, source_uuid, parent_source_uuid, role, model, stop_reason, timestamp,
+                input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                raw, raw_meta, raw_bytes
+           FROM message WHERE id = ?1`,
+      )
+    : null;
+  const selectExistingBlocks = useDiff
+    ? db.prepare<ExistingBlockRow, [number]>(
+        `SELECT id, message_id, ordinal, type, text, tool_name, tool_use_id, tool_input, tool_result, tool_result_bytes
+           FROM block WHERE message_id = ?1 ORDER BY ordinal`,
+      )
+    : null;
   const insertMessage = db.prepare(
     `INSERT INTO message(
        session_id, seq, source_uuid, parent_source_uuid, role, model, stop_reason,
@@ -3342,17 +3387,23 @@ function writeSession(
     : null;
 
   let blockOrder = 0;
+  let writeBytesSinceGc = 0;
   try {
     for (const message of s.messages) {
       const rawJson = canonicalJson(message.raw);
+      writeBytesSinceGc += rawJson.length;
       const inTok = message.usage?.input ?? null;
       const outTok = message.usage?.output ?? null;
       const cacheReadTok = message.usage?.cacheRead ?? null;
       const cacheCreateTok = message.usage?.cacheCreation ?? null;
-      const oldMsg = existingMsgBySeq?.get(message.seq);
+      const existingMsgId = existingMsgIdBySeq?.get(message.seq);
+      const oldMsg =
+        existingMsgId != null && selectExistingMsg != null
+          ? (selectExistingMsg.get(existingMsgId) ?? undefined)
+          : undefined;
       let messageId: number;
-      if (oldMsg != null && existingMsgBySeq != null) {
-        existingMsgBySeq.delete(message.seq);
+      if (oldMsg != null && existingMsgIdBySeq != null) {
+        existingMsgIdBySeq.delete(message.seq);
         messageId = oldMsg.id;
         const rawUnchanged = matchesStoredMessageRaw(oldMsg.raw, oldMsg.raw_bytes, rawJson);
         const metaChanged =
@@ -3418,14 +3469,23 @@ function writeSession(
       }
       messageIds.push(messageId);
 
-      const oldBlocksForMsg = existingBlocksByMsg?.get(messageId);
-      if (oldBlocksForMsg != null && existingBlocksByMsg != null) {
-        existingBlocksByMsg.delete(messageId);
+      let oldBlocksForMsg: Map<number, ExistingBlockRow> | undefined;
+      if (oldMsg != null && selectExistingBlocks != null) {
+        const rows = selectExistingBlocks.all(messageId);
+        if (rows.length > 0) {
+          oldBlocksForMsg = new Map();
+          for (const row of rows) {
+            oldBlocksForMsg.set(row.ordinal, row);
+          }
+        }
       }
 
       for (const block of message.blocks) {
         const order = blockOrder++;
         const toolInputStr = block.toolInput === undefined ? null : canonicalJson(block.toolInput);
+        if (block.toolResult != null) {
+          writeBytesSinceGc += block.toolResult.length;
+        }
         const oldBlk = oldBlocksForMsg?.get(block.ordinal);
         let blockId: number;
         if (oldBlk != null && oldBlocksForMsg != null) {
@@ -3493,12 +3553,14 @@ function writeSession(
             block,
           });
         } else if (block.blockType === "tool_result" && block.toolUseId != null) {
+          const resultText = block.toolResult ?? "";
           const queue = results.get(block.toolUseId) ?? [];
           queue.push({
             blockId,
             order,
             isError: block.isError,
-            text: block.toolResult ?? "",
+            outputPreview: previewHeadTail(resultText, 500),
+            outputBytes: byteLength(resultText),
             timestamp: message.timestamp,
           });
           results.set(block.toolUseId, queue);
@@ -3510,19 +3572,33 @@ function writeSession(
           blocksToDelete.push(leftover.id);
         }
       }
+      if (writeBytesSinceGc >= WRITE_DIFF_GC_THRESHOLD_BYTES) {
+        reclaimIngestMemory();
+        writeBytesSinceGc = 0;
+      }
     }
-    if (existingMsgBySeq != null) {
-      for (const leftover of existingMsgBySeq.values()) {
-        messagesToDelete.push(leftover.id);
+    if (existingMsgIdBySeq != null) {
+      for (const leftoverId of existingMsgIdBySeq.values()) {
+        messagesToDelete.push(leftoverId);
       }
     }
   } finally {
+    selectExistingBlocks?.finalize();
+    selectExistingMsg?.finalize();
     updateBlock?.finalize();
     insertBlock.finalize();
     updateMessage?.finalize();
     insertMessage.finalize();
   }
 
+  const selectExistingCalls = useDiff
+    ? db.prepare<ExistingToolCallRow, [number]>(
+        `SELECT id, message_id, call_block_id, result_block_id, tool_kind, tool_name,
+                mcp_server, tool_base_name, tool_use_id, input, input_bytes, is_error,
+                has_result, output_preview, output_bytes, duration_ms, ordinal, timestamp
+           FROM tool_call WHERE call_block_id = ?1 ORDER BY id`,
+      )
+    : null;
   const insertToolCall = db.prepare(
     `INSERT INTO tool_call(
        session_id, message_id, call_block_id, result_block_id, tool_kind, tool_name,
@@ -3558,20 +3634,19 @@ function writeSession(
       if (id != null) resultTaken.set(id, taken + 1);
       const resultBlockId = result?.blockId ?? null;
       const isError = result?.isError ?? null;
-      const output = result?.text ?? null;
       const input = call.block.toolInput === undefined ? null : canonicalJson(call.block.toolInput);
       const inputBytes = input == null ? null : byteLength(input);
       const isErrorNum = isError == null ? null : Number(isError);
       const hasResult = Number(resultBlockId != null);
-      const outputPreview = output == null ? null : previewHeadTail(output, 500);
-      const outputBytes = output == null ? null : byteLength(output);
+      const outputPreview = result?.outputPreview ?? null;
+      const outputBytes = result?.outputBytes ?? null;
       const resultTimestamp = result?.timestamp ?? null;
       const durationMs = durationBetween(call.timestamp, resultTimestamp);
 
-      const oldCalls = existingCallsByCallBlock?.get(call.callBlockId);
-      if (oldCalls != null && existingCallsByCallBlock != null) {
-        existingCallsByCallBlock.delete(call.callBlockId);
-      }
+      const oldCalls =
+        selectExistingCalls != null && remainingToolCallIds != null && remainingToolCallIds.size > 0
+          ? selectExistingCalls.all(call.callBlockId)
+          : undefined;
 
       let oldIdx = 0;
       const syncCallRow = (
@@ -3595,6 +3670,7 @@ function writeSession(
       ): number => {
         const oldRow = oldCalls?.[oldIdx++];
         if (oldRow != null) {
+          remainingToolCallIds?.delete(oldRow.id);
           const same =
             oldRow.message_id === msgId &&
             oldRow.call_block_id === callBlockId &&
@@ -3745,18 +3821,20 @@ function writeSession(
       if (oldCalls != null && deleteToolCall != null) {
         for (let i = oldIdx; i < oldCalls.length; i += 1) {
           const oldCall = oldCalls[i];
-          if (oldCall != null) deleteToolCall.run(oldCall.id);
+          if (oldCall != null) {
+            remainingToolCallIds?.delete(oldCall.id);
+            deleteToolCall.run(oldCall.id);
+          }
         }
       }
     }
-    if (existingCallsByCallBlock != null && deleteToolCall != null) {
-      for (const leftoverList of existingCallsByCallBlock.values()) {
-        for (const leftover of leftoverList) {
-          deleteToolCall.run(leftover.id);
-        }
+    if (remainingToolCallIds != null && deleteToolCall != null) {
+      for (const leftoverId of remainingToolCallIds) {
+        deleteToolCall.run(leftoverId);
       }
     }
   } finally {
+    selectExistingCalls?.finalize();
     deleteToolCall?.finalize();
     updateToolCall?.finalize();
     insertToolCall.finalize();
@@ -4325,11 +4403,64 @@ function hasPathSegment(path: string, segment: string): boolean {
   return path.split(/[\\/]+/).includes(segment);
 }
 
+const CLAUDE_SIDECAR_SUFFIX = ".meta.json";
+
+function claudeSidecarPath(transcriptPath: string): string {
+  return `${transcriptPath.slice(0, -".jsonl".length)}${CLAUDE_SIDECAR_SUFFIX}`;
+}
+
+function claudeTranscriptPath(path: string): string {
+  return path.endsWith(CLAUDE_SIDECAR_SUFFIX)
+    ? `${path.slice(0, -CLAUDE_SIDECAR_SUFFIX.length)}.jsonl`
+    : path;
+}
+
+/** Linux stamps files from a coarse clock that runs behind `Date.now()`, and
+ * exFAT rounds to two seconds. */
+const FILE_CLOCK_LAG_SECS = 2;
+
+function changedClaudeSidecar(
+  db: Database,
+  path: string,
+  prior: { session_id: number | null; ingested_at: number | null },
+  namedPaths: ReadonlySet<string>,
+): Json | null {
+  if (prior.session_id == null) {
+    return null;
+  }
+  const sidecarPath = claudeSidecarPath(path);
+  let stats: Stats | undefined;
+  try {
+    stats = lstatSync(sidecarPath, { throwIfNoEntry: false });
+  } catch {
+    return null;
+  }
+  if (
+    stats?.isFile() !== true ||
+    (!namedPaths.has(sidecarPath) &&
+      mtimeSecs(stats) < (prior.ingested_at ?? 0) - FILE_CLOCK_LAG_SECS)
+  ) {
+    return null;
+  }
+  const meta = readClaudeSidecarMeta(path);
+  if (!isObject(meta)) {
+    return null;
+  }
+  const session = queryRow<{ raw_meta: string | null }>(
+    db,
+    "SELECT raw_meta FROM session WHERE id = ?1 AND source_path = ?2",
+    [prior.session_id, path],
+  );
+  return session == null || claudeSidecarMatchesSession(meta, parseObject(session.raw_meta) ?? null)
+    ? null
+    : meta;
+}
+
 function readClaudeSidecarMeta(path: string): Json | null {
   if (!path.endsWith(".jsonl")) {
     return null;
   }
-  const metaPath = `${path.slice(0, -".jsonl".length)}.meta.json`;
+  const metaPath = claudeSidecarPath(path);
   let content: string;
   try {
     content = readFileSync(metaPath, "utf8");
@@ -4337,7 +4468,9 @@ function readClaudeSidecarMeta(path: string): Json | null {
     return null;
   }
   try {
-    return JSON.parse(content) as Json;
+    const meta = JSON.parse(content) as Json;
+    assertJsonDepth(meta);
+    return meta;
   } catch {
     return null;
   }
@@ -4382,6 +4515,15 @@ function codexTitles(config: IngestConfig): Map<string, string> {
     } catch {}
   }
   return titles;
+}
+
+const INGEST_GC_THRESHOLD_BYTES = 16 * 1024 * 1024;
+const WRITE_DIFF_GC_THRESHOLD_BYTES = 16 * 1024 * 1024;
+
+function reclaimIngestMemory(): void {
+  if (typeof Bun !== "undefined" && typeof Bun.gc === "function") {
+    Bun.gc(true);
+  }
 }
 
 function fileStem(path: string): string {

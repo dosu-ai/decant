@@ -2743,6 +2743,7 @@ export interface TryIncrementalInput {
   expectedRevision: number;
   sidecarMeta: Json | null;
   codexTitles: ReadonlyMap<string, string>;
+  readStartedAt?: number;
 }
 
 export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAttemptResult {
@@ -3985,7 +3986,7 @@ export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAtt
               line_count = ?6,
               status = ?7,
               error = NULL,
-              last_ingested_at = datetime('now')
+              last_ingested_at = COALESCE(datetime(?8, 'unixepoch'), datetime('now'))
         WHERE path = ?1`,
         [
           sourcePath,
@@ -3995,6 +3996,7 @@ export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAtt
           sessionId,
           scanned.totalLines,
           status,
+          input.readStartedAt ?? null,
         ],
       );
 

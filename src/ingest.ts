@@ -37,7 +37,16 @@ import {
   tryIncrementalIngest,
 } from "./incremental-ingest.ts";
 import { FILE_LIMIT_MESSAGE, readSourceFile } from "./ingest-limits.ts";
-import { asBoolean, asInteger, asString, byteLength, canonicalJson, get } from "./json.ts";
+import {
+  asBoolean,
+  asInteger,
+  asString,
+  assertJsonDepth,
+  byteLength,
+  canonicalJson,
+  get,
+  isObject,
+} from "./json.ts";
 import { getDecantLogger } from "./logging.ts";
 import {
   backfillCopilotCompactionMetadata,
@@ -69,7 +78,7 @@ import { regenerate as regenerateRecommendations } from "./recommendations.ts";
 import { resolveProjectRemotes } from "./repo-remote.ts";
 import { inheritDeletedSessionTombstone } from "./session-user-state.ts";
 import { parseAtifDocument } from "./sources/atif.ts";
-import { parseClaudeSession } from "./sources/claude.ts";
+import { claudeSidecarMatchesSession, parseClaudeSession } from "./sources/claude.ts";
 import { forkHistoryStart, parseCodexSession } from "./sources/codex.ts";
 import { parseCopilotSession } from "./sources/copilot.ts";
 import {
@@ -193,6 +202,7 @@ interface Prepared {
   mtime: number;
   size: number;
   hash?: string | null;
+  readStartedAt?: number;
 }
 
 interface ToolUseBlock {
@@ -298,9 +308,15 @@ function discoverConfiguredCandidatePaths(
   const out: SourceFile[] = [];
   for (const rawPath of candidatePaths) {
     const name = pathBasename(rawPath);
-    if (isRegularFileNoSymlinks(config.claudeDir, rawPath) && isSessionJsonl(name)) {
-      out.push({ tool: "claude_code", path: rawPath, archived: false });
-      continue;
+    const transcriptPath = claudeTranscriptPath(rawPath);
+    if (
+      isRegularFileNoSymlinks(config.claudeDir, transcriptPath) &&
+      isSessionJsonl(pathBasename(transcriptPath))
+    ) {
+      out.push({ tool: "claude_code", path: transcriptPath, archived: false });
+      if (transcriptPath === rawPath) {
+        continue;
+      }
     }
     if (isRegularFileNoSymlinks(codexSessionsDir, rawPath) && isCodexRollout(name)) {
       out.push({ tool: "codex", path: rawPath, archived: false });
@@ -690,6 +706,7 @@ export function sync(
   const files = targeted
     ? discoverConfiguredCandidatePaths(config, candidatePaths)
     : discover(config);
+  const namedPaths = new Set(candidatePaths);
   const needsCodexTitles = files.some((file) => file.tool === "codex");
   const titles = needsCodexTitles ? codexTitles(config) : new Map<string, string>();
   const mcpServers = new OpenCodeMcpServerNames({
@@ -802,6 +819,8 @@ export function sync(
           continue;
         }
         let bypassCoarseSkip = false;
+        let changedSidecar: Json | null = null;
+        const readStartedAt = Math.trunc(Date.now() / 1000);
         for (let fileAttempt = 0; fileAttempt < MAX_FILE_CONFLICT_ATTEMPTS; fileAttempt += 1) {
           const skipCoarseCheck = bypassCoarseSkip;
           bypassCoarseSkip = false;
@@ -830,9 +849,12 @@ export function sync(
               ingest_revision: number;
               session_id: number | null;
               hash: string | null;
+              ingested_at: number | null;
             }>(
               db,
-              "SELECT size, mtime, ingest_revision, session_id, hash FROM ingest_source WHERE path = ?1",
+              `SELECT size, mtime, ingest_revision, session_id, hash,
+                      unixepoch(last_ingested_at) AS ingested_at
+               FROM ingest_source WHERE path = ?1`,
               [file.path],
             );
             priorSnapshot =
@@ -846,18 +868,23 @@ export function sync(
                     sessionId: prior.session_id,
                     hash: prior.hash,
                   };
-            if (
+            const transcriptUnchanged =
               !skipCoarseCheck &&
               prior != null &&
               prior.size === stats.size &&
               prior.mtime === mtimeSecs(stats) &&
-              prior.ingest_revision === INGEST_PIPELINE_REVISION
-            ) {
+              prior.ingest_revision === INGEST_PIPELINE_REVISION;
+            if (transcriptUnchanged && file.tool === "claude_code") {
+              changedSidecar = changedClaudeSidecar(db, file.path, prior, namedPaths);
+            }
+            if (transcriptUnchanged && changedSidecar == null) {
               report.skipped += 1;
               fileAction = "done";
             } else if (isIncrementalTool(file.tool)) {
               if (file.tool === "claude_code") {
-                sidecarMeta = readClaudeSidecarMeta(file.path);
+                sidecarMeta = transcriptUnchanged
+                  ? changedSidecar
+                  : (readClaudeSidecarMeta(file.path) ?? changedSidecar);
               }
               if (
                 prior != null &&
@@ -880,6 +907,7 @@ export function sync(
                   expectedRevision: INGEST_PIPELINE_REVISION,
                   sidecarMeta,
                   codexTitles: titles,
+                  readStartedAt,
                 });
                 if (inc.kind === "conflict") {
                   if (inc.liveChanged) {
@@ -1053,6 +1081,7 @@ export function sync(
             lineCount: totalLineCount,
             mtime: mtimeSecs(stats),
             size: stats.size,
+            readStartedAt,
           };
 
           const outcome = writeIngestedFileIfPriorMatches(
@@ -2832,11 +2861,12 @@ function writeIngestSource(
        path, tool, size, mtime, ingest_revision, session_id, line_count, status,
        last_ingested_at, hash
      )
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, datetime('now'), ?9)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+             COALESCE(datetime(?10, 'unixepoch'), datetime('now')), ?9)
      ON CONFLICT(path) DO UPDATE SET
        tool = ?2, size = ?3, mtime = ?4, hash = ?9, ingest_revision = ?5,
        session_id = ?6, line_count = ?7, status = ?8, error = NULL,
-       last_ingested_at = datetime('now')`,
+       last_ingested_at = excluded.last_ingested_at`,
     [
       prepared.file.path,
       prepared.file.tool,
@@ -2847,6 +2877,7 @@ function writeIngestSource(
       prepared.lineCount,
       status,
       prepared.hash ?? null,
+      prepared.readStartedAt ?? null,
     ],
   );
 }
@@ -4372,11 +4403,64 @@ function hasPathSegment(path: string, segment: string): boolean {
   return path.split(/[\\/]+/).includes(segment);
 }
 
+const CLAUDE_SIDECAR_SUFFIX = ".meta.json";
+
+function claudeSidecarPath(transcriptPath: string): string {
+  return `${transcriptPath.slice(0, -".jsonl".length)}${CLAUDE_SIDECAR_SUFFIX}`;
+}
+
+function claudeTranscriptPath(path: string): string {
+  return path.endsWith(CLAUDE_SIDECAR_SUFFIX)
+    ? `${path.slice(0, -CLAUDE_SIDECAR_SUFFIX.length)}.jsonl`
+    : path;
+}
+
+/** Linux stamps files from a coarse clock that runs behind `Date.now()`, and
+ * exFAT rounds to two seconds. */
+const FILE_CLOCK_LAG_SECS = 2;
+
+function changedClaudeSidecar(
+  db: Database,
+  path: string,
+  prior: { session_id: number | null; ingested_at: number | null },
+  namedPaths: ReadonlySet<string>,
+): Json | null {
+  if (prior.session_id == null) {
+    return null;
+  }
+  const sidecarPath = claudeSidecarPath(path);
+  let stats: Stats | undefined;
+  try {
+    stats = lstatSync(sidecarPath, { throwIfNoEntry: false });
+  } catch {
+    return null;
+  }
+  if (
+    stats?.isFile() !== true ||
+    (!namedPaths.has(sidecarPath) &&
+      mtimeSecs(stats) < (prior.ingested_at ?? 0) - FILE_CLOCK_LAG_SECS)
+  ) {
+    return null;
+  }
+  const meta = readClaudeSidecarMeta(path);
+  if (!isObject(meta)) {
+    return null;
+  }
+  const session = queryRow<{ raw_meta: string | null }>(
+    db,
+    "SELECT raw_meta FROM session WHERE id = ?1 AND source_path = ?2",
+    [prior.session_id, path],
+  );
+  return session == null || claudeSidecarMatchesSession(meta, parseObject(session.raw_meta) ?? null)
+    ? null
+    : meta;
+}
+
 function readClaudeSidecarMeta(path: string): Json | null {
   if (!path.endsWith(".jsonl")) {
     return null;
   }
-  const metaPath = `${path.slice(0, -".jsonl".length)}.meta.json`;
+  const metaPath = claudeSidecarPath(path);
   let content: string;
   try {
     content = readFileSync(metaPath, "utf8");
@@ -4384,7 +4468,9 @@ function readClaudeSidecarMeta(path: string): Json | null {
     return null;
   }
   try {
-    return JSON.parse(content) as Json;
+    const meta = JSON.parse(content) as Json;
+    assertJsonDepth(meta);
+    return meta;
   } catch {
     return null;
   }

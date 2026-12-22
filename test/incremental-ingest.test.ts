@@ -45,6 +45,7 @@ import {
   type SyncReport,
   sync,
 } from "../src/ingest.ts";
+import { MAX_JSON_DEPTH } from "../src/json.ts";
 import type { Issue } from "../src/model.ts";
 import { getSession, search } from "../src/query.ts";
 import { ReadConnection } from "../src/read-connection.ts";
@@ -460,6 +461,390 @@ describe("serve watch & cache incremental helpers", () => {
     } finally {
       closeDb(db);
     }
+  });
+
+  describe("Claude metadata beside an unchanged transcript", () => {
+    function seedSubagent() {
+      const { dir, dbPath, config } = freshCase();
+      const subagents = join(config.claudeDir, "proj", "root", "subagents");
+      mkdirSync(subagents, { recursive: true });
+      const transcript = join(subagents, "agent-a.jsonl");
+      const sidecar = join(subagents, "agent-a.meta.json");
+      writeFileSync(transcript, claudeTurn("root", 1, "req-1"));
+      writeFileSync(sidecar, JSON.stringify({ agentType: "explorer" }));
+      const longAgo = new Date("2026-01-01T00:00:00Z");
+      utimesSync(sidecar, longAgo, longAgo);
+      const db = openDb(dbPath);
+      expect(sync(db, config).ingested).toBe(1);
+      const session = () =>
+        db.query("SELECT id, agent_type FROM session").get() as { id: number; agent_type: string };
+      return { dir, config, db, transcript, sidecar, session, longAgo };
+    }
+
+    test("a targeted sync naming the metadata file re-reads its transcript's session", () => {
+      const { config, db, sidecar, session, longAgo } = seedSubagent();
+      try {
+        const { id } = session();
+        writeFileSync(sidecar, JSON.stringify({ agentType: "reviewer" }));
+        utimesSync(sidecar, longAgo, longAgo);
+        const options = { candidatePaths: [sidecar], deferDerivedRefresh: true };
+        expect(sync(db, config, undefined, undefined, options)).toMatchObject({
+          scanned: 1,
+          ingested: 1,
+        });
+        expect(session()).toEqual({ id, agent_type: "reviewer" });
+        expect(sync(db, config, undefined, undefined, options)).toMatchObject({
+          scanned: 1,
+          ingested: 0,
+          skipped: 1,
+        });
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    test("naming a transcript and its metadata file scans the transcript once", () => {
+      const { config, db, transcript, sidecar, session } = seedSubagent();
+      try {
+        appendFileSync(transcript, claudeTurn("root", 2, "req-2"));
+        writeFileSync(sidecar, JSON.stringify({ agentType: "reviewer" }));
+        expect(
+          sync(db, config, undefined, undefined, {
+            candidatePaths: [transcript, sidecar],
+            deferDerivedRefresh: true,
+          }),
+        ).toMatchObject({ scanned: 1, ingested: 1 });
+        expect(session().agent_type).toBe("reviewer");
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    test("a full scan picks up metadata changed since the last ingest, once", () => {
+      const { config, db, sidecar, session } = seedSubagent();
+      try {
+        expect(sync(db, config)).toMatchObject({ ingested: 0, skipped: 1 });
+        writeFileSync(sidecar, JSON.stringify({ agentType: "reviewer" }));
+        expect(sync(db, config)).toMatchObject({ ingested: 1, skipped: 0 });
+        expect(session().agent_type).toBe("reviewer");
+        expect(sync(db, config)).toMatchObject({ ingested: 0, skipped: 1 });
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    test("removed or half-written metadata keeps what the archive has", () => {
+      const { config, db, sidecar, session } = seedSubagent();
+      try {
+        const options = { candidatePaths: [sidecar], deferDerivedRefresh: true };
+        writeFileSync(sidecar, '{"agentType":');
+        expect(sync(db, config, undefined, undefined, options)).toMatchObject({ skipped: 1 });
+        expect(sync(db, config)).toMatchObject({ skipped: 1 });
+        rmSync(sidecar);
+        expect(sync(db, config, undefined, undefined, options)).toMatchObject({ skipped: 1 });
+        expect(sync(db, config)).toMatchObject({ skipped: 1 });
+        expect(session().agent_type).toBe("explorer");
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    test("a full scan recovers metadata written while its transcript was being ingested", () => {
+      const { config, db, transcript, sidecar, session } = seedSubagent();
+      const read = fs.readFileSync;
+      let raced = false;
+      let racedAt = 0;
+      const spy = spyOn(fs, "readFileSync").mockImplementation(((...args: [string]) => {
+        const data = read(...args);
+        if (args[0] === sidecar && !raced) {
+          raced = true;
+          writeFileSync(sidecar, JSON.stringify({ agentType: "reviewer" }));
+          racedAt = Math.trunc(Date.now() / 1000);
+          Bun.sleepSync(1_100);
+        }
+        return data;
+      }) as typeof fs.readFileSync);
+      try {
+        appendFileSync(transcript, claudeTurn("root", 2, "req-2"));
+        expect(sync(db, config)).toMatchObject({ ingested: 1 });
+        expect(raced).toBe(true);
+        const { startedAt } = db
+          .query(
+            "SELECT unixepoch(last_ingested_at) AS startedAt FROM ingest_source WHERE path = ?1",
+          )
+          .get(transcript) as { startedAt: number };
+        expect(startedAt).toBeLessThanOrEqual(racedAt);
+        expect(session().agent_type).toBe("explorer");
+        expect(sync(db, config)).toMatchObject({ ingested: 1 });
+        expect(session().agent_type).toBe("reviewer");
+      } finally {
+        spy.mockRestore();
+        closeDb(db);
+      }
+    });
+
+    test("a full scan recovers metadata that a slow retry could not read", () => {
+      const { config, db, transcript, sidecar, session } = seedSubagent();
+      writeFileSync(sidecar, JSON.stringify({ agentType: "reviewer" }));
+      const now = Date.now;
+      let clockOffset = 0;
+      const clock = spyOn(Date, "now").mockImplementation(() => now() + clockOffset);
+      const read = fs.readFileSync;
+      let reads = 0;
+      const spy = spyOn(fs, "readFileSync").mockImplementation(((...args: [string]) => {
+        if (args[0] !== sidecar) {
+          return read(...args);
+        }
+        reads += 1;
+        if (reads === 2) {
+          throw Object.assign(new Error("busy"), { code: "EBUSY" });
+        }
+        const data = read(...args);
+        if (reads === 1) {
+          writeFileSync(sidecar, JSON.stringify({ agentType: "planner" }));
+          appendFileSync(transcript, claudeTurn("root", 2, "req-2"));
+          clockOffset = 10_000;
+        }
+        return data;
+      }) as typeof fs.readFileSync);
+      try {
+        expect(sync(db, config)).toMatchObject({ ingested: 1 });
+        expect(reads).toBe(2);
+        expect(session().agent_type).toBe("reviewer");
+        expect(sync(db, config)).toMatchObject({ ingested: 1 });
+        expect(session().agent_type).toBe("planner");
+      } finally {
+        spy.mockRestore();
+        clock.mockRestore();
+        closeDb(db);
+      }
+    });
+
+    test("metadata truncated after it was validated is not lost", () => {
+      const { config, db, sidecar, session } = seedSubagent();
+      writeFileSync(sidecar, JSON.stringify({ agentType: "reviewer" }));
+      const read = fs.readFileSync;
+      const spy = spyOn(fs, "readFileSync").mockImplementation(((...args: [string]) => {
+        const data = read(...args);
+        if (args[0] === sidecar) {
+          writeFileSync(sidecar, '{"agentType":');
+        }
+        return data;
+      }) as typeof fs.readFileSync);
+      try {
+        expect(
+          sync(db, config, undefined, undefined, {
+            candidatePaths: [sidecar],
+            deferDerivedRefresh: true,
+          }),
+        ).toMatchObject({ ingested: 1 });
+        expect(session().agent_type).toBe("reviewer");
+      } finally {
+        spy.mockRestore();
+        closeDb(db);
+      }
+    });
+
+    for (const replacement of ["an array", "a symlink"]) {
+      test(`metadata replaced by ${replacement} after it was validated is not read again`, () => {
+        const { dir, config, db, sidecar, session } = seedSubagent();
+        const outside = join(dir, "outside.meta.json");
+        writeFileSync(outside, JSON.stringify({ agentType: "outside" }));
+        writeFileSync(sidecar, JSON.stringify({ agentType: "reviewer" }));
+        const read = fs.readFileSync;
+        let replaced = false;
+        const spy = spyOn(fs, "readFileSync").mockImplementation(((...args: [string]) => {
+          const data = read(...args);
+          if (args[0] === sidecar && !replaced) {
+            replaced = true;
+            rmSync(sidecar);
+            if (replacement === "a symlink") {
+              symlinkSync(outside, sidecar);
+            } else {
+              writeFileSync(sidecar, "[]");
+            }
+          }
+          return data;
+        }) as typeof fs.readFileSync);
+        try {
+          expect(sync(db, config)).toMatchObject({ ingested: 1 });
+          expect(replaced).toBe(true);
+          expect(session().agent_type).toBe("reviewer");
+          expect(sync(db, config)).toMatchObject({ ingested: 0 });
+          expect(session().agent_type).toBe("reviewer");
+        } finally {
+          spy.mockRestore();
+          closeDb(db);
+        }
+      });
+    }
+
+    test("metadata nested too deeply does not stop other transcripts from syncing", () => {
+      const { config, db, transcript, sidecar, session } = seedSubagent();
+      const nested = (depth: number) =>
+        `{"agentType":"reviewer","unused":${"[".repeat(depth)}0${"]".repeat(depth)}}`;
+      try {
+        for (const depth of [MAX_JSON_DEPTH, MAX_JSON_DEPTH + 1, 200_000]) {
+          writeFileSync(sidecar, nested(depth));
+          expect(
+            sync(db, config, undefined, undefined, {
+              candidatePaths: [sidecar],
+              deferDerivedRefresh: true,
+            }),
+          ).toMatchObject({ ingested: 0, failed: 0 });
+          const other = join(config.claudeDir, "proj", `other-${depth}.jsonl`);
+          writeFileSync(other, claudeTurn(`other-${depth}`, 1, `req-${depth}`));
+          expect(sync(db, config)).toMatchObject({ ingested: 1, failed: 0 });
+          expect(session().agent_type).toBe("explorer");
+        }
+        for (const depth of [MAX_JSON_DEPTH - 1, MAX_JSON_DEPTH - 2, MAX_JSON_DEPTH - 3]) {
+          writeFileSync(sidecar, nested(depth));
+          appendFileSync(transcript, claudeTurn("root", depth, `req-near-${depth}`));
+          expect(sync(db, config)).toMatchObject({ ingested: 1, failed: 0 });
+          expect(session().agent_type).toBe("reviewer");
+        }
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    test("a full scan recovers metadata stamped just before the read started", () => {
+      const { config, db, transcript, sidecar, session } = seedSubagent();
+      try {
+        const { startedAt } = db
+          .query(
+            "SELECT unixepoch(last_ingested_at) AS startedAt FROM ingest_source WHERE path = ?1",
+          )
+          .get(transcript) as { startedAt: number };
+        writeFileSync(sidecar, JSON.stringify({ agentType: "reviewer" }));
+        utimesSync(sidecar, startedAt - 0.01, startedAt - 0.01);
+        expect(sync(db, config)).toMatchObject({ ingested: 1 });
+        expect(session().agent_type).toBe("reviewer");
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    test("a transcript too large to checkpoint is re-read once per metadata change", () => {
+      const { config, db, transcript, sidecar, session } = seedSubagent();
+      try {
+        appendFileSync(
+          transcript,
+          `${JSON.stringify({
+            type: "assistant",
+            uuid: "a-many",
+            requestId: "req-many",
+            sessionId: "root",
+            timestamp: "2026-11-01T10:05:00.000Z",
+            message: {
+              role: "assistant",
+              content: Array.from({ length: MAX_CHECKPOINT_UNMATCHED_CALLS + 1 }, (_, i) => ({
+                type: "tool_use",
+                id: `call-${i}`,
+                name: "Read",
+                input: {},
+              })),
+            },
+          })}\n`,
+        );
+        expect(sync(db, config).ingested).toBe(1);
+        expect(db.query("SELECT COUNT(*) AS n FROM ingest_checkpoint").get()).toEqual({ n: 0 });
+        writeFileSync(sidecar, JSON.stringify({ agentType: "reviewer" }));
+        const tomorrow = new Date(Date.now() + 86_400_000);
+        utimesSync(sidecar, tomorrow, tomorrow);
+        expect([1, 2, 3].map(() => sync(db, config).ingested)).toEqual([1, 0, 0]);
+        expect(session().agent_type).toBe("reviewer");
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    test("changed metadata leaves a deleted session alone", () => {
+      const { config, db, sidecar, session } = seedSubagent();
+      try {
+        expect(setSessionUserState(db, session().id, "deleted")).toBe(true);
+        writeFileSync(sidecar, JSON.stringify({ agentType: "reviewer" }));
+        let tombstoned = 0;
+        const report = sync(db, config, undefined, undefined, {
+          onTombstoned: () => {
+            tombstoned += 1;
+          },
+        });
+        expect(report).toMatchObject({ ingested: 0, skipped: 1 });
+        expect(tombstoned).toBe(0);
+        expect(session()).toBeNull();
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    test("a metadata symlink does not re-ingest an unchanged transcript", () => {
+      const { dir, config, db, sidecar, session } = seedSubagent();
+      try {
+        const outside = join(dir, "outside.meta.json");
+        writeFileSync(outside, JSON.stringify({ agentType: "outside" }));
+        rmSync(sidecar);
+        symlinkSync(outside, sidecar);
+        const options = { candidatePaths: [sidecar], deferDerivedRefresh: true };
+        expect(sync(db, config, undefined, undefined, options)).toMatchObject({ skipped: 1 });
+        expect(sync(db, config)).toMatchObject({ skipped: 1 });
+        expect(session().agent_type).toBe("explorer");
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    test("an ATIF document named like metadata syncs from a root inside the Claude root", () => {
+      const { config, db } = seedSubagent();
+      try {
+        const atifDir = join(config.claudeDir, "atif");
+        mkdirSync(atifDir);
+        const document = join(atifDir, "run.meta.json");
+        writeFileSync(
+          document,
+          readFileSync(join(import.meta.dir, "..", "fixtures", "atif", "embedded.atif.json")),
+        );
+        expect(
+          sync(db, { ...config, atifDir }, undefined, undefined, { candidatePaths: [document] }),
+        ).toMatchObject({ scanned: 1, ingested: 1 });
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    test("an ATIF document that shares a transcript's name syncs with it", () => {
+      const { config, db, transcript, sidecar } = seedSubagent();
+      try {
+        writeFileSync(
+          sidecar,
+          readFileSync(join(import.meta.dir, "..", "fixtures", "atif", "embedded.atif.json")),
+        );
+        const atifDir = join(transcript, "..");
+        expect(
+          sync(db, { ...config, atifDir }, undefined, undefined, { candidatePaths: [sidecar] })
+            .scanned,
+        ).toBe(2);
+        expect(
+          db.query("SELECT COUNT(*) AS n FROM ingest_source WHERE path = ?1").get(sidecar),
+        ).toEqual({ n: 1 });
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    test("metadata without a transcript scans nothing", () => {
+      const { config, db, sidecar } = seedSubagent();
+      try {
+        const lone = sidecar.replace("agent-a", "agent-b");
+        writeFileSync(lone, JSON.stringify({ agentType: "reviewer" }));
+        expect(sync(db, config, undefined, undefined, { candidatePaths: [lone] })).toMatchObject({
+          scanned: 0,
+          failed: 0,
+        });
+      } finally {
+        closeDb(db);
+      }
+    });
   });
 
   test("materialized session reply_count, tool_call_count, and search_count match SQL fallback across appends", () => {

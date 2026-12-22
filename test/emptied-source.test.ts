@@ -277,6 +277,13 @@ function claudeTurn(session: string, n: number, copiedFrom?: string): object[] {
 const ORIGINAL = "aaaaaaaa-0000-4000-8000-000000000001";
 const FORK = "bbbbbbbb-0000-4000-8000-000000000002";
 
+function codexPrompt(text: string): object {
+  return {
+    type: "response_item",
+    payload: { type: "message", role: "user", content: [{ type: "input_text", text }] },
+  };
+}
+
 function hermesCopy(path: string, reply: string, at: number): void {
   mkdirSync(dirname(path), { recursive: true });
   buildHermesDb(path, [
@@ -807,6 +814,70 @@ describe("a file whose session ID changes", () => {
           { source_session_id: "sess-codex-1" },
         ]);
         expect(count(db, "ingest_issue")).toBe(0);
+      });
+    });
+
+    test.each([
+      ["child of it", "sess-codex-1"],
+      ["unrelated session", null],
+    ])("keeps its session when a %s takes over the moved file", (_, parent) => {
+      const other = jsonl([
+        {
+          type: "session_meta",
+          payload: {
+            id: "sess-codex-2",
+            cwd: "/synthetic/workspace",
+            ...(parent == null ? {} : { parent_thread_id: parent, forked_from_id: parent }),
+          },
+        },
+        codexPrompt("Second session"),
+      ]);
+      const takeOver = (viaEmptyFile: boolean): unknown => {
+        let result: unknown;
+        withArchive((db, roots) => {
+          const path = join(roots.codexDir, "sessions", "rollout-sample.jsonl");
+          const target = join(roots.codexDir, "archived_sessions", "rollout-sample.jsonl");
+          if (viaEmptyFile) {
+            emptyThenMove(db, roots);
+          } else {
+            write(path, original);
+            sync(db, roots);
+            rmSync(path);
+            sync(db, roots);
+          }
+          write(target, other);
+          sync(db, roots);
+          write(target, other + jsonl([codexPrompt("Appended")]));
+          sync(db, roots);
+          db.exec("UPDATE ingest_source SET ingest_revision = 0");
+          sync(db, roots);
+          expect(sync(db, roots)).toMatchObject({ ingested: 0, issues: 0, failed: 0 });
+          result = {
+            sessions: db
+              .query(
+                `SELECT s.source_session_id, s.message_count, s.estimated_cost_usd, s.is_archived,
+                        replace(s.source_path, ?1, '') AS path, p.source_session_id AS parent
+                   FROM session s LEFT JOIN session p ON p.id = s.parent_session_id
+                  ORDER BY s.source_session_id`,
+              )
+              .all(roots.codexDir),
+            sources: db
+              .query(
+                `SELECT replace(i.path, ?1, '') AS path, i.status, s.source_session_id
+                   FROM ingest_source i LEFT JOIN session s ON s.id = i.session_id ORDER BY i.path`,
+              )
+              .all(roots.codexDir),
+          };
+        });
+        return result;
+      };
+      const kept = takeOver(true);
+      expect(kept).toEqual(takeOver(false));
+      expect(kept).toMatchObject({
+        sessions: [
+          { source_session_id: "sess-codex-1", message_count: 4 },
+          { source_session_id: "sess-codex-2", message_count: 2, parent },
+        ],
       });
     });
 

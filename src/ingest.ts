@@ -915,7 +915,7 @@ export function sync(
               prior.size === stats.size &&
               prior.mtime === mtimeSecs(stats) &&
               prior.ingest_revision === INGEST_PIPELINE_REVISION &&
-              (!isNoRecordsHash(prior.hash) || prior.hash === noRecordsHash(statsBig));
+              (!isNoRecordsHash(prior.hash) || matchesNoRecordsHash(prior.hash, statsBig));
             if (
               transcriptUnchanged &&
               file.tool === "claude_code" &&
@@ -2722,6 +2722,21 @@ function isNoRecordsHash(hash: string | null): boolean {
   return hash?.startsWith(NO_RECORDS_PREFIX) === true;
 }
 
+function matchesNoRecordsHash(hash: string | null, stats: BigIntStats): boolean {
+  const expected = noRecordsHash(stats);
+  return hash === expected || hash?.startsWith(`${expected}${MOVED_FROM}`) === true;
+}
+
+const MOVED_FROM = ":moved-from:";
+
+function originBeforeMove(hash: string | null): string | null {
+  if (hash == null || !isNoRecordsHash(hash)) {
+    return null;
+  }
+  const at = hash.indexOf(MOVED_FROM);
+  return at < 0 ? null : hash.slice(at + MOVED_FROM.length);
+}
+
 interface KeptOutcome {
   kind: "kept";
   changedSessionId: number | null;
@@ -2734,14 +2749,15 @@ function keepArchivedSessionInTx(
   parsed: ParsedSession,
 ): KeptOutcome | null {
   const { path, tool } = prepared.file;
-  const moved = followCodexMove(db, prepared.file);
+  const movedFrom = followCodexMove(db, prepared.file);
   const source = queryRow<{
     session_id: number | null;
     status: IngestStatus | null;
+    hash: string | null;
     unparsed: number;
   }>(
     db,
-    `SELECT session_id, status,
+    `SELECT session_id, status, hash,
             EXISTS (SELECT 1 FROM ingest_issue
                      WHERE source_path = ?1 AND code = 'unparsed_line') AS unparsed
        FROM ingest_source WHERE path = ?1`,
@@ -2766,19 +2782,22 @@ function keepArchivedSessionInTx(
   runStatement(db, "DELETE FROM ingest_checkpoint WHERE path = ?1", [path]);
   const hasIssues =
     queryRow(db, "SELECT 1 FROM ingest_issue WHERE source_path = ?1 LIMIT 1", [path]) != null;
+  const origin = originBeforeMove(source?.hash ?? null) ?? movedFrom;
   writeIngestSource(
     db,
-    prepared,
+    origin == null || origin === path
+      ? prepared
+      : { ...prepared, hash: `${prepared.hash}${MOVED_FROM}${origin}` },
     sessionId,
     source?.status === "skipped_deleted" ? "skipped_deleted" : hasIssues ? "ok_with_issues" : "ok",
   );
-  const changed = moved || issues.length > 0 || source?.unparsed === 1;
+  const changed = movedFrom != null || issues.length > 0 || source?.unparsed === 1;
   return { kind: "kept", changedSessionId: changed ? sessionId : null, issues };
 }
 
-function followCodexMove(db: Database, file: SourceFile): boolean {
+function followCodexMove(db: Database, file: SourceFile): string | null {
   if (file.tool !== "codex") {
-    return false;
+    return null;
   }
   const target = queryRow<{ session_id: number | null; status: IngestStatus | null }>(
     db,
@@ -2786,7 +2805,7 @@ function followCodexMove(db: Database, file: SourceFile): boolean {
     [file.path],
   );
   if (target != null && (target.session_id != null || target.status === "skipped_deleted")) {
-    return false;
+    return null;
   }
   const origins = queryRows<{ path: string; session_id: number | null }>(
     db,
@@ -2795,7 +2814,7 @@ function followCodexMove(db: Database, file: SourceFile): boolean {
   ).filter((row) => isMovedCodexFile(row.path, file));
   const origin = origins[0];
   if (origin == null || origins.length > 1) {
-    return false;
+    return null;
   }
   deleteSourceRecords(db, file.path);
   runStatement(db, "DELETE FROM ingest_checkpoint WHERE path = ?1", [origin.path]);
@@ -2809,7 +2828,44 @@ function followCodexMove(db: Database, file: SourceFile): boolean {
     file.path,
     file.archived ? 1 : 0,
   ]);
-  return true;
+  return origin.path;
+}
+
+function returnSessionToOrigin(
+  db: Database,
+  file: SourceFile,
+  parsed: ParsedSession,
+  affectedOut: number[],
+): void {
+  if (file.tool !== "codex") {
+    return;
+  }
+  const source = queryRow<{ hash: string | null; id: number }>(
+    db,
+    `SELECT i.hash, s.id
+       FROM ingest_source i JOIN session s ON s.id = i.session_id
+      WHERE i.path = ?1 AND s.source_path = ?1 AND s.source_session_id != ?2`,
+    [file.path, parsed.session.sourceSessionId],
+  );
+  const origin = originBeforeMove(source?.hash ?? null);
+  if (source == null || origin == null) {
+    return;
+  }
+  runStatement(db, "UPDATE session SET source_path = ?2, is_archived = ?3 WHERE id = ?1", [
+    source.id,
+    origin,
+    codexFolder(origin)?.name === "archived_sessions" ? 1 : 0,
+  ]);
+  runStatement(
+    db,
+    `INSERT OR IGNORE INTO ingest_source(
+       path, tool, size, mtime, ingest_revision, session_id, line_count, status, last_ingested_at
+     )
+     SELECT ?2, tool, size, mtime, ingest_revision, session_id, line_count, 'ok', last_ingested_at
+       FROM ingest_source WHERE path = ?1`,
+    [file.path, origin],
+  );
+  affectedOut.push(source.id);
 }
 
 function deleteSourceRecords(db: Database, path: string): void {
@@ -2853,6 +2909,7 @@ function writeIngestedFileInTx(
 ): { kind: "ingested"; sessionId: number; affectedSessionIds: number[] } | { kind: "tombstoned" } {
   const affectedSessionIds: number[] = [];
   releasePlaceholderSession(db, prepared.file, parsed, affectedSessionIds);
+  returnSessionToOrigin(db, prepared.file, parsed, affectedSessionIds);
   releaseMisfiledFork(db, prepared.file.path, parsed, affectedSessionIds);
   releaseReplacedCursorIdentity(db, prepared.file.path, parsed, affectedSessionIds);
   const ref = prepared.file.opencode ?? prepared.file.hermes;

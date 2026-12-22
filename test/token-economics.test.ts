@@ -14,8 +14,10 @@ import {
   aggregateEconomicsVectors,
   computeSessionEconomicsVectors,
   economicsVectorMatchesFilter,
+  emptyResponseContent,
   materializeMissingSessionEconomics,
   refreshSessionCosts,
+  responseGeneration,
   SESSION_ECONOMICS_FORMAT_VERSION,
   tokenEconomics,
   tokenEconomicsForSession,
@@ -1071,6 +1073,20 @@ describe("token economics", () => {
     expect(bounded.map((vector) => vector.id)).toEqual([1]);
     expect(aggregateEconomicsVectors([])).toEqual(tokenEconomics(db, { from: "2030-01-01" }));
     db.close();
+  });
+});
+
+describe("response generation", () => {
+  test("splits a response into exact halves so rounding stays stable", () => {
+    const content = emptyResponseContent();
+    content.weights.context = 7;
+    content.weights.communicating = 11;
+    expect(responseGeneration(45, null, content)).toEqual({
+      context: 17.5,
+      planning: 0,
+      code: 0,
+      communicating: 27.5,
+    });
   });
 });
 

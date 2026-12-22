@@ -1,10 +1,12 @@
 import { Database } from "bun:sqlite";
 import { afterAll, describe, expect, test } from "bun:test";
 import {
+  appendFileSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -14,6 +16,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { Config } from "../src/config.ts";
 import { openDb } from "../src/db.ts";
+import type { SyncOptions } from "../src/ingest.ts";
 import { listSessions } from "../src/query.ts";
 import {
   runSyncOnce,
@@ -169,6 +172,20 @@ describe("watch mode", () => {
     write(explicit);
     expect(other?.accepts("custom.db-shm")).toBe(true);
     expect(other?.poll?.()).toBe(false);
+  });
+
+  test("the Claude root ignores tool-results files that are not transcripts", () => {
+    const config = freshConfig();
+    const root = watchRoots(config).find(({ dir }) => dir === config.claudeDir);
+    expect(root?.accepts("proj/session/tool-results")).toBe(false);
+    expect(root?.accepts("proj/session/tool-results/output.txt")).toBe(false);
+    expect(root?.accepts("proj/session/tool-results/output.json")).toBe(false);
+    expect(root?.accepts("proj\\session\\tool-results\\output.txt")).toBe(false);
+    expect(root?.accepts("proj/session/tool-results/copy.jsonl")).toBe(true);
+    expect(root?.accepts("proj/session/subagents/agent-a.meta.json")).toBe(true);
+    expect(root?.accepts("proj/my-tool-results/notes.txt")).toBe(true);
+    expect(root?.accepts("proj")).toBe(true);
+    expect(root?.accepts(null)).toBe(true);
   });
 
   test("Cursor roots ignore the -shm index a read rewrites", () => {
@@ -510,6 +527,162 @@ describe("watch mode", () => {
     } finally {
       await handle.stop();
     }
+  });
+
+  describe("Claude files beside a transcript", () => {
+    const child = join("proj", "root", "subagents", "agent-a.jsonl");
+    const sidecar = join("proj", "root", "subagents", "agent-a.meta.json");
+    const toolResult = join("proj", "root", "tool-results", "output.txt");
+
+    function seedSubagent(config: Config): void {
+      mkdirSync(join(config.claudeDir, dirname(child)), { recursive: true });
+      mkdirSync(join(config.claudeDir, dirname(toolResult)), { recursive: true });
+      for (const [path, record] of [
+        [join("proj", "root.jsonl"), {}],
+        [child, { isSidechain: true, agentId: "a" }],
+      ] as const) {
+        writeFileSync(
+          join(config.claudeDir, path),
+          `${JSON.stringify({
+            type: "user",
+            uuid: path,
+            sessionId: "root",
+            timestamp: "2026-11-01T10:00:00.000Z",
+            cwd: "/repo",
+            message: { role: "user", content: "inspect auth" },
+            ...record,
+          })}\n`,
+        );
+      }
+      writeFileSync(
+        join(config.claudeDir, sidecar),
+        JSON.stringify({ agentType: "explorer", toolUseId: "toolu_a", spawnDepth: 1 }),
+      );
+    }
+
+    async function recordWatchSyncs(
+      change: (config: Config) => void,
+      settled: (scans: (readonly string[] | "full")[]) => boolean,
+    ): Promise<(readonly string[] | "full")[]> {
+      const config = freshConfig();
+      seedSubagent(config);
+      const scans: (readonly string[] | "full")[] = [];
+      const handle = startWatch({
+        config,
+        intervalMs: 0,
+        debounceMs: 100,
+        syncOnStart: false,
+        runner: async (_config, status, _cancel, _onProgress, options?: SyncOptions) => {
+          scans.push(
+            options?.candidatePaths?.map((path) => path.slice(config.claudeDir.length + 1)) ??
+              "full",
+          );
+          const report = {
+            scanned: 0,
+            ingested: 0,
+            skipped: 0,
+            issues: 0,
+            issuesByCode: {},
+            failed: 0,
+            cancelled: false,
+          };
+          status.finishOk(report);
+          return report;
+        },
+      });
+      try {
+        await Bun.sleep(600);
+        scans.length = 0;
+        change(config);
+        const deadline = Date.now() + 3_000;
+        while (!settled(scans) && Date.now() < deadline) {
+          await Bun.sleep(20);
+        }
+        await Bun.sleep(300);
+        return scans;
+      } finally {
+        await handle.stop();
+      }
+    }
+
+    test("a tool-results write adds nothing to the sync its transcript append starts", async () => {
+      const scans = await recordWatchSyncs(
+        (config) => {
+          writeFileSync(join(config.claudeDir, toolResult), "output");
+          appendFileSync(join(config.claudeDir, child), "\n");
+        },
+        (seen) => seen.length > 0,
+      );
+      expect(scans.length).toBeGreaterThan(0);
+      expect(new Set(scans.flat())).toEqual(new Set([child]));
+    });
+
+    test("a metadata write starts a sync of that metadata file only", async () => {
+      const scans = await recordWatchSyncs(
+        (config) =>
+          writeFileSync(
+            join(config.claudeDir, sidecar),
+            JSON.stringify({ agentType: "reviewer", toolUseId: "toolu_a", spawnDepth: 1 }),
+          ),
+        (seen) => seen.length > 0,
+      );
+      expect(scans.length).toBeGreaterThan(0);
+      expect(new Set(scans.flat())).toEqual(new Set([sidecar]));
+    });
+
+    test.each([
+      [
+        "an unknown file",
+        (config: Config) => writeFileSync(join(config.claudeDir, "proj", "notes.txt"), "x"),
+      ],
+      ["a new directory", (config: Config) => mkdirSync(join(config.claudeDir, "proj-new"))],
+      [
+        "a renamed directory",
+        (config: Config) =>
+          renameSync(join(config.claudeDir, "proj"), join(config.claudeDir, "proj-moved")),
+      ],
+    ])("%s still starts a full scan", async (_label, change) => {
+      const scans = await recordWatchSyncs(change, (seen) => seen.includes("full"));
+      expect(scans).toContain("full");
+    });
+
+    test("changed metadata reaches the archive while its transcript stays the same", async () => {
+      const config = freshConfig();
+      seedSubagent(config);
+      expect(runSyncOnce(config).ingested).toBe(2);
+      const agentType = (): string | undefined => {
+        const db = openDb(config.dbPath);
+        try {
+          return db
+            .query<{ agent_type: string }, []>("SELECT agent_type FROM session WHERE is_subagent")
+            .get()?.agent_type;
+        } finally {
+          db.close();
+        }
+      };
+      expect(agentType()).toBe("explorer");
+      const events: WatchEvent[] = [];
+      const handle = startWatch({
+        config,
+        intervalMs: 0,
+        debounceMs: 100,
+        syncOnStart: false,
+        onEvent: (event) => events.push(event),
+      });
+      try {
+        await Bun.sleep(600);
+        events.length = 0;
+        writeFileSync(
+          join(config.claudeDir, sidecar),
+          JSON.stringify({ agentType: "reviewer", toolUseId: "toolu_a", spawnDepth: 1 }),
+        );
+        const { report } = await onceSync(events);
+        expect(report).toMatchObject({ scanned: 1, ingested: 1, failed: 0 });
+        expect(agentType()).toBe("reviewer");
+      } finally {
+        await handle.stop();
+      }
+    });
   });
 
   test("an OpenCode database read does not retrigger the watcher", async () => {

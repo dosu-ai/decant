@@ -56,6 +56,7 @@ function geminiPrice(inputPerMtok: number, cacheReadPerMtok: number, outputPerMt
 // so `openAiPrice` bills cache writes as ordinary input. Published-free models
 // are a price of zero, not an unknown price.
 const EXACT_ID_PRICES: ReadonlyArray<readonly [string, Price]> = [
+  ["glm-5.4", openAiPrice(1.4, 0.26, 4.4)],
   ["glm-5.3", openAiPrice(1.4, 0.26, 4.4)],
   ["glm-5.2", openAiPrice(1.4, 0.26, 4.4)],
   ["glm-5.1", openAiPrice(1.4, 0.26, 4.4)],
@@ -79,7 +80,8 @@ const EXACT_ID_PRICES: ReadonlyArray<readonly [string, Price]> = [
   ["muse-spark-1.1", openAiPrice(1.25, 0.15, 4.25)],
   ["muse-spark-1.3-contributor", openAiPrice(0.1, 0.002, 0.2)],
   ["muse-spark-1.2-contributor", openAiPrice(0.1, 0.002, 0.2)],
-  // Muse Ember bills prompts above 200K tokens at 3x; Decant applies the
+  ["muse-ember-1.1", openAiPrice(0.07, 0.002, 0.35)],
+  // Muse Ember 1.0 bills prompts above 200K tokens at 3x; Decant applies the
   // standard tier only.
   ["muse-ember-1.0", openAiPrice(0.1, 0.004, 0.5)],
   // DeepSeek bills these peak-hour rates on weekday mornings and afternoons
@@ -94,8 +96,18 @@ const EXACT_ID_PRICES: ReadonlyArray<readonly [string, Price]> = [
   ["kimi-k2.7-code", openAiPrice(0.95, 0.19, 4.0)],
   ["kimi-k2.7-code-highspeed", openAiPrice(1.9, 0.38, 8.0)],
   ["kimi-k2.6", openAiPrice(0.95, 0.16, 4.0)],
-  // K3.1 Pro bills cache writes by TTL like Claude, at flat rates across its
-  // full context window.
+  // The K3 models bill cache writes by TTL like Claude, at flat rates across
+  // their full context window.
+  [
+    "kimi-k3",
+    {
+      inputPerMtok: 3,
+      outputPerMtok: 15,
+      cacheReadPerMtok: 0.3,
+      cacheWritePerMtok: 3,
+      cacheWrite1hPerMtok: 6,
+    },
+  ],
   [
     "kimi-k3.1-pro",
     {
@@ -106,7 +118,29 @@ const EXACT_ID_PRICES: ReadonlyArray<readonly [string, Price]> = [
       cacheWrite1hPerMtok: 4,
     },
   ],
-  // MiniMax's standard tier for prompts up to 512K tokens, at the "permanent"
+  [
+    "kimi-k3.1-pro-highspeed",
+    {
+      inputPerMtok: 4,
+      outputPerMtok: 20,
+      cacheReadPerMtok: 0.2,
+      cacheWritePerMtok: 4,
+      cacheWrite1hPerMtok: 8,
+    },
+  ],
+  [
+    "kimi-k3.2-flash",
+    {
+      inputPerMtok: 0.3,
+      outputPerMtok: 1.2,
+      cacheReadPerMtok: 0.006,
+      cacheWritePerMtok: 0.3,
+      cacheWrite1hPerMtok: 0.6,
+    },
+  ],
+  ["minimax-m4", openAiPrice(0.8, 0.05, 3.1)],
+  ["minimax-m4-highspeed", openAiPrice(1.6, 0.1, 6.2)],
+  // MiniMax's standard M3 tier for prompts up to 512K tokens, at the "permanent"
   // 50% discount it actually charges.
   ["minimax-m3", openAiPrice(0.3, 0.06, 1.2)],
   ["minimax-m3.1-flash", openAiPrice(0.15, 0.015, 0.6)],
@@ -117,7 +151,7 @@ const EXACT_ID_PRICES: ReadonlyArray<readonly [string, Price]> = [
   // Alibaba Cloud Model Studio, international (Singapore) rates. Implicit cache
   // hits bill at the cached rate below; only explicit caching creates a cache
   // entry, at 125% of input. The Qwen3.5 and Qwen3.6 open models have no cache.
-  // Qwen4-Max bills explicit cache writes by TTL like Claude.
+  // The Qwen4 models bill explicit cache writes by TTL like Claude.
   [
     "qwen4-max",
     {
@@ -128,6 +162,16 @@ const EXACT_ID_PRICES: ReadonlyArray<readonly [string, Price]> = [
       cacheWrite1hPerMtok: 3,
     },
   ],
+  [
+    "qwen4-35b-a3b",
+    {
+      inputPerMtok: 0.06,
+      outputPerMtok: 0.36,
+      cacheReadPerMtok: 0.003,
+      cacheWritePerMtok: 0.075,
+      cacheWrite1hPerMtok: 0.12,
+    },
+  ],
   ["qwen3.8-2.4t-a95b", openAiPrice(2.0, 0.25, 6.0, 1.25)],
   ["qwen3.8-27b", openAiPrice(0.5, 0.1, 3.0, 1.25)],
   ["qwen3.5-397b-a17b", openAiPrice(0.6, null, 3.6)],
@@ -136,12 +180,12 @@ const EXACT_ID_PRICES: ReadonlyArray<readonly [string, Price]> = [
   ["qwen3.5-27b", openAiPrice(0.3, null, 2.4)],
   ["qwen3.6-35b-a3b", openAiPrice(0.375, null, 2.25)],
   ["qwen3.6-27b", openAiPrice(0.6, null, 3.6)],
+  ["step-5", openAiPrice(1.0, 0.1, 2.7)],
   ["step-5-preview", openAiPrice(1.0, 0.1, 2.7)],
   ["step-3.7-flash", openAiPrice(0.2, 0.04, 1.15)],
   ["step-3.5-flash", openAiPrice(0.1, 0.02, 0.3)],
   ["hy3", openAiPrice(0.132, 0.033, 0.528)],
-  // Tencent's list rates; it charges half of them for Hy4 through 2026-12-31
-  // and Hy4 flash through 2026-11-30.
+  // Tencent's list rates; it charges half of them for Hy4 through 2026-12-31.
   ["hy4", openAiPrice(0.834, 0.042, 2.501)],
   ["hy4-preview", openAiPrice(0.834, 0.042, 2.501)],
   ["hy4-flash", openAiPrice(0.07, 0.003, 0.281)],
@@ -171,17 +215,22 @@ const EXACT_ID_KEYS: ReadonlySet<string> = new Set(EXACT_ID_PRICES.map(([model])
 // prefix such as `kimi-proxy/claude-opus-5-5` still reaches the Claude rates.
 const EXACT_ID_FAMILY =
   /^(?:glm-|muse-|deepseek-|kimi-|minimax-|mimo-|qwen\d|step-\d|hy\d|beam-|grok-)/;
-const HOSTED_ROUTE_SUFFIX = /:(?:free|nitro|floor|online|extended|beta|thinking|exacto|cloud)$/;
+// Claude Code appends `[1m]` after the route, so the route may not come last.
+const HOSTED_ROUTE_SUFFIX =
+  /:(?:free|nitro|floor|online|extended|beta|thinking|exacto|cloud)(?=(?:\[[^\]]*\])?$)/;
 // OpenRouter's unversioned `meta/muse-wonder` bills exactly at Muse Wonder
 // 1.0's rates (verified against recorded costs on 2026-10-12).
 // OpenRouter names DeepSeek models by the version DeepSeek serves behind its
 // API IDs, so the V4.1 Flash and V4 Pro 0813 slugs bill at those IDs' rates.
+// Alibaba routes the retired Qwen4-Max preview to Qwen4-Max and bills its rate.
 const EXACT_ID_ALIASES: ReadonlyMap<string, string> = new Map([
   ["muse-wonder", "muse-wonder-1.0"],
   ["deepseek-v4.1-flash", "deepseek-flash"],
   ["deepseek-v4.1-flash-1017", "deepseek-flash"],
+  ["deepseek-v4.1-flash-1214", "deepseek-flash"],
   ["deepseek-v4-pro-0813", "deepseek-v4-pro"],
   ["step-3.5-flash-2603", "step-3.5-flash"],
+  ["qwen4-max-preview", "qwen4-max"],
 ]);
 
 function exactIdModel(model: string): string | null {
@@ -211,10 +260,12 @@ function buildDefaultPricing(): Map<string, Price> {
     ["claude-fable-5-2", claudePrice(8.0, 40.0, 0.025)],
     ["claude-fable-5-1", claudePrice(10.0, 50.0, 0.025)],
     ["claude-fable", claudePrice(10.0, 50.0)],
+    ["claude-opus-5-6", claudePrice(4.0, 20.0, 0.05)],
     ["claude-opus-5-5", claudePrice(4.0, 20.0, 0.05)],
     ["claude-opus", claudePrice(5.0, 25.0)],
     ["claude-opus-4.1", claudePrice(15.0, 75.0)],
     ["claude-opus-4", claudePrice(15.0, 75.0)],
+    ["claude-sonnet-5-6", claudePrice(2.0, 10.0, 0.05)],
     ["claude-sonnet-5-5", claudePrice(2.0, 10.0, 0.05)],
     ["claude-sonnet-5", claudePrice(2.0, 10.0)],
     ["claude-sonnet", claudePrice(3.0, 15.0)],
@@ -225,12 +276,13 @@ function buildDefaultPricing(): Map<string, Price> {
     ["gpt-6.2-astra", openAiPrice(8.0, 0.4, 40.0, 1.25)],
     ["gpt-6.2-sol", openAiPrice(2.0, 0.1, 10.0, 1.25)],
     ["gpt-6-astra", openAiPrice(10.0, 1.0, 50.0, 1.25)],
+    ["gpt-6.2-cyber", openAiPrice(40.0, 2.0, 200.0, 1.25)],
     ["gpt-6-cyber", openAiPrice(20.0, 2.0, 100.0, 1.25)],
     ["gpt-6-sol", openAiPrice(2.0, 0.2, 10.0, 1.25)],
     ["gpt-6.1-sol", openAiPrice(2.0, 0.1, 10.0, 1.25)],
     ["gpt-6.1-terra", openAiPrice(1.0, 0.05, 5.0, 1.25)],
     ["gpt-6-luna", openAiPrice(0.1, 0.01, 0.5, 1.25)],
-    ["gpt-5.6-sol", openAiPrice(4.0, 0.4, 20.0, 1.25)],
+    ["gpt-5.6-sol", openAiPrice(5.0, 0.5, 30.0, 1.25)],
     ["gpt-5.6-terra", openAiPrice(2.0, 0.2, 12.0, 1.25)],
     ["gpt-5.6-luna", openAiPrice(0.2, 0.02, 1.2, 1.25)],
     ["gpt-5.6-cyber", openAiPrice(12.5, 1.25, 75.0, 1.25)],
@@ -285,11 +337,11 @@ function buildDefaultPricing(): Map<string, Price> {
     ["davinci-002", openAiPrice(2.0, null, 2.0)],
     ["babbage-002", openAiPrice(0.4, null, 0.4)],
     // Gemini text rates (standard paid tier, per 1M tokens, ≤200k prompt).
-    // Argon's and Carbon's launch prices end on 2026-11-30; these are their
-    // December 1 rates. The Gemini 4 models have implicit caching only.
+    // The Gemini 4 models and Helium have implicit caching only.
     ["gemini-4-argon", geminiPrice(4.0, 0.2, 20.0)],
     ["gemini-4-carbon", geminiPrice(4.0, 0.2, 20.0)],
     ["gemini-4-neon", geminiPrice(3.0, 0.15, 15.0)],
+    ["gemini-helium", geminiPrice(1.5, 0.075, 7.5)],
     ["gemini-4-hydrogen", geminiPrice(1.5, 0.075, 7.5)],
     // 3.8-flash, 3.7-flash, and 3.6-flash carry a promo price through 2026-12-31.
     ["gemini-3.8-flash", geminiPrice(0.75, 0.075, 3.75)],
@@ -307,8 +359,12 @@ function buildDefaultPricing(): Map<string, Price> {
   ]);
 }
 
+function withoutHostedRoute(raw: string): string {
+  return raw.toLowerCase().replace(HOSTED_ROUTE_SUFFIX, "");
+}
+
 function canonicalModel(raw: string): string | null {
-  const model = raw.toLowerCase().replace(/^openai[/:]/, "");
+  const model = withoutHostedRoute(raw).replace(/^openai[/:]/, "");
   if (EXACT_ID_FAMILY.test(model.slice(model.lastIndexOf("/") + 1))) {
     return exactIdModel(model);
   }
@@ -321,7 +377,7 @@ function canonicalModel(raw: string): string | null {
     model === "fable"
   ) {
     // Claude 3 IDs put the tier after the version, so the tier checks below
-    // would bill them at current rates. Haiku 3.5 is the only one still listed.
+    // would bill them at current rates. Only Haiku 3.5 keeps a (last published) rate.
     if (/claude-3(?:[-.][57])?-(?:opus|sonnet)|claude-3-haiku/.test(model)) {
       return null;
     }
@@ -335,6 +391,9 @@ function canonicalModel(raw: string): string | null {
       return "claude-fable";
     }
     if (model.includes("opus")) {
+      if (/opus-5(?:-|\.)6(?:$|-|\[|@)/.test(model)) {
+        return "claude-opus-5-6";
+      }
       if (/(?:opus-5(?:-|\.)5)(?:$|-|\[|@)/.test(model)) {
         return "claude-opus-5-5";
       }
@@ -359,6 +418,9 @@ function canonicalModel(raw: string): string | null {
       return "claude-opus";
     }
     if (model.includes("sonnet")) {
+      if (/sonnet-5(?:-|\.)6(?:$|-|\[|@)/.test(model)) {
+        return "claude-sonnet-5-6";
+      }
       if (/sonnet-5(?:-|\.)5(?:$|-|\[|@)/.test(model)) {
         return "claude-sonnet-5-5";
       }
@@ -408,6 +470,7 @@ function canonicalModel(raw: string): string | null {
     model === "gpt-6.2-astra" ||
     model === "gpt-6.2-sol" ||
     model === "gpt-6-astra" ||
+    model === "gpt-6.2-cyber" ||
     model === "gpt-6-cyber" ||
     model === "gpt-6-sol" ||
     model === "gpt-6.1-sol" ||
@@ -494,15 +557,13 @@ function canonicalModel(raw: string): string | null {
       return null;
     }
     const routed = model.replace(/\[[^\]]*\]$/, "").replace(HOSTED_ROUTE_SUFFIX, "");
-    if (/(?:^|\/)gemini-4-neon-(?:low|medium|high|xhigh)$/.test(routed)) {
-      return "gemini-4-neon";
-    }
-    const gemini4 =
-      /(?:^|\/)gemini-4-(argon|carbon|hydrogen|neon)(?:-(?:latest|preview[\w.-]*|\d[\w.-]*))?$/.exec(
+    // Antigravity appends the reasoning level to the ID; the rate is the same.
+    const named =
+      /(?:^|\/)gemini-(4-(?:argon|carbon|hydrogen|neon)|helium)(?:-(?:latest|low|medium|high|xhigh|preview|(?:preview-)?(?:\d{3}|\d{8}|\d{2}-\d{2}(?:\d{2})?|\d{4}-\d{2}-\d{2})))?$/.exec(
         routed,
       );
-    if (gemini4 != null) {
-      return `gemini-4-${gemini4[1]}`;
+    if (named != null) {
+      return `gemini-${named[1]}`;
     }
     if (model.includes("flash-lite")) {
       if (model.includes("3.5")) {
@@ -521,7 +582,9 @@ function canonicalModel(raw: string): string | null {
         return "gemini-3.1-pro";
       }
       if (model.includes("2.5")) {
-        return "gemini-2.5-pro";
+        // Google serves gemini-2.5-pro with Gemini 3.8 Flash at its rates. The
+        // preview IDs shut down before that and keep their last published rate.
+        return /2\.5-pro-(?:preview|exp)/.test(model) ? "gemini-2.5-pro" : "gemini-3.8-flash";
       }
       return null;
     }
@@ -562,11 +625,11 @@ export type PriceTier = (typeof PRICE_TIERS)[number];
 const HAIKU_5_5_LONG_PROMPT_TOKENS = 100_000;
 const HAIKU_5_5_LONG_PROMPT_MULTIPLIER = 5;
 // Fast mode doubles every token category, cache included, on the models that
-// offer it: Fable and Mythos 5.2, Opus 5.5, Opus 5, and Opus 4.8. Opus 4.6
+// offer it: Fable and Mythos 5.2, Opus 5.6, Opus 5.5, Opus 5, and Opus 4.8. Opus 4.6
 // accepts the flag but bills standard rates, so it is left out rather than
 // matched by the shared claude-opus tier.
 const FAST_MODE_MULTIPLIER = 2;
-const FAST_MODE_MODEL = /(?:opus-(?:5(?:[-.]5)?|4[-.]8)|(?:fable|mythos)-5[-.]2)(?:$|-|\[|@)/;
+const FAST_MODE_MODEL = /(?:opus-(?:5(?:[-.][56])?|4[-.]8)|(?:fable|mythos)-5[-.]2)(?:$|-|\[|@)/;
 
 export function isPriceTier(value: string): value is PriceTier {
   return (PRICE_TIERS as readonly string[]).includes(value);
@@ -580,7 +643,7 @@ export function requestPriceTier(
   if (model == null) {
     return "standard";
   }
-  if (speed === "fast" && FAST_MODE_MODEL.test(model.toLowerCase())) {
+  if (speed === "fast" && FAST_MODE_MODEL.test(withoutHostedRoute(model))) {
     return "fast";
   }
   const prompt = usage.input + usage.cacheRead + usage.cacheCreation;

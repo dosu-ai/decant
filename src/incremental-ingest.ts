@@ -2304,7 +2304,7 @@ function claudeApiMessageId(raw: Json): string | null {
 
 function econResponseId(raw: Json): string | null {
   const id = get(get(raw, "message"), "id");
-  if (id == null) return null;
+  if (id == null || (typeof id === "number" && !Number.isFinite(id))) return null;
   if (typeof id === "boolean") return id ? "1" : "0";
   return typeof id === "object" ? canonicalJson(id) : asReadFromSqlite(String(id));
 }

@@ -31,7 +31,7 @@ export type SessionSummary = {
   estimated_cost_usd: number;
   cost_source: "decant" | "reported" | "mixed";
   model_provider: string | null;
-  model_providers: (string | null)[];
+  model_routes: { model: string; provider: string | null }[];
   user_state: "archived" | null;
   is_user_archived: boolean;
   is_subagent: boolean;

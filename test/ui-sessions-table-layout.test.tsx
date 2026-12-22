@@ -61,7 +61,7 @@ const session: SessionSummary = {
   estimated_cost_usd: 1124.88,
   cost_source: "decant",
   model_provider: null,
-  model_providers: [],
+  model_routes: [],
   user_state: null,
   is_user_archived: false,
   is_subagent: false,

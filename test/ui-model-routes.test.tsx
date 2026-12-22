@@ -12,7 +12,7 @@ const figures = (tokens: number, cost: number) => ({
 const text = (html: string) => html.replace(/<[^>]*>/g, "|").replace(/\|+/g, "|");
 
 describe("model routes", () => {
-  test("one line per route, largest first, with every ID under its route", () => {
+  test("one line per route, largest first, with its IDs behind a button", () => {
     const lines = modelRouteLines([
       { model: "gpt-5.6-sol", provider: null, ...figures(100, 1) },
       { model: "gpt-5.6-sol", provider: "openai", ...figures(500, 5) },
@@ -29,11 +29,11 @@ describe("model routes", () => {
       },
       { name: "Not recorded", ids: ["gpt-5.6-sol"], tokens: 100, cost: 1 },
     ]);
-    expect(text(renderToStaticMarkup(<ModelRoutes lines={lines} />))).toBe(
-      "|Route|Tokens|Cost|OpenAI|gpt-5.6-sol|50%|$5.00|" +
-        "OpenRouter|openai/gpt-5.6-sol|openrouter/openai/gpt-5.6-sol:nitro|40%|$4.00|" +
-        "Not recorded|gpt-5.6-sol|10%|$1.00|",
+    const html = renderToStaticMarkup(<ModelRoutes lines={lines} />);
+    expect(text(html)).toBe(
+      "|Route|Tokens|Cost|OpenAI|50%|$5.00|OpenRouter|40%|$4.00|Not recorded|10%|$1.00|",
     );
+    expect(html.match(/<button aria-expanded="false"[^>]*type="button"/g)).toHaveLength(3);
   });
 
   test("a single route is one line with no figures", () => {
@@ -47,13 +47,26 @@ describe("model routes", () => {
     expect(html("gpt-5.6-sol", null)).not.toContain("<table");
   });
 
+  test("a single route with several IDs is one line until it is opened", () => {
+    const html = renderToStaticMarkup(
+      <ModelRoutes
+        lines={modelRouteLines([
+          { model: "gpt-5.6-sol", provider: "openai" },
+          { model: "gpt-5.6-sol-2026-09-01", provider: "openai" },
+        ])}
+      />,
+    );
+    expect(text(html)).toBe("|OpenAI|");
+    expect(html).toContain('aria-expanded="false"');
+  });
+
   test("shows no share or cost for a route with no usage", () => {
     const lines = modelRouteLines([
       { model: "a", provider: "openai", ...figures(10, 1) },
       { model: "a", provider: null, ...figures(0, 0) },
     ]);
     expect(text(renderToStaticMarkup(<ModelRoutes lines={lines} />))).toEndWith(
-      "|Not recorded|a|-|-|",
+      "|Not recorded|-|-|",
     );
   });
 

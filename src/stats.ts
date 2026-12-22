@@ -322,18 +322,20 @@ function byModel(db: Database, visible: { sql: string; params: string[] }): DimR
       totalCost(sessionCostParts([part], { model: part.model, usage: part.usage }, pricing));
     const costs = served.map(costOf);
     const priced = costs.reduce((sum, cost) => sum + cost, 0);
+    const shares = splitByProvider(served, routesOf, costOf);
     for (const [index, part] of served.entries()) {
       const cost = priced > 0 ? session.estimated_cost_usd * ((costs[index] ?? 0) / priced) : 0;
-      for (const { provider, usage, costShare } of splitByProvider(
-        part,
-        routesOf(part.model),
-        costOf,
-      )) {
+      for (const { provider, usage, costShare } of shares[index] ?? []) {
         add(part.model, provider, {
           input_tokens: usage.input,
           output_tokens: usage.output,
           estimated_cost_usd: cost * costShare,
         });
+      }
+    }
+    for (const model of new Set([session.model ?? "", ...served.map((part) => part.model)])) {
+      for (const route of routesOf(model)) {
+        entry(model, route.provider);
       }
     }
     if (served.length === 0) {
@@ -359,38 +361,78 @@ function byModel(db: Database, visible: { sql: string; params: string[] }): DimR
   );
 }
 
-/** Divides one model's usage among the providers its requests named. Usage the
- * routes do not account for stays with no provider. */
+type ProviderShare = { provider: string | null; usage: TokenUsage; costShare: number };
+
+/** Divides a session's usage rows among the providers its requests named. Each
+ * route is spent once, on rows of its own price tier first. Usage the routes do
+ * not account for stays with no provider. */
 function splitByProvider(
-  part: ModelUsageRow,
-  routes: readonly RouteUsage[],
+  parts: readonly ModelUsageRow[],
+  routesOf: (model: string) => RouteUsage[],
   costOf: (part: ModelUsageRow) => number,
-): { provider: string | null; usage: TokenUsage; costShare: number }[] {
-  const only = routes[0]?.provider ?? null;
-  if (routes.every((route) => route.provider === only)) {
-    return [{ provider: only, usage: part.usage, costShare: 1 }];
-  }
-  const sameTier = routes.filter((route) => route.tier === part.tier);
-  const left = { ...part.usage };
-  const slices = (sameTier.length > 0 ? sameTier : routes).map((route) => {
-    const usage = emptyUsage();
-    for (const key of Object.keys(usage) as (keyof TokenUsage)[]) {
-      usage[key] = Math.min(left[key], route.usage[key]);
-      left[key] -= usage[key];
+): ProviderShare[][] {
+  const unspent = new Map<string, RouteUsage[]>();
+  for (const { model } of parts) {
+    if (!unspent.has(model)) {
+      const routes = routesOf(model).map((route) => ({ ...route, usage: { ...route.usage } }));
+      unspent.set(model, routes);
     }
-    const reportedCostUsd = part.reportedCostUsd == null ? null : route.reportedCostUsd;
-    return { provider: route.provider, usage, cost: costOf({ ...part, usage, reportedCostUsd }) };
-  });
-  if (tokens({ usage: left }) > 0) {
-    const cost = slices.reduce((rest, slice) => rest - slice.cost, costOf(part));
-    slices.push({ provider: null, usage: left, cost: Math.max(0, cost) });
   }
-  const total = slices.reduce((sum, slice) => sum + slice.cost, 0);
-  return slices.map(({ provider, usage, cost }) => ({
-    provider,
-    usage,
-    costShare: total > 0 ? cost / total : 1 / slices.length,
+  const only = (model: string) => {
+    const providers = new Set(unspent.get(model)?.map((route) => route.provider));
+    return providers.size === 1 ? { provider: [...providers][0] ?? null } : null;
+  };
+  const split = parts.map((part) => ({
+    part,
+    left: { ...part.usage },
+    slices: [] as { provider: string | null; usage: TokenUsage; cost: number }[],
   }));
+  for (const sameTier of [true, false]) {
+    for (const { part, left, slices } of split) {
+      for (const route of unspent.get(part.model) ?? []) {
+        const reportedCostUsd = part.reportedCostUsd == null ? null : route.reportedCostUsd;
+        if ((route.tier === part.tier) !== sameTier) {
+          continue;
+        }
+        const usage = takeUsage(left, route.usage);
+        if (tokens({ usage }) === 0 && !reportedCostUsd) {
+          continue;
+        }
+        if (reportedCostUsd != null) {
+          route.reportedCostUsd = 0;
+        }
+        const cost = costOf({ ...part, usage, reportedCostUsd });
+        slices.push({ provider: route.provider, usage, cost });
+      }
+    }
+  }
+  return split.map(({ part, left, slices }) => {
+    const single = only(part.model);
+    if (single != null) {
+      return [{ ...single, usage: part.usage, costShare: 1 }];
+    }
+    if (slices.length === 0 || tokens({ usage: left }) > 0) {
+      const cost = slices.reduce((rest, slice) => rest - slice.cost, costOf(part));
+      slices.push({ provider: null, usage: left, cost: Math.max(0, cost) });
+    }
+    const total = slices.reduce((sum, slice) => sum + slice.cost, 0);
+    return slices.map(({ provider, usage, cost }) => ({
+      provider,
+      usage,
+      costShare: total > 0 ? cost / total : 1 / slices.length,
+    }));
+  });
+}
+
+/** Moves as much of `wanted` as `from` holds, and returns what it moved. */
+function takeUsage(wanted: TokenUsage, from: TokenUsage): TokenUsage {
+  const taken = emptyUsage();
+  for (const key of Object.keys(taken) as (keyof TokenUsage)[]) {
+    taken[key] = Math.min(wanted[key], from[key]);
+    wanted[key] -= taken[key];
+    from[key] -= taken[key];
+  }
+  return taken;
 }
 
 function byOutcome(db: Database, visible: { sql: string; params: string[] }): DimRow[] {

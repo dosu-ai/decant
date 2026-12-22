@@ -2,15 +2,21 @@ import { isPriceTier, type PriceTier, requestPriceTier } from "./cost.ts";
 import { asString, isObject, type JsonObject } from "./json.ts";
 import { MESSAGE_METADATA_SQL } from "./message-storage.ts";
 import { emptyUsage, type Json, type TokenUsage } from "./model.ts";
-import { isRecordedModel } from "./model-identity.ts";
+import { canonicalModelId, isRecordedModel } from "./model-identity.ts";
 
 /** Usage billed to one model through one provider, both as recorded. */
 export interface RouteUsage {
   model: string;
   provider: string | null;
-  tier: PriceTier;
+  /** Null when the source names no model, so the tier is not known yet. */
+  tier: PriceTier | null;
   usage: TokenUsage;
   reportedCostUsd: number;
+}
+
+export interface ModelRoute {
+  model: string;
+  provider: string | null;
 }
 
 export interface ProviderSession {
@@ -31,6 +37,8 @@ export function noteRouteUsage(
     model: string | null;
     provider: string | null;
     usage: TokenUsage | null;
+    /** True when the request returned content, even with no usage recorded. */
+    answered?: boolean;
     reportedCostUsd?: Json;
     tier?: PriceTier;
   },
@@ -38,7 +46,11 @@ export function noteRouteUsage(
   const model = served.model ?? "";
   const provider = served.provider?.trim() ? served.provider : null;
   const usage = served.usage ?? emptyUsage();
-  const tier = served.tier ?? requestPriceTier(model, usage, null);
+  const reportedCostUsd = positive(served.reportedCostUsd);
+  if (served.answered !== true && tokens({ usage }) === 0 && reportedCostUsd === 0) {
+    return;
+  }
+  const tier = served.tier ?? (model === "" ? null : requestPriceTier(model, usage, null));
   let route = routes.find(
     (known) => known.model === model && known.provider === provider && known.tier === tier,
   );
@@ -49,7 +61,7 @@ export function noteRouteUsage(
   for (const key of USAGE_KEYS) {
     route.usage[key] += usage[key];
   }
-  route.reportedCostUsd += positive(served.reportedCostUsd);
+  route.reportedCostUsd += reportedCostUsd;
 }
 
 /** The `raw_meta` entry a parser adds when its source names providers. */
@@ -77,21 +89,46 @@ export function sessionRoutes(session: ProviderSession): (model: string) => Rout
     if (own.length === 0) {
       return [unusedRoute(model, coversModel(session, model) ? provider : null)];
     }
-    const billed = own.filter((route) => tokens(route) > 0 || route.reportedCostUsd > 0);
     const served = new Map<string | null, number>();
     for (const route of own) {
       served.set(route.provider, (served.get(route.provider) ?? 0) + tokens(route));
     }
     const total = ({ provider: name }: RouteUsage) => served.get(name) ?? 0;
-    return (billed.length > 0 ? billed : own).sort((left, right) => total(right) - total(left));
+    return own.sort((left, right) => total(right) - total(left));
   };
 }
 
-/** The providers behind a session's model. Null stands for requests that name
- * none, and appears only beside a provider that is named. */
-export function sessionProviders(session: ProviderSession): (string | null)[] {
-  const providers = sessionRoutes(session)(session.model ?? "").map((route) => route.provider);
-  return providers.some((provider) => provider != null) ? [...new Set(providers)] : [];
+/** Every recorded ID and provider behind a session's model, busiest first.
+ * `usedModels` are the IDs its usage rows name. */
+export function sessionModelRoutes(
+  session: ProviderSession,
+  usedModels: readonly string[],
+): ModelRoute[] {
+  if (!session.model) {
+    return [];
+  }
+  const recorded = new Set([
+    session.model,
+    ...recordedRoutes(session).routes.map((route) => route.model),
+    ...usedModels.filter((model) => model !== ""),
+  ]);
+  const id = recorded.size > 1 ? canonicalModelId(session.model) : null;
+  const routesOf = sessionRoutes(session);
+  const found = new Map<string, ModelRoute & { tokens: number }>();
+  for (const model of recorded) {
+    if (model !== session.model && canonicalModelId(model) !== id) {
+      continue;
+    }
+    for (const route of routesOf(model)) {
+      const key = JSON.stringify([model, route.provider]);
+      const entry = found.get(key) ?? { model, provider: route.provider, tokens: 0 };
+      entry.tokens += tokens(route);
+      found.set(key, entry);
+    }
+  }
+  return [...found.values()]
+    .sort((left, right) => right.tokens - left.tokens)
+    .map(({ model, provider }) => ({ model, provider }));
 }
 
 /** Resolves a message's provider from its own record, or from the session when
@@ -168,7 +205,7 @@ function readRoute(value: Json, sessionModel: string): RouteUsage[] {
     return [];
   }
   const model = asString(value.model);
-  const tier = asString(value.tier) ?? "";
+  const tier = asString(value.tier);
   const usage = emptyUsage();
   for (const key of USAGE_KEYS) {
     usage[key] = positive(value.usage[key]);
@@ -177,7 +214,7 @@ function readRoute(value: Json, sessionModel: string): RouteUsage[] {
     {
       model: isRecordedModel(model) ? model : sessionModel,
       provider: asString(value.provider),
-      tier: isPriceTier(tier) ? tier : "standard",
+      tier: tier != null && isPriceTier(tier) ? tier : null,
       usage,
       reportedCostUsd: positive(value.reportedCostUsd),
     },

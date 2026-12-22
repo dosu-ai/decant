@@ -563,7 +563,7 @@ function sessionUsage(
   let requests = 0;
   const routes: RouteUsage[] = [];
   const noteRoute = (model: string | null, provider: string | null, usage: TokenUsage): void =>
-    noteRouteUsage(routes, { model, provider, usage, tier: "standard" });
+    noteRouteUsage(routes, { model, provider, usage, tier: "standard", answered: true });
   for (const entry of modelUsageRows) {
     noteRoute(entry.model, entry.billing_provider, {
       ...emptyUsage(),

@@ -3130,7 +3130,7 @@ td .model-label {
   text-align: right;
   text-transform: none;
   letter-spacing: 0;
-  vertical-align: top;
+  vertical-align: middle;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
@@ -3141,8 +3141,53 @@ td .model-label {
   white-space: normal;
 }
 
+.model-routes tbody tr:hover :where(th, td) {
+  background: transparent;
+}
+
 .model-routes thead th {
   color: var(--faint);
+}
+
+.model-routes thead th:first-child,
+.model-routes td .recorded-ids {
+  padding-left: 18px;
+}
+
+.route-toggle {
+  display: inline-flex;
+  min-height: 24px;
+  align-items: center;
+  gap: 4px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+  padding: 0 6px 0 0;
+  text-align: left;
+}
+
+.route-toggle + .recorded-ids {
+  padding-left: 18px;
+}
+
+.route-toggle:hover {
+  background: var(--bg-components-ghost-ghost-hover);
+}
+
+.route-toggle svg {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 auto;
+  color: var(--muted);
+}
+
+@media (pointer: coarse) {
+  .route-toggle {
+    min-height: 36px;
+  }
 }
 
 .brand-mark {

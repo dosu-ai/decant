@@ -249,8 +249,8 @@ while Decant still has no rate for its model, so a model that gains a rate
 later reads as `decant` even if a figure was stored earlier.
 Token-economics totals expose the reported share as `reported_cost_usd`.
 `model_provider` is the provider route the model ran through when the source
-records one. `model_providers` lists every provider that served the session's
-model, busiest first, and a message's own `model_provider` names the one that
+records one. `model_routes` lists every recorded ID and provider behind the
+session's model, busiest first, and a message's own `model_provider` names the one that
 served it. OpenCode, Pi, and Copilot Chat in VS Code record a provider per
 request, Hermes Agent per model, and Codex per session. `GET /api/config` includes `opencodeDir`, the OpenCode data
 directory being read, `cursorDir`, the Cursor CLI chats directory,

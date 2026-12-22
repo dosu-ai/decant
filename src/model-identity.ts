@@ -315,7 +315,8 @@ function withoutRoute(id: string): string {
  * `canonicalModelId` reads every label back as the same model. */
 export function modelLabel(recorded: string): string {
   const id = canonicalModelId(recorded);
-  return claudeLabel(id) ?? gptLabel(id) ?? familyLabel(id) ?? asRecorded(recorded, id);
+  const label = claudeLabel(id) ?? gptLabel(id) ?? familyLabel(id);
+  return label != null && canonicalModelId(label) === id ? label : asRecorded(recorded, id);
 }
 
 /** The name of a breakdown row's model. */

@@ -213,11 +213,12 @@ export function parseOpenCodeLegacySession(
     }
   };
 
-  const noteRoute = ({ info }: Decoded, usage: TokenUsage | null): void =>
+  const noteRoute = ({ info }: Decoded, usage: TokenUsage | null, answered = false): void =>
     noteRouteUsage(routes, {
       model: asString(info.modelID),
       provider: asString(info.providerID),
       usage,
+      answered,
       reportedCostUsd: info.cost,
     });
 
@@ -320,11 +321,11 @@ export function parseOpenCodeLegacySession(
       }
       const usage = legacyAssistantUsage(entry.info, partData(entry), row.version);
       addToTotals(usage);
-      noteRoute(entry, usage);
       if (usage != null) {
         raw.reasoning_tokens = usage.reasoning;
       }
       const { blocks, results } = assistantContent(entry, servers);
+      noteRoute(entry, usage, blocks.length > 0);
       const generated = isoFromMillis(messageGenerationEnd(entry)) ?? entry.timestamp;
       emit(
         "assistant",

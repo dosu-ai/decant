@@ -209,13 +209,14 @@ export function parseOpenCodeSession(
         sawUsage = true;
         raw.reasoning_tokens = usage.reasoning;
       }
+      const { blocks, results } = assistantContent(data.content, servers);
       noteRouteUsage(routes, {
         model: model.id,
         provider: model.providerID,
         usage,
+        answered: blocks.length > 0,
         reportedCostUsd: data.cost,
       });
-      const { blocks, results } = assistantContent(data.content, servers);
       const generated = isoFromMillis(stepGenerationEnd(data)) ?? timestamp;
       emit(
         "assistant",

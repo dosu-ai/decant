@@ -12,9 +12,10 @@ import type { CostSource, Tool } from "./model.ts";
 import { canonicalModelId } from "./model-identity.ts";
 import {
   MESSAGE_PROVIDERS_SQL,
+  type ModelRoute,
   messageProviders,
+  sessionModelRoutes,
   sessionProvider,
-  sessionProviders,
   sessionProvidersSql,
 } from "./model-provider.ts";
 import { costSourceFor } from "./model-usage.ts";
@@ -57,7 +58,7 @@ export interface SessionSummary {
   model_provider: string | null;
   /** Every provider the source recorded for `model`, busiest first. Null stands
    * for requests that named none beside others that did. */
-  model_providers: (string | null)[];
+  model_routes: ModelRoute[];
   user_state: SessionUserState | null;
   is_user_archived: boolean;
   is_archived: boolean;
@@ -113,7 +114,7 @@ interface SessionSummaryRow
     | "subagents"
     | "cost_source"
     | "model_provider"
-    | "model_providers"
+    | "model_routes"
     | "usage_available"
   > {
   is_archived: number;
@@ -137,7 +138,8 @@ function sessionSummarySelect(subagentVisibility: string): string {
          (SELECT json_object(
                    'reported', json_group_array(u.model)
                                  FILTER (WHERE u.reported_cost_usd IS NOT NULL),
-                   'other', COUNT(*) FILTER (WHERE u.reported_cost_usd IS NULL))
+                   'other', COUNT(*) FILTER (WHERE u.reported_cost_usd IS NULL),
+                   'models', json_group_array(u.model))
             FROM session_model_usage u
            WHERE u.session_id = s.id) AS cost_usage_json,
          ${sessionProvidersSql("s")} AS providers_json,
@@ -1132,12 +1134,12 @@ function mapSessionSummary(row: SessionSummaryRow): SessionSummary {
     providers_json: _providers,
     ...summary
   } = row;
-  const usage = JSON.parse(costUsage) as { reported: string[]; other: number };
+  const usage = JSON.parse(costUsage) as { reported: string[]; other: number; models: string[] };
   return {
     ...summary,
     cost_source: costSourceFor(usage.reported, usage.other),
     model_provider: sessionProvider(row),
-    model_providers: sessionProviders(row),
+    model_routes: sessionModelRoutes(row, usage.models),
     reasoning_effort_levels: parseReasoningEffortLevels(levelsJson),
     usage_available: row.usage_available !== 0,
     is_user_archived: row.is_user_archived !== 0,

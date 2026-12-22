@@ -115,27 +115,15 @@ export function ToolBadge({ tool }: { tool: string | null | undefined }) {
   return <Badge>{tool ?? "-"}</Badge>;
 }
 
-function modelRecordings(
-  model: string | null | undefined,
-  providers: readonly (string | null)[],
-): RecordedId[] {
-  return model == null
-    ? []
-    : (providers.length > 0 ? providers : [null]).map((provider) => ({
-        model: model.trim(),
-        provider,
-      }));
-}
-
 export function ModelBadge({
   model,
-  providers = [],
-  recorded = modelRecordings(model, providers),
+  provider = null,
+  recorded = model == null ? [] : [{ model: model.trim(), provider }],
 }: {
   model: string | null | undefined;
-  /** The providers the source recorded for `model`, null where it named none. */
-  providers?: readonly (string | null)[];
-  /** Every ID a breakdown row counts, in place of `model` alone. */
+  /** The provider the source recorded for `model`. */
+  provider?: string | null;
+  /** Every ID and provider behind the name, in place of `model` alone. */
   recorded?: readonly RecordedId[];
 }) {
   const label = displayModelLabel(model);

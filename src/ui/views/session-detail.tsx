@@ -771,7 +771,7 @@ export function SessionDetailView({
           </div>
           <div className="thread-badges">
             <ToolBadge tool={detail.summary.tool} />
-            <ModelBadge model={detail.summary.model} providers={detail.summary.model_providers} />
+            <ModelBadge model={detail.summary.model} recorded={detail.summary.model_routes} />
             <DosuProvenanceBadge session={detail.summary} />
             <ReasoningBadge
               effort={detail.summary.reasoning_effort}

@@ -1364,7 +1364,7 @@ describe("cost source", () => {
     expect(getSessionSummary(db, decant)).toMatchObject({
       cost_source: "decant",
       model_provider: "example",
-      model_providers: ["example"],
+      model_routes: [{ model: "glm-5.3-flash", provider: "example" }],
     });
     expect(getSession(db, decant)?.messages.map((m) => [m.model, m.model_provider])).toContainEqual(
       ["glm-5.3-flash", "example"],
@@ -1378,7 +1378,7 @@ describe("cost source", () => {
     expect(claude).toMatchObject({
       cost_source: "decant",
       model_provider: null,
-      model_providers: [],
+      model_routes: [{ model: claude?.model ?? "", provider: null }],
     });
     expect(
       Object.fromEntries(

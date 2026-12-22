@@ -2136,7 +2136,7 @@ components:
         - estimated_cost_usd
         - cost_source
         - model_provider
-        - model_providers
+        - model_routes
         - user_state
         - is_user_archived
         - is_archived
@@ -2224,14 +2224,21 @@ components:
             Provider route the session's model ran through, when the source
             records one (OpenCode's providerID, Codex's model_provider); null
             otherwise.
-        model_providers:
+        model_routes:
           type: array
           items:
-            type: [string, "null"]
+            type: object
+            additionalProperties: false
+            required: [model, provider]
+            properties:
+              model:
+                type: string
+              provider:
+                type: [string, "null"]
           description: >-
-            Every provider the source recorded for the session's model, busiest
-            first. Empty when it records none. Null stands for requests that
-            name no provider beside others that do.
+            Every ID the source recorded for the session's model, with the
+            provider that served it, busiest first. The provider is null for
+            requests that name none. Empty when the session has no model.
         user_state:
           type: [string, "null"]
           enum: [archived, deleted, null]

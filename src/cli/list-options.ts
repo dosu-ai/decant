@@ -26,7 +26,7 @@ const SESSION_FIELD_MAP: Record<Exclude<keyof SessionSummary, "subagents">, true
   estimated_cost_usd: true,
   cost_source: true,
   model_provider: true,
-  model_providers: true,
+  model_routes: true,
   user_state: true,
   is_user_archived: true,
   is_archived: true,

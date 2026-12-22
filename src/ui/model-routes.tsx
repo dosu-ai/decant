@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import { modelRoute } from "../model-route.ts";
 import { compareCodePoints } from "../order.ts";
 import { copyTextToClipboard } from "./clipboard.ts";
@@ -36,12 +36,11 @@ export function modelRouteLines(recorded: readonly RecordedId[]): RouteLine[] {
 export function ModelRoutes({ lines }: { lines: readonly RouteLine[] }) {
   if (lines.length === 1 || lines.every((line) => line.tokens === 0 && line.cost === 0)) {
     return lines.map((line) => (
-      <div className="model-route" key={line.name}>
-        <span>
-          {lines.length === 1 && line.name === NOT_RECORDED ? "Route not recorded" : line.name}
-        </span>
-        <RecordedIds ids={line.ids} />
-      </div>
+      <PlainRoute
+        ids={line.ids}
+        key={line.name}
+        name={lines.length === 1 && line.name === NOT_RECORDED ? "Route not recorded" : line.name}
+      />
     ));
   }
   const shares = roundedPercents(lines.map((line) => line.tokens));
@@ -56,23 +55,73 @@ export function ModelRoutes({ lines }: { lines: readonly RouteLine[] }) {
       </thead>
       <tbody>
         {lines.map((line, index) => (
-          <tr key={line.name}>
-            <th scope="row">
-              {line.name}
-              <RecordedIds ids={line.ids} />
-            </th>
-            <td>{line.tokens > 0 ? `${shares[index] ?? 0}%` : "-"}</td>
-            <td>{line.tokens > 0 || line.cost > 0 ? money(line.cost) : "-"}</td>
-          </tr>
+          <RouteRow key={line.name} line={line} share={shares[index] ?? 0} />
         ))}
       </tbody>
     </table>
   );
 }
 
-function RecordedIds({ ids }: { ids: readonly string[] }) {
+function PlainRoute({ ids, name }: { ids: readonly string[]; name: string }) {
+  const { expanded, idsId, toggle } = useRouteToggle(name);
+  if (ids.length === 1) {
+    return (
+      <div className="model-route">
+        <span>{name}</span>
+        <RecordedIds ids={ids} />
+      </div>
+    );
+  }
   return (
-    <span className="recorded-ids">
+    <div>
+      {toggle}
+      {expanded ? <RecordedIds id={idsId} ids={ids} /> : null}
+    </div>
+  );
+}
+
+function RouteRow({ line, share }: { line: RouteLine; share: number }) {
+  const { expanded, idsId, toggle } = useRouteToggle(line.name);
+  return (
+    <>
+      <tr>
+        <th scope="row">{toggle}</th>
+        <td>{line.tokens > 0 ? `${share}%` : "-"}</td>
+        <td>{line.tokens > 0 || line.cost > 0 ? money(line.cost) : "-"}</td>
+      </tr>
+      {expanded ? (
+        <tr>
+          <td colSpan={3}>
+            <RecordedIds id={idsId} ids={line.ids} />
+          </td>
+        </tr>
+      ) : null}
+    </>
+  );
+}
+
+function useRouteToggle(name: string) {
+  const [expanded, setExpanded] = useState(false);
+  const idsId = useId();
+  const toggle = (
+    <button
+      aria-controls={expanded ? idsId : undefined}
+      aria-expanded={expanded}
+      className="route-toggle"
+      onClick={() => setExpanded(!expanded)}
+      title={expanded ? "Hide recorded IDs" : "Show recorded IDs"}
+      type="button"
+    >
+      <Icon name={expanded ? "chevronDown" : "chevronRight"} />
+      {name}
+    </button>
+  );
+  return { expanded, idsId, toggle };
+}
+
+function RecordedIds({ id, ids }: { id?: string; ids: readonly string[] }) {
+  return (
+    <span className="recorded-ids" id={id}>
       {ids.map((id) => (
         <CopyableId id={id} key={id} />
       ))}

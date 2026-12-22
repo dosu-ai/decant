@@ -69,6 +69,7 @@ function useFloating(closeDelay: number, align: "center" | "start") {
   const timer = useRef<number | null>(null);
   const [open, setOpen] = useState(false);
   const [position, setPosition] = useState<{ left: number; top: number } | null>(null);
+  const placed = useRef<{ top: number; triggerTop: number } | null>(null);
 
   const clearTimer = useCallback(() => {
     if (timer.current != null) {
@@ -107,6 +108,11 @@ function useFloating(closeDelay: number, align: "center" | "start") {
     if (top < padding) {
       top = triggerRect.bottom + 8;
     }
+    if (placed.current?.triggerTop === triggerRect.top) {
+      top = placed.current.top;
+    } else {
+      placed.current = { top, triggerTop: triggerRect.top };
+    }
     top = clampNumber(top, padding, Math.max(padding, window.innerHeight - height - padding));
     setPosition((current) =>
       current != null && current.left === left && current.top === top ? current : { left, top },
@@ -121,9 +127,14 @@ function useFloating(closeDelay: number, align: "center" | "start") {
 
   useEffect(() => {
     if (!open) {
+      placed.current = null;
       return;
     }
     const onScrollOrResize = () => updatePosition();
+    const grown = new ResizeObserver(onScrollOrResize);
+    if (floatingRef.current != null) {
+      grown.observe(floatingRef.current);
+    }
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target;
       if (!(target instanceof Node)) {
@@ -138,6 +149,7 @@ function useFloating(closeDelay: number, align: "center" | "start") {
     window.addEventListener("scroll", onScrollOrResize, true);
     document.addEventListener("pointerdown", onPointerDown, true);
     return () => {
+      grown.disconnect();
       window.removeEventListener("resize", onScrollOrResize);
       window.removeEventListener("scroll", onScrollOrResize, true);
       document.removeEventListener("pointerdown", onPointerDown, true);
@@ -403,6 +415,9 @@ export function Popover({
               onKeyDown={leaveByTab}
               onMouseEnter={clearTimer}
               onMouseLeave={leave}
+              onPointerDown={() => {
+                pinned.current = true;
+              }}
               ref={floatingRef}
               role="dialog"
               style={style}

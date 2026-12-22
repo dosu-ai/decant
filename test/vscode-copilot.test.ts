@@ -353,6 +353,8 @@ describe("parseVscodeCopilotSession", () => {
         modelId: "copilot/gpt-5.6-sol",
         isCanceled: true,
         response: [{ kind: "mcpServersStarting", didStartServerIds: [] }],
+        promptTokens: 0,
+        completionTokens: 0,
       }),
     ).toBeUndefined();
   });

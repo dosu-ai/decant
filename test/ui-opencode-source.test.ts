@@ -43,10 +43,10 @@ describe("OpenCode source copy", () => {
     expect(css).toContain(".provider-opencode {");
   });
 
-  test("gives the model badge its providers and labels reported cost", () => {
+  test("gives the model badge its routes and labels reported cost", () => {
     const detail = readUiFile("views/session-detail.tsx");
     expect(detail).toMatch(
-      /<ModelBadge\s+model=\{detail\.summary\.model\}\s+providers=\{detail\.summary\.model_providers\}/,
+      /<ModelBadge\s+model=\{detail\.summary\.model\}\s+recorded=\{detail\.summary\.model_routes\}/,
     );
     expect(detail).toContain("costSourceTooltip(detail.summary.cost_source)");
     expect(detail).toContain("costSourceLabel(detail.summary.cost_source)");

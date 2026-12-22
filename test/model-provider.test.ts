@@ -3,6 +3,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { defaultPricing, estimateCost } from "../src/cost.ts";
 import { closeDb, openDb } from "../src/db.ts";
 import { type IngestConfig, sync } from "../src/ingest.ts";
 import { encodeMessageRaw } from "../src/message-storage.ts";
@@ -12,7 +13,7 @@ import {
   modelRoutesMeta,
   noteRouteUsage,
   type RouteUsage,
-  sessionProviders,
+  sessionModelRoutes,
 } from "../src/model-provider.ts";
 import { getSession, listSessions } from "../src/query.ts";
 import { byDimension } from "../src/stats.ts";
@@ -78,6 +79,9 @@ const breakdown = (db: Database) =>
 const messages = (db: Database) =>
   getSession(db, 1)?.messages.map(({ model_provider }) => model_provider);
 
+const providersOf = (db: Database) =>
+  listSessions(db)[0]?.model_routes.map(({ provider }) => provider);
+
 describe("a session that switches provider", () => {
   test("splits its usage and keeps each message's own provider through appends", () => {
     const { db, file, config } = archive();
@@ -92,7 +96,7 @@ describe("a session that switches provider", () => {
       ["openrouter", 0, 100, 10],
     ]);
     expect(messages(db)).toEqual(["openrouter", "openai"]);
-    expect(listSessions(db)[0]?.model_providers).toEqual(["openai", "openrouter"]);
+    expect(providersOf(db)).toEqual(["openai", "openrouter"]);
 
     appendFileSync(file, jsonl(answer(3, undefined, 50)));
     sync(db, config);
@@ -102,7 +106,7 @@ describe("a session that switches provider", () => {
       ["openrouter", 0, 100, 10],
     ]);
     expect(messages(db)).toEqual(["openrouter", "openai", null]);
-    expect(listSessions(db)[0]?.model_providers).toEqual(["openai", "openrouter", null]);
+    expect(providersOf(db)).toEqual(["openai", "openrouter", null]);
 
     const [row] = byDimension(db, "model");
     const cost = row?.recorded_models?.map((recorded) => recorded.estimated_cost_usd) ?? [];
@@ -174,10 +178,75 @@ describe("a session that switches provider", () => {
       jsonl(HEADER, haiku(1, "x", 90_000), haiku(2, "x", 110_000), haiku(3, "y", 150_000)),
     );
     sync(db, config);
-    expect(listSessions(db)[0]?.model_providers).toEqual(["x", "y"]);
+    expect(providersOf(db)).toEqual(["x", "y"]);
     expect(breakdown(db)?.map(([provider, sessions]) => [provider, sessions])).toEqual([
       ["x", 1],
       ["y", 0],
+    ]);
+    closeDb(db);
+  });
+
+  test("keeps a named provider's own figures beside a request that names no model", () => {
+    const { db, file, config } = archive();
+    const toolUsage = { input: 150_000, output: 50, cacheRead: 0, cacheWrite: 0 };
+    writeFileSync(
+      file,
+      jsonl(HEADER, answer(1, "x", 100, { model: "claude-haiku-5-5" }), {
+        type: "message",
+        id: "t2",
+        timestamp: at(2),
+        message: { role: "toolResult", toolCallId: "c", content: "ok", usage: toolUsage },
+      }),
+    );
+    sync(db, config);
+    expect(breakdown(db)?.map(([provider, , input, output]) => [provider, input, output])).toEqual([
+      [null, 150_000, 50],
+      ["x", 100, 10],
+    ]);
+    const [row] = byDimension(db, "model");
+    const named = row?.recorded_models?.find(({ provider }) => provider === "x");
+    const usage = { ...emptyUsage(), input: 100, output: 10 };
+    expect(named?.estimated_cost_usd).toBeCloseTo(
+      estimateCost("claude-haiku-5-5", usage, defaultPricing()),
+      12,
+    );
+    closeDb(db);
+  });
+
+  test("shows both routes when one model has two recorded IDs", () => {
+    const { db, file, config } = archive();
+    writeFileSync(
+      file,
+      jsonl(
+        HEADER,
+        answer(1, "openai", 300, { model: "gpt-5.6-sol" }),
+        answer(2, "openrouter", 100),
+      ),
+    );
+    sync(db, config);
+    expect(listSessions(db)[0]?.model_routes).toEqual([
+      { model: "gpt-5.6-sol", provider: "openai" },
+      { model: MODEL, provider: "openrouter" },
+    ]);
+    closeDb(db);
+  });
+
+  test("lists a provider that answered without usage, but not a failed request", () => {
+    const { db, file, config } = archive();
+    writeFileSync(
+      file,
+      jsonl(
+        HEADER,
+        answer(1, "openrouter", 50),
+        answer(2, "openai", 0, { usage: undefined }),
+        answer(3, "azure", 0, { content: [], errorMessage: "overloaded" }),
+      ),
+    );
+    sync(db, config);
+    expect(providersOf(db)).toEqual(["openrouter", "openai"]);
+    expect(breakdown(db)).toEqual([
+      ["openai", 0, 0, 0],
+      ["openrouter", 1, 50, 5],
     ]);
     closeDb(db);
   });
@@ -231,7 +300,8 @@ describe("recorded provider metadata", () => {
   const usage = { ...emptyUsage(), input: 10 };
   noteRouteUsage(routes, { model: "a", provider: "openai", usage });
   noteRouteUsage(routes, { model: "a", provider: "openai", usage });
-  noteRouteUsage(routes, { model: "a", provider: "azure", usage: null });
+  noteRouteUsage(routes, { model: "a", provider: "azure", usage: null, answered: true });
+  noteRouteUsage(routes, { model: "a", provider: "bedrock", usage: null });
   noteRouteUsage(routes, { model: "b", provider: " ", usage });
 
   const session = (tool: string, provider: unknown, recorded: unknown) => ({
@@ -239,6 +309,9 @@ describe("recorded provider metadata", () => {
     model: "a",
     providers_json: JSON.stringify([provider, recorded]),
   });
+
+  const providers = (from: Parameters<typeof sessionModelRoutes>[0]) =>
+    sessionModelRoutes(from, []).map(({ provider }) => provider);
 
   test("adds up usage per model and provider", () => {
     expect(routes.map(({ model, provider, usage: { input } }) => [model, provider, input])).toEqual(
@@ -252,8 +325,19 @@ describe("recorded provider metadata", () => {
     expect(modelRoutesMeta(routes.slice(2))).toEqual({});
   });
 
-  test("leaves out a provider that served nothing", () => {
-    expect(sessionProviders(session("pi", null, routes))).toEqual(["openai"]);
+  test("keeps a provider that answered without usage, and leaves out one that did not", () => {
+    expect(providers(session("pi", null, routes))).toEqual(["openai", "azure"]);
+  });
+
+  test("lists every ID of the session's model, and no other model", () => {
+    const from = { ...session("pi", null, routes), model: "gpt-5.6-sol" };
+    expect(
+      sessionModelRoutes(from, ["", "openrouter/openai/gpt-5.6-sol", "gpt-5.6-sol:q4_K_M", "a"]),
+    ).toEqual([
+      { model: "gpt-5.6-sol", provider: null },
+      { model: "openrouter/openai/gpt-5.6-sol", provider: null },
+    ]);
+    expect(sessionModelRoutes({ ...from, model: null }, ["a"])).toEqual([]);
   });
 
   test("covers a whole Codex session, but only the session's model elsewhere", () => {
@@ -265,24 +349,24 @@ describe("recorded provider metadata", () => {
 
   test("reads route usage only from the parsers that write it", () => {
     for (const tool of ["codex", "atif", "claude_code"]) {
-      expect(sessionProviders(session(tool, null, routes))).toEqual([]);
+      expect(providers(session(tool, null, routes))).toEqual([null]);
     }
   });
 
   test("reads a session-wide provider only from the sources that record one", () => {
     for (const tool of ["atif", "claude_code", "pi"]) {
-      expect(sessionProviders(session(tool, "example", null))).toEqual([]);
+      expect(providers(session(tool, "example", null))).toEqual([null]);
       expect(messageProviders(session(tool, "example", null))("a", null)).toBeNull();
     }
-    expect(sessionProviders(session("codex", "openai", null))).toEqual(["openai"]);
+    expect(providers(session("codex", "openai", null))).toEqual(["openai"]);
   });
 
   test("ignores values of the wrong shape", () => {
     for (const bad of [{}, 7, "openai", [null, "a", 7, ["a", "openai"], { model: "a" }]]) {
-      expect(sessionProviders(session("pi", { name: "openai" }, bad))).toEqual([]);
+      expect(providers(session("pi", { name: "openai" }, bad))).toEqual([null]);
     }
     const odd = [{ model: "a", provider: { name: "x" }, usage: { input: "9", output: -1 } }];
-    expect(sessionProviders(session("pi", null, odd))).toEqual([]);
+    expect(providers(session("pi", null, odd))).toEqual([null]);
   });
 
   test("malformed metadata in the archive does not break the reads", () => {
@@ -296,7 +380,10 @@ describe("recorded provider metadata", () => {
       INSERT INTO message(session_id, seq, role, model, raw)
       VALUES (2, 0, 'assistant', 'gpt-5.6-sol', '{"message":{"provider":{"name":"x"}}}');
     `);
-    expect(listSessions(db).map((row) => row.model_providers)).toEqual([[], []]);
+    expect(listSessions(db).map((row) => row.model_routes)).toEqual([
+      [{ model: "gpt-5.6-sol", provider: null }],
+      [{ model: "gpt-5.6-sol", provider: null }],
+    ]);
     expect(breakdown(db)).toEqual([[null, 2, 0, 0]]);
     expect(getSession(db, 2)?.messages.map((message) => message.model_provider)).toEqual([null]);
     db.exec("UPDATE session SET raw_meta = 'not json' WHERE id = 2");

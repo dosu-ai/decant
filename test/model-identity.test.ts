@@ -328,6 +328,8 @@ describe("modelLabel", () => {
   test("shows an ID it has no name for, and a local build, as recorded", () => {
     for (const model of [
       "gpt-5.6-latest",
+      "gpt-5.6-chat",
+      "gpt-5.6-chat-latest",
       "gpt-oss-120b",
       "qwen3.8:27b",
       "gpt-5.6-sol:q4_K_M",

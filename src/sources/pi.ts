@@ -171,8 +171,10 @@ export function stepPiLine(
     provider: string | null,
     usage: TokenUsage | null,
     recorded: Json | undefined,
+    answered = false,
   ): void =>
     noteRouteUsage(state.routes, {
+      answered,
       model,
       provider,
       usage,
@@ -217,7 +219,7 @@ export function stepPiLine(
           const usage = billed(message.usage);
           const provider = providerOf(state, model, message.provider);
           if (!entryIsCopy) {
-            noteRoute(model, provider, usage, message.usage);
+            noteRoute(model, provider, usage, message.usage, blocks.length > 0);
           }
           if (model != null && usage != null) {
             addModelOutput(state.outputByModel, model, usage.output);

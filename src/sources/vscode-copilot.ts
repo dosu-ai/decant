@@ -17,6 +17,7 @@ import {
   modelRoutesMeta,
   noteRouteUsage,
   type RouteUsage,
+  tokens,
   vscodeModelVendor,
 } from "../model-provider.ts";
 import { preview } from "../tools.ts";
@@ -218,7 +219,7 @@ export function parseVscodeCopilotSession(
       text = "";
     };
     const emitAssistant = (timestamp: string | null, usage: TokenUsage | null = null): void => {
-      const answered = blocks.length > 0 || usage != null;
+      const answered = blocks.length > 0 || (usage != null && tokens({ usage }) > 0);
       push(
         "assistant",
         { requestId, ...(answered && modelId != null ? { modelId } : {}), response: consumed },
@@ -227,7 +228,7 @@ export function parseVscodeCopilotSession(
         { model, usage },
       );
       if (answered) {
-        noteRouteUsage(routes, { model, provider: vscodeModelVendor(modelId), usage });
+        noteRouteUsage(routes, { model, provider: vscodeModelVendor(modelId), usage, answered });
       }
       if (model != null) {
         const weight = modelWeights.get(model) ?? { output: 0, messages: 0 };

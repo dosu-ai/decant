@@ -176,7 +176,7 @@ const session: SessionReportData = {
     estimated_cost_usd: 0.15,
     cost_source: "decant",
     model_provider: null,
-    model_providers: [],
+    model_routes: [],
     user_state: null,
     is_user_archived: false,
     is_archived: false,

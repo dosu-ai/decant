@@ -657,9 +657,23 @@ sync, server start, or `db vacuum` continues it.
 
 These stay, so that a later sync can recognize and skip the session: its source
 log path, its session ID, the IDs of the tool calls that started its subagents,
-and the time you deleted it. If the log later loses the header that holds its
-session ID, Decant would read it under an ID taken from its path, so it treats
-that ID as deleted too.
+the paths of the ATIF files it names as its subagents', and the time you deleted
+it.
+
+A deleted session's log stays deleted even if it is rewritten and gives another
+session ID, for example because it lost the header that named it. These count as
+a new session and are imported:
+
+- a Claude Code log that was copied or renamed to a new file name
+- an ATIF file whose `trajectory_id` and `session_id` are both new, because a
+  new run can write to the same file. An ATIF file that keeps its `session_id`,
+  or that loses its IDs, stays deleted.
+- a copy of an ATIF file that has no IDs. Moving the file is not a copy, and it
+  stays deleted.
+
+A trajectory embedded in an ATIF file without a `trajectory_id` is known only by
+its position in the file. If the file is rewritten with its trajectories in a
+different order, Decant cannot tell which one you deleted.
 
 SQLite can leave deleted transcript text recoverable in freed pages until
 `decant db vacuum` rewrites the archive. The command finishes any pending merge,

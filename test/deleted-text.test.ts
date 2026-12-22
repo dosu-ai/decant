@@ -42,6 +42,7 @@ function freshConfig(): Config {
     cursorDir: join(root, "cursor"),
     copilotDir: join(root, "copilot"),
     vscodeCopilotDir: join(root, "vscode"),
+    atifDir: join(root, "atif"),
   };
 }
 
@@ -417,6 +418,264 @@ describe("deleting a session", () => {
       `);
       sync(db, config);
       expect(db.query("SELECT source_session_id FROM session").all()).toHaveLength(1);
+    });
+  });
+
+  const codexLine = (type: string, payload: object, ordinal: number): object => ({
+    ordinal,
+    type,
+    payload,
+  });
+  const codexPrompt = (text: string, ordinal: number): object =>
+    codexLine(
+      "response_item",
+      { type: "message", role: "user", content: [{ type: "input_text", text }] },
+      ordinal,
+    );
+
+  test("a deleted fork does not replace its parent when only the replayed header is left", () => {
+    const config = freshConfig();
+    const sessions = join(config.codexDir, "sessions");
+    const replay = [
+      codexLine("session_meta", { id: "parent" }, 1),
+      codexPrompt("shared", 2),
+      codexPrompt(DELETED.prompt, 3),
+    ];
+    const forkHeader = {
+      id: "fork",
+      forked_from_id: "parent",
+      parent_thread_id: "parent",
+      subagent_history_start_ordinal: 3,
+    };
+    mkdirSync(dirname(config.dbPath), { recursive: true });
+    withArchive(config, (db) => {
+      writeSource(join(sessions, "rollout-parent.jsonl"), [
+        codexLine("session_meta", { id: "parent" }, 0),
+        codexPrompt("shared", 1),
+        codexPrompt("only in the parent", 2),
+      ]);
+      const forkPath = join(sessions, "rollout-fork.jsonl");
+      writeSource(forkPath, [codexLine("session_meta", forkHeader, 0), ...replay]);
+      sync(db, config);
+      const parent = sessionId(db, "parent");
+      setSessionUserState(db, sessionId(db, "fork"), "deleted");
+      const kept = rowsOf(db, parent);
+
+      writeSource(forkPath, replay);
+      sync(db, config);
+      sync(db, config);
+      expect(leftovers(db)).toEqual({});
+      expect(sessionId(db, "parent")).toBe(parent);
+      expect(rowsOf(db, parent)).toEqual(kept);
+    });
+  });
+
+  test("stays away when its Codex log is archived and loses its header before a sync", () => {
+    const config = freshConfig();
+    const { path: pathIn, lines } = header.codex as (typeof header)[string];
+    const path = pathIn(config);
+    const archived = path.replace("sessions", "archived_sessions");
+    mkdirSync(dirname(config.dbPath), { recursive: true });
+    withArchive(config, (db) => {
+      writeSource(path, lines);
+      sync(db, config);
+      setSessionUserState(db, sessionId(db, "doomed"), "deleted");
+      rmSync(path);
+      writeSource(archived, lines.slice(1));
+      sync(db, config);
+      expect(leftovers(db)).toEqual({});
+      expect(db.query("SELECT id FROM session").all()).toEqual([]);
+    });
+  });
+
+  describe("with ATIF files", () => {
+    const trajectory = (text: string, fields: object = {}): object => ({
+      schema_version: "ATIF-v1.8",
+      steps: [{ step_id: 1, source: "user", message: text }],
+      ...fields,
+    });
+    const refersTo = (path: string): object => ({
+      steps: [
+        { step_id: 1, source: "user", message: DELETED.reply },
+        {
+          step_id: 2,
+          source: "agent",
+          message: "",
+          tool_calls: [{ tool_call_id: "call-1", function_name: "summarize", arguments: {} }],
+          observation: {
+            results: [
+              {
+                source_call_id: "call-1",
+                content: "done",
+                subagent_trajectory_ref: [{ trajectory_path: path }],
+              },
+            ],
+          },
+        },
+      ],
+    });
+    const withAtif = (
+      run: (tools: {
+        db: Database;
+        write: (name: string, document: object) => void;
+        remove: (id: string) => void;
+        ids: () => string[];
+        dir: string;
+        resync: () => void;
+      }) => void,
+    ): void => {
+      const config = freshConfig();
+      const dir = config.atifDir as string;
+      mkdirSync(dirname(config.dbPath), { recursive: true });
+      mkdirSync(dir, { recursive: true });
+      withArchive(config, (db) => {
+        const resync = (): void => {
+          sync(db, config);
+        };
+        run({
+          db,
+          dir,
+          resync,
+          write: (name, document) => {
+            writeFileSync(join(dir, name), JSON.stringify(document));
+            resync();
+          },
+          remove: (id) => {
+            setSessionUserState(db, sessionId(db, id), "deleted");
+          },
+          ids: () =>
+            db
+              .query<{ id: string }, []>("SELECT source_session_id AS id FROM session ORDER BY 1")
+              .all()
+              .map(({ id }) => id),
+        });
+      });
+    };
+
+    test("stays away when the file loses or changes its trajectory ID", () => {
+      withAtif(({ db, write, remove, ids }) => {
+        const run = { session_id: "run-1" };
+        write("trajectory.json", trajectory(DELETED.prompt, { trajectory_id: "one", ...run }));
+        remove("one");
+        write("trajectory.json", trajectory(DELETED.prompt, run));
+        expect({ left: leftovers(db), ids: ids() }).toEqual({ left: {}, ids: [] });
+        write("trajectory.json", trajectory(DELETED.prompt, { trajectory_id: "two", ...run }));
+        expect({ left: leftovers(db), ids: ids() }).toEqual({ left: {}, ids: [] });
+        write("trajectory.json", trajectory(DELETED.prompt));
+        expect({ left: leftovers(db), ids: ids() }).toEqual({ left: {}, ids: [] });
+      });
+    });
+
+    test("does not replace a remaining session that has the ID it falls back to", () => {
+      withAtif(({ db, write, remove, ids }) => {
+        const run = { session_id: "run-1" };
+        write("kept.json", trajectory("kept", { trajectory_id: "run-1" }));
+        write("trajectory.json", trajectory(DELETED.prompt, { trajectory_id: "one", ...run }));
+        remove("one");
+        const kept = rowsOf(db, sessionId(db, "run-1"));
+        write("trajectory.json", trajectory(DELETED.prompt, run));
+        expect({ left: leftovers(db), ids: ids() }).toEqual({ left: {}, ids: ["run-1"] });
+        expect(rowsOf(db, sessionId(db, "run-1"))).toEqual(kept);
+      });
+    });
+
+    test("a new run that writes to the same file is imported", () => {
+      withAtif(({ write, remove, ids }) => {
+        write(
+          "trajectory.json",
+          trajectory(DELETED.prompt, { trajectory_id: "one", session_id: "run-1" }),
+        );
+        remove("one");
+        write("trajectory.json", trajectory("new", { trajectory_id: "two", session_id: "run-2" }));
+        expect(ids()).toEqual(["two"]);
+      });
+    });
+
+    test("stays away when a file without IDs moves", () => {
+      withAtif(({ db, dir, write, ids, resync }) => {
+        write("trajectory.json", trajectory(DELETED.prompt));
+        setSessionUserState(db, sessionId(db, ids()[0] as string), "deleted");
+        mkdirSync(join(dir, "moved"));
+        renameSync(join(dir, "trajectory.json"), join(dir, "moved", "trajectory.json"));
+        resync();
+        expect({ left: leftovers(db), ids: ids() }).toEqual({ left: {}, ids: [] });
+      });
+    });
+
+    test("an embedded subagent stays away when it loses its ID", () => {
+      withAtif(({ db, write, remove, ids }) => {
+        const parent = (child: object): object =>
+          trajectory("kept", { trajectory_id: "kept", subagent_trajectories: [child] });
+        write("kept.json", parent(trajectory(DELETED.childPrompt, { trajectory_id: "child" })));
+        remove("kept:child");
+        write("kept.json", parent(trajectory(DELETED.childPrompt)));
+        expect({ left: leftovers(db), ids: ids() }).toEqual({ left: {}, ids: ["kept"] });
+        write("kept.json", parent(trajectory(`${DELETED.childPrompt} again`)));
+        expect({ left: leftovers(db), ids: ids() }).toEqual({ left: {}, ids: ["kept"] });
+      });
+    });
+
+    test("a remaining subagent stays when its metadata names the deleted session", () => {
+      withAtif(({ db, write, remove, ids }) => {
+        const child = trajectory("kept", { trajectory_id: "child", parent_thread_id: "doomed" });
+        write(
+          "kept.json",
+          trajectory("kept", { trajectory_id: "kept", subagent_trajectories: [child] }),
+        );
+        write("doomed.json", trajectory(DELETED.prompt, { trajectory_id: "doomed" }));
+        remove("doomed");
+        write("doomed.json", trajectory(`${DELETED.prompt} again`, { trajectory_id: "doomed" }));
+        expect({ left: leftovers(db), ids: ids() }).toEqual({
+          left: {},
+          ids: ["kept", "kept:child"],
+        });
+      });
+    });
+
+    const subagent = trajectory(DELETED.childPrompt, { trajectory_id: "summary" });
+    const parentOf = (path: string, fields: object = {}): object =>
+      trajectory("", { trajectory_id: "doomed", ...refersTo(path), ...fields });
+
+    test("a subagent in its own file stays away when it arrives after the delete", () => {
+      withAtif(({ db, write, remove, ids }) => {
+        write("doomed.json", parentOf("summary.json"));
+        remove("doomed");
+        write("summary.json", subagent);
+        expect({ left: leftovers(db), ids: ids() }).toEqual({ left: {}, ids: [] });
+      });
+    });
+
+    test("a subagent in its own file goes when the deleted parent first names it later", () => {
+      withAtif(({ db, write, remove, ids }) => {
+        write("doomed.json", trajectory(DELETED.prompt, { trajectory_id: "doomed" }));
+        remove("doomed");
+        write("summary.json", subagent);
+        expect(ids()).toEqual(["summary"]);
+        write("doomed.json", parentOf("summary.json"));
+        expect({ left: leftovers(db), ids: ids() }).toEqual({ left: {}, ids: [] });
+      });
+    });
+
+    test("a subagent file that a remaining session also names stays", () => {
+      withAtif(({ write, remove, ids }) => {
+        write("a-kept.json", parentOf("summary.json", { trajectory_id: "kept" }));
+        write("doomed.json", parentOf("summary.json"));
+        write("summary.json", subagent);
+        remove("doomed");
+        write("doomed.json", parentOf("summary.json", { extra: { title: "again" } }));
+        write("summary.json", trajectory("more", { trajectory_id: "summary" }));
+        expect(ids()).toEqual(["kept", "summary"]);
+      });
+    });
+
+    test("a new run brings its own subagent file with it", () => {
+      withAtif(({ write, remove, ids }) => {
+        write("trajectory.json", parentOf("summary.json"));
+        remove("doomed");
+        write("trajectory.json", parentOf("summary.json", { trajectory_id: "new" }));
+        write("summary.json", trajectory("new", { trajectory_id: "new-summary" }));
+        expect(ids()).toEqual(["new", "new-summary"]);
+      });
     });
   });
 

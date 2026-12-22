@@ -21,7 +21,7 @@ describe("model labels", () => {
       expect(html).toContain('type="button"');
       expect(html).toContain('aria-haspopup="dialog"');
       expect(html).toContain('aria-expanded="false"');
-      expect(html.replace(/<[^>]*>/g, "")).toBe(label);
+      expect(Array.from(html.matchAll(/>([^<]+)</g), (match) => match[1])).toEqual([label]);
       expect(html).not.toContain("has-routes");
       expect(html).toContain(`model-${theme}`);
       expect(html).toContain('class="brand-mark"');

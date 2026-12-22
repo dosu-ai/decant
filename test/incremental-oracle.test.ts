@@ -122,7 +122,7 @@ function usage(input: number, output: number, cacheRead = 0, cacheCreation = 0):
 
 const forkAction = fc.record({
   session: fc.nat({ max: 2 }),
-  kind: fc.constantFrom("turn", "turn", "chunk", "chunk", "chunk", "drop"),
+  kind: fc.constantFrom("turn", "turn", "chunk", "chunk", "chunk", "drop", "result"),
   pick: fc.nat({ max: 20 }),
   output: fc.integer({ min: 1, max: 900 }),
   duplicate: fc.boolean(),
@@ -152,10 +152,23 @@ function forkHistorySteps(history: readonly ForkAction[][]): ScenarioStep[] {
     cAssistant(session, `a${clock}`, null, now(), {
       requestId: `req_${id}${action.duplicate ? "_dup" : ""}`,
       messageId: String(id),
-      usage: usage(1000, action.output, 300),
+      usage: usage(1000, action.output, 300, 100),
       content: [{ type: "text", text: `Reply ${id}` }],
       ...(from == null ? {} : { extra: { forkedFrom: from } }),
     });
+
+  /** Totals that cover every reply and name one-hour writes the replies do not. */
+  const result = (session: string, action: ForkAction): Rec => ({
+    type: "result",
+    subtype: "success",
+    uuid: `r${clock}`,
+    sessionId: session,
+    timestamp: now(),
+    usage: {
+      ...usage(200_000, 200_000, 60_000, 20_000),
+      cache_creation: { ephemeral_1h_input_tokens: action.pick * 1000 },
+    },
+  });
 
   const startOf = (index: number, action: ForkAction): Rec[] => {
     const session = ids[index] as string;
@@ -197,11 +210,13 @@ function forkHistorySteps(history: readonly ForkAction[][]): ScenarioStep[] {
         }
       }
       const added = existing.length === 0 ? startOf(index, action) : [];
-      added.push(
-        action.kind === "chunk" && target != null
-          ? reply(session, action, messageIdOf(target), target.forkedFrom)
-          : reply(session, action, `msg_${clock}`, null),
-      );
+      if (action.kind === "result") {
+        added.push(result(session, action));
+      } else if (action.kind === "chunk" && target != null) {
+        added.push(reply(session, action, messageIdOf(target), target.forkedFrom));
+      } else {
+        added.push(reply(session, action, `msg_${clock}`, null));
+      }
       transcripts[index] = [...existing, ...added];
       mutations.push(
         existing.length === 0
@@ -1095,6 +1110,60 @@ describe("incremental ingest matches a fresh ingest: Claude Code", () => {
       estimated_cost_usd: 0,
     });
   });
+
+  for (const kept of ["1", "2"]) {
+    test(`a parent that keeps only shared reply ${kept} returns the other with its one-hour writes`, () => {
+      const FORK = "c2000000-0000-4000-8000-000000000051";
+      const PARENT = "c2000000-0000-4000-8000-000000000052";
+      const reply = (session: string, id: string): Rec =>
+        cAssistant(session, `a${id}`, null, at(1, Number(id)), {
+          requestId: `req_${id}`,
+          messageId: `msg_${id}`,
+          usage: usage(1000, 10, 0, 100),
+          content: [{ type: "text", text: `Reply ${id}` }],
+          extra: session === FORK ? { forkedFrom: { sessionId: PARENT, messageUuid: "a" } } : {},
+        });
+      const total = {
+        type: "result",
+        uuid: "r1",
+        sessionId: FORK,
+        timestamp: at(2),
+        usage: { ...usage(2000, 20, 0, 200), cache_creation: { ephemeral_1h_input_tokens: 100 } },
+      };
+      const { snapshot } = runDifferentialScenario({
+        name: "claude-fork-one-hour-writes",
+        steps: [
+          {
+            label: "the fork with one-hour writes only in its result",
+            mutations: [write(claudePath(FORK), [reply(FORK, "1"), reply(FORK, "2"), total])],
+          },
+          {
+            label: "the parent takes the first reply",
+            mutations: [write(claudePath(PARENT), [reply(PARENT, "1")])],
+          },
+          {
+            label: "the parent takes the second reply",
+            mutations: [append(claudePath(PARENT), [reply(PARENT, "2")])],
+          },
+          {
+            label: "the parent drops one",
+            mutations: [
+              {
+                op: "rewrite",
+                path: claudePath(PARENT),
+                content: jsonl([reply(PARENT, kept)]),
+              },
+            ],
+          },
+        ],
+        queries: ["Reply"],
+      });
+      expect(sessionRow(snapshot, `claude_code:${FORK}`)).toMatchObject({
+        total_cache_creation_tokens: 100,
+        total_cache_creation_1h_tokens: 100,
+      });
+    });
+  }
 
   test("generated parent and fork histories that repeat messages under two request IDs", () => {
     fc.assert(

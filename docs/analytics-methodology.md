@@ -184,7 +184,10 @@ copies among them keeps it, then the one that started first, then the one with
 the lowest session ID. When a session loses or regains copied replies, its
 reasoning estimate is recomputed from the replies it still bills. `result`
 totals are reduced only when they cover every reply the transcript billed. A
-`result` record for the new run alone is kept as recorded.
+`result` record for the new run alone is kept as recorded. A `result` can report
+more one-hour cache writes than its replies do. The replies the session still
+bills keep those extra writes first, and the copies take what does not fit, so
+the split does not depend on the order in which the copies were found.
 
 Gemini CLI reports usage per model turn in the Gemini API's shape, which Decant
 normalizes at ingest: the reported prompt count already includes cached

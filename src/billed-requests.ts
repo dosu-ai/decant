@@ -39,7 +39,6 @@ interface UnbilledCopy {
   output: number | null;
   cacheRead: number | null;
   cacheCreation: number | null;
-  cacheCreation1h: number;
 }
 
 interface Removal {
@@ -157,6 +156,9 @@ export function reconcileBilledRequests(
     settle(db, requestId, null, NO_SESSIONS, changes);
   }
   applyChanges(db, changes, (affected) => affected !== sessionId || refreshReconciledSession);
+  if (refreshReconciledSession && splitOneHourWrites(db, sessionId)) {
+    refreshDerivedUsage(db, sessionId);
+  }
   return changedPeers(changes, new Set([sessionId]));
 }
 
@@ -539,8 +541,7 @@ function applyChanges(
               total_output_tokens = total_output_tokens + ?3,
               total_cache_read_tokens = total_cache_read_tokens + ?4,
               total_cache_creation_tokens = total_cache_creation_tokens + ?5,
-              total_cache_creation_1h_tokens =
-                MIN(total_cache_creation_1h_tokens + ?6, total_cache_creation_tokens + ?5)
+              total_cache_creation_1h_tokens = total_cache_creation_1h_tokens + ?6
         WHERE id = ?1`,
       [
         sessionId,
@@ -553,10 +554,11 @@ function applyChanges(
     );
   }
   for (const [sessionId, removal] of changes.removed) {
-    const taken1h = subtractFromTotals(db, sessionId, removal.usage);
-    recordUnbilled(db, sessionId, removal.copies, taken1h);
+    const totalsReduced = subtractFromTotals(db, sessionId, removal.usage);
+    recordUnbilled(db, sessionId, removal.copies, totalsReduced);
   }
   for (const sessionId of new Set([...changes.restored.keys(), ...changes.removed.keys()])) {
+    splitOneHourWrites(db, sessionId);
     refreshReasoningEstimate(db, sessionId, !changes.restored.has(sessionId));
     if (refreshDerived(sessionId)) {
       refreshDerivedUsage(db, sessionId);
@@ -576,12 +578,10 @@ function unbill(
     output_tokens: number | null;
     cache_read_tokens: number | null;
     cache_creation_tokens: number | null;
-    usage_json: string | null;
   }>(
     db,
-    `SELECT m.input_tokens, m.output_tokens, m.cache_read_tokens, m.cache_creation_tokens,
-            json_extract(${MESSAGE_METADATA_SQL}, '$.message.usage') AS usage_json
-       FROM message m WHERE m.id = ?1`,
+    `SELECT input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens
+       FROM message WHERE id = ?1`,
     [messageId],
   );
   if (row == null) {
@@ -589,13 +589,10 @@ function unbill(
   }
   const removal = removed.get(sessionId) ?? { usage: emptyUsage(), copies: [] };
   const { usage } = removal;
-  const cacheCreation = row.cache_creation_tokens ?? 0;
-  const cacheCreation1h = Math.min(Math.max(0, oneHourWrites(row.usage_json)), cacheCreation);
   usage.input += row.input_tokens ?? 0;
   usage.output += row.output_tokens ?? 0;
   usage.cacheRead += row.cache_read_tokens ?? 0;
-  usage.cacheCreation += cacheCreation;
-  usage.cacheCreation1h += cacheCreation1h;
+  usage.cacheCreation += row.cache_creation_tokens ?? 0;
   removal.copies.push({
     messageId,
     requestId,
@@ -603,7 +600,6 @@ function unbill(
     output: row.output_tokens,
     cacheRead: row.cache_read_tokens,
     cacheCreation: row.cache_creation_tokens,
-    cacheCreation1h,
   });
   removed.set(sessionId, removal);
   runStatement(
@@ -620,29 +616,16 @@ function recordUnbilled(
   db: Database,
   sessionId: number,
   copies: readonly UnbilledCopy[],
-  taken1h: number | null,
+  totalsReduced: boolean,
 ): void {
   const insert = db.prepare(
     `INSERT OR REPLACE INTO unbilled_request(
        session_id, message_id, request_id, input_tokens, output_tokens,
        cache_read_tokens, cache_creation_tokens, cache_creation_1h_tokens, totals_reduced)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)`,
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8)`,
   );
-  let left = taken1h ?? 0;
-  const ownShares = copies.map((copy) => {
-    const share = Math.min(copy.cacheCreation1h, left);
-    left -= share;
-    return share;
-  });
-  const shares = copies.map((copy, index) => {
-    const own = ownShares[index] ?? 0;
-    const extra = Math.min((copy.cacheCreation ?? 0) - own, left);
-    left -= extra;
-    return own + extra;
-  });
   try {
-    copies.forEach((copy, index) => {
-      const share = shares[index] ?? 0;
+    for (const copy of copies) {
       insert.run(
         sessionId,
         copy.messageId,
@@ -651,13 +634,77 @@ function recordUnbilled(
         copy.output,
         copy.cacheRead,
         copy.cacheCreation,
-        share,
-        taken1h == null ? 0 : 1,
+        totalsReduced ? 1 : 0,
       );
-    });
+    }
   } finally {
     insert.finalize();
   }
+}
+
+/** Splits the one-hour writes a session recorded between its totals and its
+ * copies. A `result` record can report more of them than its replies do, so the
+ * split covers every copy at once and does not depend on the order they left. */
+function splitOneHourWrites(db: Database, sessionId: number): boolean {
+  const copies = queryRows<{
+    message_id: number;
+    writes: number;
+    share: number;
+    usage_json: string | null;
+  }>(
+    db,
+    `SELECT u.message_id, COALESCE(u.cache_creation_tokens, 0) AS writes,
+            u.cache_creation_1h_tokens AS share,
+            json_extract(${MESSAGE_METADATA_SQL}, '$.message.usage') AS usage_json
+       FROM unbilled_request u JOIN message m ON m.id = u.message_id
+      WHERE u.session_id = ?1 AND u.totals_reduced = 1
+      ORDER BY m.seq`,
+    [sessionId],
+  );
+  const session = queryRow<{ writes: number; one_hour: number }>(
+    db,
+    `SELECT total_cache_creation_tokens AS writes, total_cache_creation_1h_tokens AS one_hour
+       FROM session WHERE id = ?1`,
+    [sessionId],
+  );
+  if (session == null || copies.length === 0) {
+    return false;
+  }
+  const reported = copies.map((copy) =>
+    Math.min(Math.max(0, oneHourWrites(copy.usage_json)), copy.writes),
+  );
+  const recorded = session.one_hour + copies.reduce((sum, copy) => sum + copy.share, 0);
+  const kept = Math.min(
+    Math.max(0, recorded - reported.reduce((sum, writes) => sum + writes, 0)),
+    session.writes,
+  );
+  let left = recorded - kept;
+  const own = reported.map((writes) => {
+    const share = Math.min(writes, left);
+    left -= share;
+    return share;
+  });
+  for (const [index, copy] of copies.entries()) {
+    const ownShare = own[index] ?? 0;
+    const extra = Math.min(copy.writes - ownShare, left);
+    left -= extra;
+    if (ownShare + extra !== copy.share) {
+      runStatement(
+        db,
+        `UPDATE unbilled_request SET cache_creation_1h_tokens = ?3
+          WHERE session_id = ?1 AND message_id = ?2`,
+        [sessionId, copy.message_id, ownShare + extra],
+      );
+    }
+  }
+  if (kept === session.one_hour) {
+    return false;
+  }
+  runStatement(db, "UPDATE session SET total_cache_creation_1h_tokens = ?2 WHERE id = ?1", [
+    sessionId,
+    kept,
+  ]);
+  return true;
 }
 
 function oneHourWrites(usageJson: string | null): number {
@@ -674,17 +721,16 @@ function oneHourWrites(usageJson: string | null): number {
   return isObject(creation) ? (asInteger(creation.ephemeral_1h_input_tokens) ?? 0) : 0;
 }
 
-/** Take the copied usage out of the session's totals, and return how much came
- * off the one-hour total, or null when nothing did. Totals from an SDK `result`
+/** Take the copied usage out of the session's totals, and return whether anything
+ * came off. `splitOneHourWrites` takes the one-hour part. Totals from an SDK `result`
  * record can describe the new run alone; they are left as recorded unless they
  * cover every request the transcript billed. */
-function subtractFromTotals(db: Database, sessionId: number, removed: TokenUsage): number | null {
+function subtractFromTotals(db: Database, sessionId: number, removed: TokenUsage): boolean {
   const row = queryRow<{
     input: number;
     output: number;
     cache_read: number;
     cache_creation: number;
-    cache_creation_1h: number;
     billed_input: number;
     billed_output: number;
     billed_cache_read: number;
@@ -694,7 +740,6 @@ function subtractFromTotals(db: Database, sessionId: number, removed: TokenUsage
     `SELECT s.total_input_tokens AS input, s.total_output_tokens AS output,
             s.total_cache_read_tokens AS cache_read,
             s.total_cache_creation_tokens AS cache_creation,
-            s.total_cache_creation_1h_tokens AS cache_creation_1h,
             COALESCE(SUM(m.input_tokens), 0) + u.input AS billed_input,
             COALESCE(SUM(m.output_tokens), 0) + u.output AS billed_output,
             COALESCE(SUM(m.cache_read_tokens), 0) + u.cache_read AS billed_cache_read,
@@ -720,29 +765,23 @@ function subtractFromTotals(db: Database, sessionId: number, removed: TokenUsage
     row.cache_read < row.billed_cache_read + removed.cacheRead ||
     row.cache_creation < row.billed_cache_creation + removed.cacheCreation
   ) {
-    return null;
+    return false;
   }
-  const cacheCreation = row.cache_creation - removed.cacheCreation;
-  const cacheCreation1h = Math.min(
-    Math.max(0, row.cache_creation_1h - removed.cacheCreation1h),
-    cacheCreation,
-  );
   runStatement(
     db,
     `UPDATE session
         SET total_input_tokens = ?2, total_output_tokens = ?3, total_cache_read_tokens = ?4,
-            total_cache_creation_tokens = ?5, total_cache_creation_1h_tokens = ?6
+            total_cache_creation_tokens = ?5
       WHERE id = ?1`,
     [
       sessionId,
       row.input - removed.input,
       row.output - removed.output,
       row.cache_read - removed.cacheRead,
-      cacheCreation,
-      cacheCreation1h,
+      row.cache_creation - removed.cacheCreation,
     ],
   );
-  return row.cache_creation_1h - cacheCreation1h;
+  return true;
 }
 
 export function refreshReasoningEstimate(

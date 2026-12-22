@@ -124,7 +124,8 @@ By default Decant discovers:
   newer copy later disappears, the older one is read again. A database that
   is still there but cannot be opened has not lost its copy, so while it
   fails, its sessions keep their archived copies and count as failed rather
-  than being replaced from another profile. When the `profiles` directory
+  than being replaced from another profile. A zero-byte database keeps them
+  too, without counting as failed. When the `profiles` directory
   exists but cannot be listed, the same holds for every database an archived
   session came from that this sync could not read, including a profile linked
   in from elsewhere. A
@@ -162,7 +163,9 @@ second read of the file, so bytes Decant has not ingested never enter it. Trunca
 file's size or whole-second modification time, prefix rewrites within the
 sampled regions, torn-line corrections that alter prior state, and
 cross-session billed-request adjustments fall back automatically to a full
-re-parse of that file. Two edits go unseen until something else changes the
+re-parse of that file. A re-parse removes archived messages the file no longer
+holds, unless [the file has no records left](#missing-and-emptied-source-files).
+Two edits go unseen until something else changes the
 file. A rewrite that keeps the size and lands in the whole second the archive
 already recorded is skipped, because size and whole-second modification time
 both match. An in-place edit that grows a file and changes bytes only outside
@@ -384,6 +387,35 @@ last document there. A folder Decant creates is owner-only
 (`0700`), and one that already exists keeps its mode. Decant's own ATIF import
 reads the folder back with subagents linked, under the tool-prefixed IDs.
 
+## Missing and emptied source files
+
+Decant keeps the archived session when its source file is deleted. A file that
+still exists but has no records left is treated the same way. Its messages, tool
+calls, usage, cost, search results, and billed requests stay as they were.
+
+A file has no records left when it is empty, holds only blank lines, or holds
+only text Decant cannot parse, such as one partial line. For a VS Code log it
+also means no session state can be rebuilt from the file, and for an ATIF file
+that the document is not a readable trajectory. Decant notes the file's new
+size and modification time, so later syncs skip it until it changes. An
+unparsed line is reported once as an `unparsed_line` diagnostic. An empty or
+blank file is not reported.
+
+A file that still holds at least one record is a rewrite, even if that record is
+only session metadata. Decant removes the messages the file no longer has. The
+same applies when new records are written to an emptied file or to a new file at
+a deleted file's path. A session they continue then holds the new records only.
+
+When Decant first sees a file with no records, it files a blank session under
+the file's name (the directory's name for Copilot CLI). If records arrive later
+and name a different session ID, that session replaces the blank one.
+
+An empty OpenCode, Hermes, or Cursor database with nothing in its `-wal` file
+also leaves its archived sessions alone, with no failure or warning. If another
+OpenCode database still holds a copy of a session, Decant reads that copy, as it
+does after a delete. A database that has content but cannot be read could be a
+temporary problem, so Decant keeps its sessions and reports it on every sync.
+
 ## ATIF imports
 
 Decant also reads ATIF documents as a source, with the tool ID `atif`. A
@@ -393,8 +425,10 @@ or when it carries one of Harbor's names (`trajectory.json`,
 `.atif.json` suffix that `decant export --all --as atif` writes. Any
 `ATIF-v1.0` through `ATIF-v1.8` document is read. A newer version is read the
 same way and reported as an `unknown_record_type` diagnostic, as are unknown
-step sources and content part types. A file that is not valid JSON, or has no
-`steps` array, becomes one `unparsed_line` diagnostic and an empty session.
+step sources and content part types. A new file that is not valid JSON, or has
+no `steps` array, becomes one `unparsed_line` diagnostic and an empty session.
+A file Decant already archived
+[keeps its sessions](#missing-and-emptied-source-files), embedded ones included.
 
 Each trajectory becomes a session. The root is filed under the file's path, and
 each trajectory in `subagent_trajectories`, nested ones included, under the

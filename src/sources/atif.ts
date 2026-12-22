@@ -93,6 +93,7 @@ export interface AtifDocumentSession {
 }
 
 export interface ParsedAtifDocument {
+  unreadable: boolean;
   sessions: AtifDocumentSession[];
 }
 
@@ -194,7 +195,7 @@ export function parseAtifDocument(
     parsed.session.cwd ??= root?.cwd ?? null;
     parsed.session.projectPath ??= root?.projectPath ?? null;
   }
-  return { sessions };
+  return { unreadable: false, sessions };
 }
 
 function unreadable(
@@ -204,6 +205,7 @@ function unreadable(
 ): ParsedAtifDocument {
   const session = baseSession(fallbackId, options.projectPath ?? null);
   return {
+    unreadable: true,
     sessions: [
       {
         key: null,

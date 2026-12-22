@@ -106,7 +106,8 @@ import {
   readOpenCodeModelsCache,
 } from "./sources/opencode-store.ts";
 import { parsePiSession, piSessionIdFromStem } from "./sources/pi.ts";
-import { parseVscodeCopilotSession } from "./sources/vscode-copilot.ts";
+import { isRecordLine } from "./sources/shared.ts";
+import { holdsVscodeCopilotSession, parseVscodeCopilotSession } from "./sources/vscode-copilot.ts";
 import { queryRow, queryRows, runStatement } from "./sqlite-statements.ts";
 import {
   bumpEconomicsSeq,
@@ -465,6 +466,10 @@ function discoverHermes(
       });
       continue;
     }
+    if (isEmptyDatabase(dbPath)) {
+      unreadable.add(dbPath);
+      continue;
+    }
     try {
       store = HermesStore.open(dbPath);
     } catch (error) {
@@ -513,6 +518,17 @@ function discoverHermes(
       hermesUnreadable: unreadable,
       hermesPartialDiscovery: unlistedProfiles == null ? undefined : { listed },
     }));
+}
+
+function isEmptyDatabase(path: string): boolean {
+  try {
+    return (
+      statSync(path).size === 0 &&
+      (statSync(`${path}-wal`, { throwIfNoEntry: false })?.size ?? 0) === 0
+    );
+  } catch {
+    return false;
+  }
 }
 
 function hermesErrorMessage(error: unknown): string {
@@ -726,6 +742,19 @@ export function sync(
     failed: 0,
     cancelled: false,
   };
+  const reportIssues = (issues: readonly Issue[]): void => {
+    report.issues += issues.length;
+    for (const issue of issues) {
+      report.issuesByCode[issue.code] = (report.issuesByCode[issue.code] ?? 0) + 1;
+    }
+  };
+  const reportKept = (kept: KeptOutcome): void => {
+    report.skipped += 1;
+    reportIssues(kept.issues);
+    if (kept.issues.length > 0 && kept.sessionId != null) {
+      options?.onSessionChanged?.(kept.sessionId);
+    }
+  };
   let inspected = 0;
   let lineageMayHaveChanged = false;
   let touchedCopilot = false;
@@ -774,10 +803,7 @@ export function sync(
                   : syncAtifFile(db, file);
           if (outcome.kind === "ingested") {
             report.ingested += 1;
-            report.issues += outcome.issues.length;
-            for (const issue of outcome.issues) {
-              report.issuesByCode[issue.code] = (report.issuesByCode[issue.code] ?? 0) + 1;
-            }
+            reportIssues(outcome.issues);
             lineageMayHaveChanged = true;
             touchedProject = true;
             if (file.opencode != null) {
@@ -793,6 +819,8 @@ export function sync(
               reclaimIngestMemory();
               fullParseBytesSinceGc = 0;
             }
+          } else if (outcome.kind === "kept") {
+            reportKept(outcome);
           } else if (outcome.kind === "failed") {
             report.failed += 1;
             if (outcome.sessionIds != null && outcome.sessionIds.length > 0) {
@@ -927,10 +955,7 @@ export function sync(
                   fileAction = "done";
                 } else if (inc.kind === "ingested") {
                   report.ingested += 1;
-                  report.issues += inc.issues.length;
-                  for (const issue of inc.issues) {
-                    report.issuesByCode[issue.code] = (report.issuesByCode[issue.code] ?? 0) + 1;
-                  }
+                  reportIssues(inc.issues);
                   lineageMayHaveChanged ||= inc.lineageDirty;
                   touchedProject ||= inc.projectCreated;
                   options?.onSessionChanged?.(inc.sessionId);
@@ -941,13 +966,12 @@ export function sync(
                 }
               }
               if (fileAction === "parse") {
-                const stem = fileStem(file.path);
                 const fullRes = parseFullForCheckpointFromFd({
                   tool: file.tool,
                   fd,
                   size: stats.size,
                   sourcePath: file.path,
-                  stem: file.tool === "pi" ? piSessionIdFromStem(stem) : stem,
+                  stem: fallbackSessionId(file),
                   archived: file.archived,
                   sidecarMeta,
                   codexTitles: titles,
@@ -1041,39 +1065,45 @@ export function sync(
             continue;
           }
 
-          const stem = fileStem(file.path);
+          const fallbackId = fallbackSessionId(file);
           let parsed: ParsedSession;
           let totalLineCount: number;
+          let holdsRecords: boolean;
           if (checkpointFull != null) {
             parsed = checkpointFull.parsed;
             totalLineCount = checkpointFull.scanned.totalLines;
+            holdsRecords = checkpointFull.holdsRecords;
           } else {
             const textContent = content ?? "";
             content = null;
             if (file.tool === "claude_code") {
-              parsed = parseClaudeSession(stem, textContent, {
+              parsed = parseClaudeSession(fallbackId, textContent, {
                 sourcePath: file.path,
                 sidecarMeta: readClaudeSidecarMeta(file.path),
               });
             } else if (file.tool === "copilot") {
-              // Every Copilot log is named events.jsonl; its directory names the session.
-              parsed = parseCopilotSession(pathBasename(dirname(file.path)), textContent);
+              parsed = parseCopilotSession(fallbackId, textContent);
             } else if (file.tool === "vscode_copilot") {
-              parsed = parseVscodeCopilotSession(stem, textContent, {
+              parsed = parseVscodeCopilotSession(fallbackId, textContent, {
                 workspace: readVscodeWorkspace(file.path),
               });
             } else if (file.tool === "pi") {
-              parsed = parsePiSession(piSessionIdFromStem(stem), textContent);
+              parsed = parsePiSession(fallbackId, textContent);
             } else if (file.tool === "gemini") {
               const layout = geminiSessionLayout(file.path);
-              parsed = parseGeminiSession(stem, textContent, geminiProjectPath(layout), {
+              parsed = parseGeminiSession(fallbackId, textContent, geminiProjectPath(layout), {
                 parentSessionId: layout?.parentSessionId ?? null,
               });
             } else {
-              parsed = parseCodexSession(stem, textContent, titles);
+              parsed = parseCodexSession(fallbackId, textContent, titles);
             }
             parsed.session.isArchived = file.archived;
             totalLineCount = lineCount(textContent);
+            holdsRecords =
+              parsed.session.messages.length > 0 ||
+              (file.tool === "vscode_copilot"
+                ? holdsVscodeCopilotSession(textContent)
+                : textContent.split(/\n/).some(isRecordLine));
           }
 
           const prepared: Prepared = {
@@ -1090,6 +1120,7 @@ export function sync(
             parsed,
             priorSnapshot,
             statsBig,
+            holdsRecords,
             checkpointFull,
           );
           const ingestedBytes = stats.size;
@@ -1104,16 +1135,15 @@ export function sync(
             }
             continue;
           }
-          if (outcome.kind === "tombstoned") {
+          if (outcome.kind === "kept") {
+            reportKept(outcome);
+          } else if (outcome.kind === "tombstoned") {
             report.skipped += 1;
             lineageMayHaveChanged = true;
             options?.onTombstoned?.();
           } else {
             report.ingested += 1;
-            report.issues += parsed.issues.length;
-            for (const issue of parsed.issues) {
-              report.issuesByCode[issue.code] = (report.issuesByCode[issue.code] ?? 0) + 1;
-            }
+            reportIssues(parsed.issues);
             lineageMayHaveChanged = true;
             touchedProject = true;
             if (file.tool === "copilot") {
@@ -1302,6 +1332,7 @@ export function upsertSession(
 
 type SessionSyncOutcome =
   | { kind: "skipped" }
+  | KeptOutcome
   | { kind: "tombstoned" | "failed"; sessionIds?: number[] }
   | { kind: "ingested"; issues: Issue[]; sessionIds: number[]; bytes?: number };
 
@@ -1562,10 +1593,13 @@ function syncHermesSession(
   }
   const holder = unreadableArchivedCopy(db, file, ref, hermes);
   if (holder != null) {
+    if (isEmptyDatabase(holder.database)) {
+      return { kind: "skipped" };
+    }
     logger.warning("Hermes session kept from a profile database that could not be read.", {
       "event.name": "decant.ingest.hermes_copy_unreadable",
       "file.path": file.path,
-      "source.path": holder,
+      "source.path": holder.path,
     });
     return { kind: "failed" };
   }
@@ -1614,7 +1648,7 @@ function unreadableArchivedCopy(
   file: SourceFile,
   ref: HermesSessionRef,
   hermes: HermesRun,
-): string | null {
+): { database: string; path: string } | null {
   const partial = file.hermesPartialDiscovery;
   const unreadable = [
     ...(file.hermesUnreadable ?? []),
@@ -1630,7 +1664,7 @@ function unreadableArchivedCopy(
         candidate,
       ]) != null
     ) {
-      return candidate;
+      return { database, path: candidate };
     }
   }
   return null;
@@ -1659,6 +1693,9 @@ function syncCursorStore(db: Database, file: SourceFile): SessionSyncOutcome {
     prior.hash?.startsWith(`${signature.key}#`) === true &&
     prior.ingest_revision === INGEST_PIPELINE_REVISION
   ) {
+    return { kind: "skipped" };
+  }
+  if (isEmptyDatabase(file.path)) {
     return { kind: "skipped" };
   }
   let source: CursorSource;
@@ -1760,6 +1797,19 @@ function syncAtifFile(db: Database, file: SourceFile): SessionSyncOutcome {
     projectPath: harborJobDir(file.path),
   });
   const mtime = mtimeSecs(stats);
+  const unreadable = document.unreadable ? document.sessions[0]?.parsed : undefined;
+  if (unreadable != null) {
+    const kept = withImmediateTransaction(db, () =>
+      keepArchivedSessionInTx(
+        db,
+        { file, lineCount: lineCount(content), mtime, size: stats.size, hash: changeKey },
+        content.trim() === "" ? { ...unreadable, issues: [] } : unreadable,
+      ),
+    );
+    if (kept != null) {
+      return kept;
+    }
+  }
   const issues: Issue[] = [];
   const subSessionIds: number[] = [];
   const subagentPaths = new Set<string>();
@@ -2611,9 +2661,11 @@ function writeIngestedFileIfPriorMatches(
   parsed: ParsedSession,
   expectedPrior: ExpectedIngestSourcePrior,
   sourceStats: BigIntStats,
+  holdsRecords: boolean,
   checkpointFull?: FullParseWithCheckpointResult,
 ):
   | { kind: "ingested"; sessionId: number; affectedSessionIds: number[] }
+  | KeptOutcome
   | { kind: "tombstoned" }
   | { kind: "conflict"; liveChanged?: boolean } {
   return withImmediateTransaction(db, () => {
@@ -2634,8 +2686,70 @@ function writeIngestedFileIfPriorMatches(
     if (!ingestSourceMatchesPrior(db, prepared.file.path, expectedPrior)) {
       return { kind: "conflict" };
     }
-    return writeIngestedFileInTx(db, prepared, parsed, undefined, checkpointFull);
+    const kept = holdsRecords ? null : keepArchivedSessionInTx(db, prepared, parsed);
+    return kept ?? writeIngestedFileInTx(db, prepared, parsed, undefined, checkpointFull);
   });
+}
+
+interface KeptOutcome {
+  kind: "kept";
+  sessionId: number | null;
+  issues: Issue[];
+}
+
+function keepArchivedSessionInTx(
+  db: Database,
+  prepared: Prepared,
+  parsed: ParsedSession,
+): KeptOutcome | null {
+  const { path, tool } = prepared.file;
+  const source = queryRow<{ session_id: number | null; status: IngestStatus | null }>(
+    db,
+    "SELECT session_id, status FROM ingest_source WHERE path = ?1",
+    [path],
+  );
+  const alreadyArchived =
+    source != null ||
+    queryRow(db, "SELECT 1 FROM session WHERE tool = ?1 AND source_session_id = ?2", [
+      tool,
+      parsed.session.sourceSessionId,
+    ]) != null;
+  if (!alreadyArchived) {
+    return null;
+  }
+  const sessionId = source?.session_id ?? null;
+  const issues =
+    source?.status === "skipped_deleted"
+      ? []
+      : parsed.issues.filter((issue) => issue.code === "unparsed_line");
+  if (issues.length > 0) {
+    runStatement(db, "DELETE FROM ingest_issue WHERE source_path = ?1 AND code = 'unparsed_line'", [
+      path,
+    ]);
+    insertIngestIssues(db, path, issues);
+  }
+  runStatement(db, "DELETE FROM ingest_checkpoint WHERE path = ?1", [path]);
+  writeIngestSource(
+    db,
+    prepared,
+    sessionId,
+    issues.length > 0 ? "ok_with_issues" : (source?.status ?? "ok"),
+  );
+  return { kind: "kept", sessionId, issues };
+}
+
+function insertIngestIssues(db: Database, path: string, issues: readonly Issue[]): void {
+  const insertIssue = db.prepare(
+    `INSERT INTO ingest_issue(source_path, line_no, error, raw_line, code, created_at)
+     VALUES (?1, ?2, ?3, ?4, ?5, datetime('now'))`,
+  );
+  try {
+    for (const issue of issues) {
+      insertIssue.run(path, issue.lineNo, issue.error, issue.rawLine, issue.code);
+    }
+  } finally {
+    insertIssue.finalize();
+  }
 }
 
 function writeIngestedFile(
@@ -2658,6 +2772,7 @@ function writeIngestedFileInTx(
   checkpointFull?: FullParseWithCheckpointResult,
 ): { kind: "ingested"; sessionId: number; affectedSessionIds: number[] } | { kind: "tombstoned" } {
   const affectedSessionIds: number[] = [];
+  releasePlaceholderSession(db, prepared.file, parsed, affectedSessionIds);
   releaseMisfiledFork(db, prepared.file.path, parsed, affectedSessionIds);
   releaseReplacedCursorIdentity(db, prepared.file.path, parsed, affectedSessionIds);
   const ref = prepared.file.opencode ?? prepared.file.hermes;
@@ -2690,17 +2805,7 @@ function writeIngestedFileInTx(
     return { kind: "tombstoned" };
   }
   runStatement(db, "DELETE FROM ingest_issue WHERE source_path = ?1", [prepared.file.path]);
-  const insertIssue = db.prepare(
-    `INSERT INTO ingest_issue(source_path, line_no, error, raw_line, code, created_at)
-     VALUES (?1, ?2, ?3, ?4, ?5, datetime('now'))`,
-  );
-  try {
-    for (const issue of parsed.issues) {
-      insertIssue.run(prepared.file.path, issue.lineNo, issue.error, issue.rawLine, issue.code);
-    }
-  } finally {
-    insertIssue.finalize();
-  }
+  insertIngestIssues(db, prepared.file.path, parsed.issues);
   const status = parsed.issues.length === 0 ? "ok" : "ok_with_issues";
   writeIngestSource(db, prepared, sessionId, status);
   if (checkpointFull != null && artifactOut?.value != null) {
@@ -2716,6 +2821,43 @@ function writeIngestedFileInTx(
   bumpSyncStateGeneration(db, SYNC_STATE_DERIVED_PENDING);
   bumpSyncStateGeneration(db, SYNC_STATE_RECOMMENDATIONS_PENDING);
   return { kind: "ingested", sessionId, affectedSessionIds };
+}
+
+function releasePlaceholderSession(
+  db: Database,
+  file: SourceFile,
+  parsed: ParsedSession,
+  affectedOut: number[],
+): void {
+  const placeholderId = fallbackSessionId(file);
+  if (parsed.session.sourceSessionId === placeholderId) {
+    return;
+  }
+  const placeholder = queryRow<{ id: number }>(
+    db,
+    `SELECT id FROM session
+      WHERE tool = ?1 AND source_session_id = ?2 AND source_path = ?3
+        AND NOT EXISTS (SELECT 1 FROM message WHERE message.session_id = session.id)`,
+    [file.tool, placeholderId, file.path],
+  );
+  if (placeholder != null) {
+    deleteSessionRow(db, placeholder.id, affectedOut);
+  }
+}
+
+function fallbackSessionId(file: SourceFile): string {
+  const stem = fileStem(file.path);
+  switch (file.tool) {
+    case "atif":
+      return atifFallbackId(file.path);
+    case "copilot":
+      // Every Copilot log is named events.jsonl; its directory names the session.
+      return pathBasename(dirname(file.path));
+    case "pi":
+      return piSessionIdFromStem(stem);
+    default:
+      return stem;
+  }
 }
 
 function releaseMisfiledFork(
@@ -2849,11 +2991,13 @@ function deleteSessionRowKeepingBilledClaims(
   bumpEconomicsSeq(db);
 }
 
+type IngestStatus = "ok" | "ok_with_issues" | "skipped_deleted";
+
 function writeIngestSource(
   db: Database,
   prepared: Prepared,
   sessionId: number | null,
-  status: "ok" | "ok_with_issues" | "skipped_deleted",
+  status: IngestStatus,
 ): void {
   runStatement(
     db,

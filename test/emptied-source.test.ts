@@ -1,0 +1,519 @@
+import type { Database } from "bun:sqlite";
+import { afterAll, describe, expect, test } from "bun:test";
+import {
+  appendFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { closeDb, openDb } from "../src/db.ts";
+import { type DiscoveryWarn, discover, type IngestConfig, sync } from "../src/ingest.ts";
+import { setSessionUserState } from "../src/session-user-state.ts";
+import { buildCursorChat } from "./cursor-fixture.ts";
+import {
+  assertDatabaseIntegrity,
+  captureCanonicalSnapshot,
+  captureFtsResults,
+} from "./helpers/ingest-oracle.ts";
+import { buildHermesDb, buildHermesFixtureDb } from "./hermes-fixture.ts";
+import { buildOpenCodeFixtureDb } from "./opencode-fixture.ts";
+
+const fixtureRoot = join(import.meta.dir, "..", "fixtures");
+const workDir = realpathSync(mkdtempSync(join(tmpdir(), "decant-emptied-source-test-")));
+afterAll(() => rmSync(workDir, { recursive: true, force: true }));
+
+let caseCounter = 0;
+function withArchive(run: (db: Database, config: Required<Roots>, dir: string) => void): void {
+  caseCounter += 1;
+  const dir = join(workDir, `case-${caseCounter}`);
+  mkdirSync(dir, { recursive: true });
+  const db = openDb(join(dir, "archive.db"));
+  try {
+    run(db, rootsIn(dir), dir);
+    assertDatabaseIntegrity(db);
+  } finally {
+    closeDb(db);
+  }
+}
+
+type Roots = Pick<
+  IngestConfig,
+  | "claudeDir"
+  | "codexDir"
+  | "geminiDir"
+  | "copilotDir"
+  | "vscodeCopilotDir"
+  | "atifDir"
+  | "piDir"
+  | "cursorDir"
+  | "hermesDir"
+  | "opencodeDir"
+>;
+
+function rootsIn(dir: string): Required<Roots> {
+  return {
+    claudeDir: join(dir, "claude"),
+    codexDir: join(dir, "codex"),
+    geminiDir: join(dir, "gemini"),
+    copilotDir: join(dir, "copilot"),
+    vscodeCopilotDir: join(dir, "vscode"),
+    atifDir: join(dir, "atif"),
+    piDir: join(dir, "pi"),
+    cursorDir: join(dir, "cursor"),
+    hermesDir: join(dir, "hermes"),
+    opencodeDir: join(dir, "opencode"),
+  };
+}
+
+function write(path: string, content: string): void {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, content);
+}
+
+function jsonl(records: object[]): string {
+  return `${records.map((record) => JSON.stringify(record)).join("\n")}\n`;
+}
+
+function fixture(...parts: string[]): string {
+  return readFileSync(join(fixtureRoot, ...parts), "utf8");
+}
+
+interface FileSource {
+  name: string;
+  path: (roots: Required<Roots>) => string;
+  content: string;
+}
+
+const VSCODE_SESSION = "55555555-0000-4000-8000-000000000005";
+const vscodeState = {
+  version: 3,
+  sessionId: VSCODE_SESSION,
+  creationDate: 1_767_322_800_000,
+  requests: [
+    {
+      requestId: "request_1",
+      timestamp: 1_767_322_801_000,
+      modelId: "copilot/gpt-5",
+      message: { text: "Explain the synthetic parser" },
+      response: [{ value: "It reads one line at a time." }],
+    },
+  ],
+};
+
+const FILE_SOURCES: FileSource[] = [
+  {
+    name: "Claude Code",
+    path: (r) => join(r.claudeDir, "project", "sample.jsonl"),
+    content: fixture("claude", "sample.jsonl"),
+  },
+  {
+    name: "Codex",
+    path: (r) => join(r.codexDir, "sessions", "rollout-sample.jsonl"),
+    content: fixture("codex", "sample.jsonl"),
+  },
+  {
+    name: "Gemini CLI",
+    path: (r) => join(r.geminiDir, "project", "chats", "session-sample.jsonl"),
+    content: fixture("gemini", "sample.jsonl"),
+  },
+  {
+    name: "Copilot CLI",
+    path: (r) => join(r.copilotDir, "sample", "events.jsonl"),
+    content: fixture("copilot", "sample", "events.jsonl"),
+  },
+  {
+    name: "VS Code log named after its session",
+    path: (r) => join(vscodeChats(r), `${VSCODE_SESSION}.jsonl`),
+    content: jsonl([{ kind: 0, v: vscodeState }]),
+  },
+  {
+    name: "VS Code pretty-printed JSON",
+    path: (r) => join(vscodeChats(r), "copied.json"),
+    content: JSON.stringify(vscodeState, null, 2),
+  },
+  {
+    name: "ATIF",
+    path: (r) => join(r.atifDir, "embedded.atif.json"),
+    content: fixture("atif", "embedded.atif.json"),
+  },
+  {
+    name: "Pi",
+    path: (r) => join(r.piDir, "--synthetic--", "sample.jsonl"),
+    content: fixture("pi", "sample.jsonl"),
+  },
+];
+
+function vscodeChats(roots: Required<Roots>): string {
+  return join(roots.vscodeCopilotDir, "globalStorage", "emptyWindowChatSessions");
+}
+
+const WITHOUT_RECORDS: { name: string; content: (original: string) => string; issues: boolean }[] =
+  [
+    { name: "zero bytes", content: () => "", issues: false },
+    { name: "blank lines", content: () => "\n  \n\t\n", issues: false },
+    { name: "a partial record", content: (original) => original.slice(0, 20), issues: true },
+    { name: "null bytes", content: () => "\0".repeat(64), issues: true },
+  ];
+
+function archived(db: Database) {
+  const { ingest_issue: _diagnostics, ...rows } = captureCanonicalSnapshot(db);
+  return {
+    rows,
+    search: captureFtsResults(db, ["the", "synthetic"]),
+    billed: db.query("SELECT * FROM billed_request ORDER BY request_id").all(),
+    ids: db.query("SELECT id, session_id, seq FROM message ORDER BY id").all(),
+  };
+}
+
+function count(db: Database, table: string): number {
+  return (db.query(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
+}
+
+describe("a source file with no records left", () => {
+  for (const source of FILE_SOURCES) {
+    for (const state of WITHOUT_RECORDS) {
+      test(`${source.name}: ${state.name} keeps what a deleted file keeps`, () => {
+        withArchive((db, roots) => {
+          const path = source.path(roots);
+          write(path, source.content);
+          sync(db, roots);
+          const before = archived(db);
+          expect(before.rows.message.length).toBeGreaterThan(0);
+
+          write(path, state.content(source.content));
+          expect(sync(db, roots)).toMatchObject({ scanned: 1, ingested: 0, skipped: 1, failed: 0 });
+          expect(count(db, "ingest_issue") > 0).toBe(state.issues);
+          expect(archived(db)).toEqual(before);
+
+          expect(sync(db, roots)).toMatchObject({ ingested: 0, skipped: 1, issues: 0, failed: 0 });
+
+          rmSync(path);
+          sync(db, roots);
+          expect(archived(db)).toEqual(before);
+        });
+      });
+
+      test(`${source.name}: ${state.name} at first, then written, is one session`, () => {
+        withArchive((db, roots, dir) => {
+          const path = source.path(roots);
+          write(path, state.content(source.content));
+          sync(db, roots);
+          expect(count(db, "message")).toBe(0);
+          write(path, source.content);
+          expect(sync(db, roots).ingested).toBe(1);
+
+          const fresh = openDb(join(dir, "fresh.db"));
+          try {
+            sync(fresh, roots);
+            expect(captureCanonicalSnapshot(db)).toEqual(captureCanonicalSnapshot(fresh));
+          } finally {
+            closeDb(fresh);
+          }
+        });
+      });
+    }
+
+    test(`${source.name}: restoring an emptied file adds nothing twice`, () => {
+      withArchive((db, roots) => {
+        const path = source.path(roots);
+        const modified = new Date("2026-11-01T12:00:00.000Z");
+        write(path, source.content);
+        utimesSync(path, modified, modified);
+        sync(db, roots);
+        const before = archived(db);
+        write(path, "");
+        sync(db, roots);
+        write(path, source.content);
+        utimesSync(path, modified, modified);
+        expect(sync(db, roots).ingested).toBe(1);
+        expect(archived(db)).toEqual(before);
+      });
+    });
+  }
+});
+
+const MODEL = "claude-sonnet-5";
+function claudeTurn(session: string, n: number, copiedFrom?: string): object[] {
+  const at = `2026-11-01T10:0${n}`;
+  const marker = (uuid: string): object =>
+    copiedFrom == null ? {} : { forkedFrom: { sessionId: copiedFrom, messageUuid: uuid } };
+  return [
+    {
+      type: "user",
+      uuid: `u${n}`,
+      sessionId: session,
+      timestamp: `${at}:00.000Z`,
+      cwd: "/work/synthetic",
+      message: { role: "user", content: `Question ${n}` },
+      ...marker(`u${n}`),
+    },
+    {
+      type: "assistant",
+      uuid: `a${n}`,
+      parentUuid: `u${n}`,
+      sessionId: session,
+      timestamp: `${at}:05.000Z`,
+      requestId: `req_${n}`,
+      message: {
+        id: `msg_${n}`,
+        role: "assistant",
+        model: MODEL,
+        stop_reason: "end_turn",
+        usage: { input_tokens: 1_000 * n, output_tokens: 100 * n },
+        content: [{ type: "text", text: `Answer ${n}` }],
+      },
+      ...marker(`a${n}`),
+    },
+  ];
+}
+
+const ORIGINAL = "aaaaaaaa-0000-4000-8000-000000000001";
+const FORK = "bbbbbbbb-0000-4000-8000-000000000002";
+
+function hermesCopy(path: string, reply: string, at: number): void {
+  mkdirSync(dirname(path), { recursive: true });
+  buildHermesDb(path, [
+    `INSERT INTO sessions(id, source, started_at) VALUES ('shared', 'cli', ${at});
+     INSERT INTO messages(session_id, role, content, timestamp)
+       VALUES ('shared', 'user', 'Synthetic question', ${at}),
+              ('shared', 'assistant', '${reply}', ${at + 1});`,
+  ]);
+}
+
+function claudePath(roots: Required<Roots>, session: string, project = "project"): string {
+  return join(roots.claudeDir, project, `${session}.jsonl`);
+}
+
+function texts(db: Database): string[] {
+  return (
+    db
+      .query(
+        `SELECT b.text FROM block b JOIN message m ON m.id = b.message_id
+          WHERE b.text IS NOT NULL ORDER BY m.session_id, m.seq, b.ordinal`,
+      )
+      .all() as { text: string }[]
+  ).map((row) => row.text);
+}
+
+function costs(db: Database): unknown[] {
+  return db
+    .query(
+      `SELECT source_session_id, message_count, total_input_tokens, total_output_tokens,
+              estimated_cost_usd
+         FROM session ORDER BY source_session_id`,
+    )
+    .all();
+}
+
+describe("records written after a file was emptied", () => {
+  const REMOVALS: [string, (path: string) => void][] = [
+    ["emptied", (path) => writeFileSync(path, "")],
+    ["deleted", (path) => rmSync(path)],
+  ];
+  test.each(REMOVALS)("replace the session of an %s file, and later lines append", (_, remove) => {
+    withArchive((db, roots) => {
+      const path = claudePath(roots, ORIGINAL);
+      write(path, jsonl([...claudeTurn(ORIGINAL, 1), ...claudeTurn(ORIGINAL, 2)]));
+      sync(db, roots);
+      remove(path);
+      sync(db, roots);
+
+      appendFileSync(path, jsonl(claudeTurn(ORIGINAL, 3)));
+      expect(sync(db, roots).ingested).toBe(1);
+      expect(texts(db)).toEqual(["Question 3", "Answer 3"]);
+
+      appendFileSync(path, jsonl(claudeTurn(ORIGINAL, 4)));
+      expect(sync(db, roots).ingested).toBe(1);
+      expect(texts(db)).toEqual(["Question 3", "Answer 3", "Question 4", "Answer 4"]);
+      expect(count(db, "billed_request")).toBe(2);
+    });
+  });
+
+  test("clear the diagnostic a partial record left", () => {
+    withArchive((db, roots) => {
+      const path = claudePath(roots, ORIGINAL);
+      const content = jsonl(claudeTurn(ORIGINAL, 1));
+      write(path, content);
+      sync(db, roots);
+      write(path, content.slice(0, 40));
+      expect(sync(db, roots).issuesByCode).toEqual({ unparsed_line: 1 });
+      write(path, content.slice(0, 60));
+      sync(db, roots);
+      expect(count(db, "ingest_issue")).toBe(1);
+      write(path, content);
+      sync(db, roots);
+      expect(count(db, "ingest_issue")).toBe(0);
+      expect(texts(db)).toEqual(["Question 1", "Answer 1"]);
+    });
+  });
+});
+
+describe("a rewrite that still holds records", () => {
+  test("removes the messages the file no longer has", () => {
+    withArchive((db, roots) => {
+      const path = claudePath(roots, ORIGINAL);
+      write(path, jsonl([...claudeTurn(ORIGINAL, 1), ...claudeTurn(ORIGINAL, 2)]));
+      sync(db, roots);
+      write(path, `${jsonl(claudeTurn(ORIGINAL, 1))}{"type":"user","mess`);
+      expect(sync(db, roots).ingested).toBe(1);
+      expect(texts(db)).toEqual(["Question 1", "Answer 1"]);
+    });
+  });
+
+  test("clears the messages when only session metadata is left", () => {
+    withArchive((db, roots) => {
+      const path = claudePath(roots, ORIGINAL);
+      write(path, jsonl(claudeTurn(ORIGINAL, 1)));
+      sync(db, roots);
+      write(path, jsonl([{ type: "summary", summary: "Synthetic summary", leafUuid: "a1" }]));
+      expect(sync(db, roots).ingested).toBe(1);
+      expect(count(db, "message")).toBe(0);
+    });
+  });
+});
+
+describe("other sessions", () => {
+  test("a fork keeps its share of the cost when either file is emptied", () => {
+    for (const emptied of [ORIGINAL, FORK]) {
+      withArchive((db, roots) => {
+        const other = emptied === ORIGINAL ? FORK : ORIGINAL;
+        write(
+          claudePath(roots, ORIGINAL),
+          jsonl([...claudeTurn(ORIGINAL, 1), ...claudeTurn(ORIGINAL, 2)]),
+        );
+        write(
+          claudePath(roots, FORK),
+          jsonl([...claudeTurn(FORK, 1, ORIGINAL), ...claudeTurn(FORK, 3)]),
+        );
+        sync(db, roots);
+        const before = archived(db);
+        expect(before.billed).toHaveLength(3);
+        expect(count(db, "unbilled_request")).toBe(1);
+
+        write(claudePath(roots, emptied), "");
+        sync(db, roots);
+        expect(archived(db)).toEqual(before);
+
+        const emptiedCost = (): unknown =>
+          db
+            .query(
+              "SELECT * FROM billed_request WHERE session_id = (SELECT id FROM session WHERE source_session_id = ?1) ORDER BY request_id",
+            )
+            .all(emptied);
+        const claims = emptiedCost();
+        const costBefore = costs(db).find(
+          (row) => (row as { source_session_id: string }).source_session_id === emptied,
+        );
+        appendFileSync(claudePath(roots, other), jsonl(claudeTurn(other, 4)));
+        expect(sync(db, roots).ingested).toBe(1);
+        expect(emptiedCost()).toEqual(claims);
+        expect(costs(db)).toContainEqual(costBefore);
+      });
+    }
+  });
+
+  test("an empty file elsewhere with the same session ID leaves the session alone", () => {
+    withArchive((db, roots) => {
+      write(claudePath(roots, ORIGINAL), jsonl(claudeTurn(ORIGINAL, 1)));
+      sync(db, roots);
+      const before = archived(db);
+      write(claudePath(roots, ORIGINAL, "worktree"), "");
+      sync(db, roots);
+      expect(archived(db)).toEqual(before);
+      expect(sync(db, roots)).toMatchObject({ scanned: 2, ingested: 0, skipped: 2 });
+    });
+  });
+
+  test("a deleted session stays deleted when its file is emptied", () => {
+    withArchive((db, roots) => {
+      const path = join(roots.codexDir, "sessions", "rollout-sample.jsonl");
+      write(path, fixture("codex", "sample.jsonl"));
+      sync(db, roots);
+      const { id } = db.query("SELECT id FROM session").get() as { id: number };
+      setSessionUserState(db, id, "deleted");
+      write(path, "{");
+      expect(sync(db, roots)).toMatchObject({ ingested: 0, skipped: 1, issues: 0 });
+      expect(count(db, "session")).toBe(0);
+      expect(db.query("SELECT status, session_id FROM ingest_source").get()).toEqual({
+        status: "skipped_deleted",
+        session_id: null,
+      });
+      write(path, fixture("codex", "sample.jsonl"));
+      sync(db, roots);
+      expect(count(db, "session")).toBe(0);
+    });
+  });
+});
+
+describe("an emptied SQLite store", () => {
+  const STORES: { name: string; build: (roots: Required<Roots>) => string }[] = [
+    {
+      name: "Cursor",
+      build: (r) => {
+        const chat = join(r.cursorDir, "workspace", "sample");
+        buildCursorChat(chat);
+        return join(chat, "store.db");
+      },
+    },
+    {
+      name: "Hermes",
+      build: (r) => {
+        mkdirSync(r.hermesDir, { recursive: true });
+        const path = join(r.hermesDir, "state.db");
+        buildHermesFixtureDb(path, ["sample.sql"]);
+        return path;
+      },
+    },
+    {
+      name: "OpenCode",
+      build: (r) => {
+        mkdirSync(r.opencodeDir, { recursive: true });
+        const path = join(r.opencodeDir, "opencode.db");
+        buildOpenCodeFixtureDb(path, ["sample.sql"]);
+        return path;
+      },
+    },
+  ];
+  for (const store of STORES) {
+    test(`${store.name} keeps its sessions without a failure or a warning`, () => {
+      withArchive((db, roots) => {
+        const path = store.build(roots);
+        sync(db, roots);
+        const before = archived(db);
+        expect(before.rows.message.length).toBeGreaterThan(0);
+
+        writeFileSync(path, "");
+        const warnings: string[] = [];
+        const warn: DiscoveryWarn = (message) => warnings.push(message);
+        discover(roots, warn);
+        expect(warnings).toEqual([]);
+        for (let run = 0; run < 2; run += 1) {
+          expect(sync(db, roots)).toMatchObject({ ingested: 0, issues: 0, failed: 0 });
+          expect(archived(db)).toEqual(before);
+        }
+      });
+    });
+  }
+
+  test("an emptied Hermes profile is not replaced by an older copy of the session", () => {
+    withArchive((db, roots) => {
+      hermesCopy(join(roots.hermesDir, "state.db"), "Older reply", 1_767_322_800);
+      const newer = join(roots.hermesDir, "profiles", "work", "state.db");
+      hermesCopy(newer, "Newer reply", 1_767_409_200);
+      sync(db, roots);
+      expect(texts(db)).toEqual(["Synthetic question", "Newer reply"]);
+
+      writeFileSync(newer, "");
+      for (let run = 0; run < 2; run += 1) {
+        expect(sync(db, roots)).toMatchObject({ ingested: 0, skipped: 1, failed: 0 });
+        expect(texts(db)).toEqual(["Synthetic question", "Newer reply"]);
+      }
+    });
+  });
+});

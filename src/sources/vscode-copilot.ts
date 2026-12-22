@@ -385,6 +385,16 @@ export function parseVscodeCopilotSession(
   return { session: normalized, issues };
 }
 
+export function holdsVscodeCopilotSession(content: string): boolean {
+  const { state } = loadSession(content, [], new Map());
+  try {
+    assertJsonDepth(state);
+    return state != null;
+  } catch {
+    return false;
+  }
+}
+
 type Storage = "log" | "json";
 
 function loadSession(

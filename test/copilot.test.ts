@@ -1102,7 +1102,7 @@ describe("Copilot ingest", () => {
           }
         })();
       };
-      const messageWalks = (): string[] => {
+      const messageSteps = (): string[] => {
         const statements: string[] = [];
         const prepare = db.prepare.bind(db);
         db.prepare = ((sql: string) => {
@@ -1111,24 +1111,27 @@ describe("Copilot ingest", () => {
         }) as typeof db.prepare;
         backfillCopilotCompactionMetadata(db);
         db.prepare = prepare;
-        expect(statements.some((sql) => sql.includes("session.compaction_complete"))).toBe(true);
         return statements
-          .filter((sql) => sql.startsWith("SELECT"))
+          .filter((sql) => /^\s*SELECT\b/.test(sql))
           .flatMap((sql) => db.query(`EXPLAIN QUERY PLAN ${sql}`).all() as { detail: string }[])
           .map((row) => row.detail)
-          .filter((detail) => /^(SCAN|SEARCH) (m|message)\b/.test(detail))
-          .filter((detail) => !/ \((session_id|rowid)=\?\)$/.test(detail));
+          .filter((detail) => /^(SCAN|SEARCH) (m|message)\b/.test(detail));
+      };
+      const expectNoMessageWalk = (): void => {
+        const steps = messageSteps();
+        expect(steps).toContain("SEARCH m USING INDEX idx_message_session (session_id=?)");
+        expect(steps.filter((step) => !/ \((session_id|rowid)=\?\)$/.test(step))).toEqual([]);
       };
 
       fill("claude", 200);
       expect(db.query("SELECT 1 FROM sqlite_schema WHERE name = 'sqlite_stat1'").get()).toBeNull();
-      expect(messageWalks()).toEqual([]);
+      expectNoMessageWalk();
       db.exec("ANALYZE");
-      expect(messageWalks()).toEqual([]);
+      expectNoMessageWalk();
       fill("copilot", 100);
-      expect(messageWalks()).toEqual([]);
+      expectNoMessageWalk();
       db.exec("ANALYZE");
-      expect(messageWalks()).toEqual([]);
+      expectNoMessageWalk();
       closeDb(db);
     });
   });

@@ -171,7 +171,9 @@ present, takes precedence for session totals.
 Claude Code's `/branch` and `claude --resume <id> --fork-session` start a new
 transcript with a copy of the conversation so far. Each copied reply keeps its
 `message.id` and usage. Decant bills an API message in one session and stores
-the copy in the other session's transcript without usage. When the archive
+the copy in the other session's transcript without usage. A session that
+recorded one `message.id` under several request IDs keeps or loses the usage of
+all of them together, because they belong to one API message. When the archive
 holds the original of every copied reply, the branch's totals and cost cover
 only the turns made after it was created. The session that made the request
 keeps it, whichever transcript Decant reads first. A copied reply whose

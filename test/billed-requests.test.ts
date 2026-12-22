@@ -873,6 +873,127 @@ describe("requests copied into a branched Claude Code session", () => {
     closeDb(db);
   });
 
+  describe("a reply recorded under two request IDs", () => {
+    const REPEATED: Turn = { ...FIRST, output: 2_400 };
+
+    function repeatedReply(session: string, forkedFrom?: string): string {
+      const [, reply] = turn(session, REPEATED, forkedFrom);
+      return jsonl([{ ...reply, uuid: "a1-again", requestId: "req_1_again" }]);
+    }
+
+    const original = originalTranscript([FIRST]) + repeatedReply(ORIGINAL);
+    const branch =
+      branchTranscript([FIRST], []) + repeatedReply(BRANCH, ORIGINAL) + jsonl(turn(BRANCH, SECOND));
+
+    test("leaves the branch whole, whichever transcript is read first", () => {
+      const sources: [string, string][] = [
+        [ORIGINAL, original],
+        [BRANCH, branch],
+      ];
+      for (const order of permutations(sources)) {
+        const { db } = freshCase();
+        for (const [session, content] of order) {
+          ingest(db, session, content);
+        }
+        expectBilled(db, ORIGINAL, 3, FIRST, REPEATED);
+        expectBilled(db, BRANCH, 5, SECOND);
+        closeDb(db);
+      }
+    });
+
+    test("leaves the branch whole when the original holds it under one request ID", () => {
+      const sources: [string, string][] = [
+        [ORIGINAL, originalTranscript([FIRST])],
+        [BRANCH, branch],
+      ];
+      for (const order of permutations(sources)) {
+        const { db } = freshCase();
+        for (const [session, content] of order) {
+          ingest(db, session, content);
+        }
+        expectBilled(db, ORIGINAL, 2, FIRST);
+        expectBilled(db, BRANCH, 5, SECOND);
+        closeDb(db);
+      }
+    });
+
+    test("returns to the branch whole when the original is deleted", () => {
+      const { db } = freshCase();
+      ingest(db, ORIGINAL, original);
+      ingest(db, BRANCH, branch);
+
+      remove(db, ORIGINAL);
+      expectBilled(db, BRANCH, 5, FIRST, REPEATED, SECOND);
+      expect(db.query("SELECT COUNT(*) AS n FROM unbilled_request").get()).toEqual({ n: 0 });
+      closeDb(db);
+    });
+
+    function openSynced(sources: [string, string][]): ReturnType<typeof freshCase> {
+      const opened = freshCase();
+      for (const [session, content] of sources) {
+        write(sourcePath(opened.config, session), content);
+      }
+      sync(opened.db, opened.config);
+      return opened;
+    }
+
+    /** Usage format 4 took only the claimed row off a session that lost a reply. */
+    function storeAsFormat4LeftIt(db: Database): void {
+      const repeated = `(SELECT id FROM message WHERE source_uuid = 'a1-again'
+        AND session_id = (SELECT id FROM session WHERE source_session_id = '${BRANCH}'))`;
+      db.exec(`
+        DELETE FROM unbilled_request WHERE message_id = ${repeated};
+        UPDATE message SET input_tokens = ${REPEATED.input}, output_tokens = ${REPEATED.output}
+         WHERE id = ${repeated};
+        UPDATE session
+           SET total_input_tokens = total_input_tokens + ${REPEATED.input},
+               total_output_tokens = total_output_tokens + ${REPEATED.output}
+         WHERE source_session_id = '${BRANCH}';
+        UPDATE session_model_usage SET format_version = 4;
+      `);
+      for (const { path, state_blob } of db
+        .query("SELECT path, state_blob FROM ingest_checkpoint")
+        .all() as { path: string; state_blob: Uint8Array }[]) {
+        const state = JSON.parse(new TextDecoder().decode(Bun.zstdDecompressSync(state_blob)));
+        db.query("UPDATE ingest_checkpoint SET state_blob = ?2 WHERE path = ?1").run(
+          path,
+          Bun.zstdCompressSync(JSON.stringify({ ...state, modelUsageFormat: 4 })),
+        );
+      }
+    }
+
+    test("is corrected by the first sync after an upgrade and stays so after an append", () => {
+      const { db, config } = openSynced([
+        [ORIGINAL, original],
+        [BRANCH, branch],
+      ]);
+      storeAsFormat4LeftIt(db);
+      expect(stored(db, BRANCH).billed).toBe(2);
+
+      expect(sync(db, config).ingested).toBe(0);
+      expectBilled(db, ORIGINAL, 3, FIRST, REPEATED);
+      expectBilled(db, BRANCH, 5, SECOND);
+
+      appendFileSync(sourcePath(config, BRANCH), jsonl(turn(BRANCH, THIRD)));
+      expect(sync(db, config).ingested).toBe(1);
+      expectBilled(db, BRANCH, 7, SECOND, THIRD);
+      closeDb(db);
+    });
+
+    test("is corrected from archived rows when the sources are gone", () => {
+      const { db, config, dir } = openSynced([
+        [ORIGINAL, original],
+        [BRANCH, branch],
+      ]);
+      storeAsFormat4LeftIt(db);
+
+      expect(sync(db, { ...config, claudeDir: join(dir, "missing") }).ingested).toBe(0);
+      expectBilled(db, ORIGINAL, 3, FIRST, REPEATED);
+      expectBilled(db, BRANCH, 5, SECOND);
+      closeDb(db);
+    });
+  });
+
   test("deleting the session that bills a turn clears its claim", () => {
     const { db } = freshCase();
     ingest(db, ORIGINAL, originalTranscript([FIRST]));

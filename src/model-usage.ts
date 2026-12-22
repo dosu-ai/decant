@@ -16,10 +16,11 @@ import { type CostSource, emptyUsage, type Json, type TokenUsage } from "./model
 import { compareCodePoints } from "./order.ts";
 import { queryRow, queryRows, runStatement } from "./sqlite-statements.ts";
 
-// Bump when a rate is removed or when requestPriceTier assigns a different tier
-// to a recorded request. Repricing reuses the stored rows, tier included, and
-// incremental checkpoints written under another version are discarded.
-export const MODEL_USAGE_FORMAT_VERSION = 4;
+// Bump when a rate is removed, when requestPriceTier assigns a different tier to
+// a recorded request, or when a copied request bills in a different session.
+// Repricing reuses the stored rows, tier included, and incremental checkpoints
+// written under another version are discarded.
+export const MODEL_USAGE_FORMAT_VERSION = 5;
 
 export interface ModelUsageRow {
   model: string;

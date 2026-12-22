@@ -916,7 +916,9 @@ backfill can take several seconds; later syncs find nothing to rebuild.
 The `billed_request` table names the session that bills each Claude Code API
 message, and `unbilled_request` keeps the usage taken off each copy. When a
 session is written, a message it shares with another session stays billed in
-one of them and keeps its transcript row in both.
+one of them and keeps its transcript row in both. A session can hold several
+rows for one message, each under its own request ID. They move together, and
+`billed_request` points to the first one that still carries usage.
 [Analytics methodology](analytics-methodology.md#token-and-cost-totals) says
 which one, and the order sessions are read in does not change it. When a
 session is deleted, or re-read without a message it held, Decant ranks the
@@ -951,9 +953,10 @@ re-derive: rows derived while a model had a rate store no recorded figure, so
 removing a rate requires bumping `MODEL_USAGE_FORMAT_VERSION`, which rebuilds
 the rows from the stored messages without the source database. Each row also
 stores its price tier, so a change to which requests bill at the fast or
-long-prompt tier needs the same bump. Incremental checkpoints store tiers as
-well, so Decant discards one written under another version and re-reads that
-file in full the next time it grows.
+long-prompt tier needs the same bump. So does a change to which session bills a
+copied request, because the rebuild ranks the stored copies again. Incremental
+checkpoints store tiers as well, so Decant discards one written under another
+version and re-reads that file in full the next time it grows.
 
 ## API visibility
 

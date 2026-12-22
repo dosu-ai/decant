@@ -49,6 +49,7 @@ interface Removal {
 
 interface CopyRow {
   request_id: string;
+  seq: number;
   session_id: number;
   message_id: number;
   input_tokens: number | null;
@@ -59,22 +60,46 @@ interface CopyRow {
   totals_reduced: number;
 }
 
+interface HeldRow {
+  messageId: number;
+  seq: number;
+}
+
+/** A transcript can repeat one `message.id` under several request IDs, and each
+ * of those rows carries its own usage. */
 interface Holder {
   sessionId: number;
-  messageId: number;
-  copy: CopyRow | null;
+  first: HeldRow;
+  copies: CopyRow[];
   claim: RequestClaim;
 }
 
 interface Changes {
   removed: Map<number, Removal>;
   restored: Map<number, TokenUsage>;
+  billedRows: Map<number, Map<string, number[]>>;
 }
 
-interface Reply {
+interface FreshRows {
   sessionId: number;
-  messageId: number;
+  messageIds: readonly number[];
 }
+
+function noChanges(): Changes {
+  return { removed: new Map(), restored: new Map(), billedRows: new Map() };
+}
+
+function changedPeers(changes: Changes, own: ReadonlySet<number>): number[] {
+  return [...new Set([...changes.removed.keys(), ...changes.restored.keys()])].filter(
+    (id) => !own.has(id),
+  );
+}
+
+const CLAIM_REQUEST = `INSERT INTO billed_request(request_id, session_id, message_id)
+  VALUES (?1, ?2, ?3)
+  ON CONFLICT(request_id) DO UPDATE SET session_id = ?2, message_id = ?3`;
+
+const REQUEST_ID = `json_extract(${MESSAGE_METADATA_SQL}, '$.message.id')`;
 
 const BILLED = `(m.input_tokens IS NOT NULL OR m.output_tokens IS NOT NULL
   OR m.cache_read_tokens IS NOT NULL OR m.cache_creation_tokens IS NOT NULL)`;
@@ -97,42 +122,32 @@ export function reconcileBilledRequests(
   if (session?.tool !== "claude_code") {
     return [];
   }
-  const billed = queryRows<BilledRow>(
-    db,
-    `SELECT m.id, json_extract(${MESSAGE_METADATA_SQL}, '$.message.id') AS request_id
-       FROM message m
-      WHERE m.session_id = ?1 AND ${BILLED}
-      ORDER BY m.seq`,
-    [sessionId],
-  );
+  const billed = billedRowsByRequest(db, sessionId);
   const pending = new Set(unsettled);
-  if (billed.length === 0 && pending.size === 0) {
+  if (billed.size === 0 && pending.size === 0) {
     return [];
   }
 
-  const changes: Changes = { removed: new Map(), restored: new Map() };
+  const changes = noChanges();
   const findOwner = db.prepare<OwnerRow, [string]>(
     "SELECT session_id, message_id FROM billed_request WHERE request_id = ?1",
   );
-  const claim = db.prepare(
-    `INSERT INTO billed_request(request_id, session_id, message_id) VALUES (?1, ?2, ?3)
-     ON CONFLICT(request_id) DO UPDATE SET session_id = ?2, message_id = ?3`,
-  );
+  const claim = db.prepare(CLAIM_REQUEST);
   try {
-    for (const row of billed) {
-      const requestId = row.request_id;
-      if (typeof requestId !== "string" || requestId === "") {
+    for (const [requestId, messageIds] of billed) {
+      const first = messageIds[0];
+      if (first == null) {
         continue;
       }
+      const wasPending = pending.delete(requestId);
       const owner = findOwner.get(requestId);
-      if (owner == null && !pending.has(requestId)) {
-        claim.run(requestId, sessionId, row.id);
+      if (!wasPending && (owner == null || owner.session_id === sessionId)) {
+        if (owner?.message_id !== first) {
+          claim.run(requestId, sessionId, first);
+        }
         continue;
       }
-      pending.delete(requestId);
-      if (owner?.session_id !== sessionId) {
-        settle(db, requestId, { sessionId, messageId: row.id }, NO_SESSIONS, changes);
-      }
+      settle(db, requestId, { sessionId, messageIds }, NO_SESSIONS, changes);
     }
   } finally {
     claim.finalize();
@@ -142,14 +157,30 @@ export function reconcileBilledRequests(
     settle(db, requestId, null, NO_SESSIONS, changes);
   }
   applyChanges(db, changes, (affected) => affected !== sessionId || refreshReconciledSession);
-  const affectedPeers = new Set<number>();
-  for (const id of changes.removed.keys()) {
-    if (id !== sessionId) affectedPeers.add(id);
+  return changedPeers(changes, new Set([sessionId]));
+}
+
+function billedRowsByRequest(db: Database, sessionId: number): Map<string, number[]> {
+  const byRequest = new Map<string, number[]>();
+  for (const { id, request_id } of queryRows<BilledRow>(
+    db,
+    `SELECT m.id, ${REQUEST_ID} AS request_id
+       FROM message m
+      WHERE m.session_id = ?1 AND ${BILLED}
+      ORDER BY m.seq`,
+    [sessionId],
+  )) {
+    if (typeof request_id !== "string" || request_id === "") {
+      continue;
+    }
+    const ids = byRequest.get(request_id);
+    if (ids == null) {
+      byRequest.set(request_id, [id]);
+    } else {
+      ids.push(id);
+    }
   }
-  for (const id of changes.restored.keys()) {
-    if (id !== sessionId) affectedPeers.add(id);
-  }
-  return [...affectedPeers];
+  return byRequest;
 }
 
 export interface IncrementalBilledEntry {
@@ -171,14 +202,23 @@ export function reconcileBilledRequestsIncremental(
   if (entries.length === 0 && replacedOldMessageIds.size === 0) {
     return { ownSessionModified: false, affectedSessionIds: [] };
   }
-  const changes: Changes = { removed: new Map(), restored: new Map() };
+  const changes = noChanges();
+  const rowsByRequest = new Map<string, number[]>();
+  for (const { requestId, messageId } of entries) {
+    if (requestId === "") {
+      continue;
+    }
+    const ids = rowsByRequest.get(requestId);
+    if (ids == null) {
+      rowsByRequest.set(requestId, [messageId]);
+    } else {
+      ids.push(messageId);
+    }
+  }
   const findOwner = db.prepare<OwnerRow, [string]>(
     "SELECT session_id, message_id FROM billed_request WHERE request_id = ?1",
   );
-  const claim = db.prepare(
-    `INSERT INTO billed_request(request_id, session_id, message_id) VALUES (?1, ?2, ?3)
-     ON CONFLICT(request_id) DO UPDATE SET session_id = ?2, message_id = ?3`,
-  );
+  const claim = db.prepare(CLAIM_REQUEST);
   const delUnbilled = db.prepare(
     "DELETE FROM unbilled_request WHERE session_id = ?1 AND message_id = ?2",
   );
@@ -186,38 +226,61 @@ export function reconcileBilledRequestsIncremental(
     for (const oldId of replacedOldMessageIds) {
       delUnbilled.run(sessionId, oldId);
     }
-    for (const entry of entries) {
-      if (entry.requestId === "") {
+    for (const [requestId, messageIds] of rowsByRequest) {
+      const first = messageIds[0];
+      if (first == null) {
         continue;
       }
-      const owner = findOwner.get(entry.requestId);
+      const owner = findOwner.get(requestId);
       if (owner == null) {
-        claim.run(entry.requestId, sessionId, entry.messageId);
-        continue;
-      }
-      if (owner.session_id === sessionId) {
-        if (replacedOldMessageIds.has(owner.message_id) && owner.message_id !== entry.messageId) {
-          claim.run(entry.requestId, sessionId, entry.messageId);
+        claim.run(requestId, sessionId, first);
+      } else if (owner.session_id !== sessionId) {
+        settle(db, requestId, { sessionId, messageIds }, NO_SESSIONS, changes);
+      } else if (replacedOldMessageIds.has(owner.message_id)) {
+        const next = nextBilledRow(db, sessionId, requestId, owner.message_id, first);
+        claim.run(requestId, sessionId, next);
+        if (hasCopies(db, requestId)) {
+          settle(db, requestId, null, NO_SESSIONS, changes);
         }
-        continue;
       }
-      settle(db, entry.requestId, { sessionId, messageId: entry.messageId }, NO_SESSIONS, changes);
     }
   } finally {
     delUnbilled.finalize();
     claim.finalize();
     findOwner.finalize();
   }
-  const ownSessionModified = changes.removed.has(sessionId) || changes.restored.has(sessionId);
   applyChanges(db, changes, (affected) => affected !== sessionId);
-  const affectedPeers = new Set<number>();
-  for (const id of changes.removed.keys()) {
-    if (id !== sessionId) affectedPeers.add(id);
-  }
-  for (const id of changes.restored.keys()) {
-    if (id !== sessionId) affectedPeers.add(id);
-  }
-  return { ownSessionModified, affectedSessionIds: [...affectedPeers] };
+  return {
+    ownSessionModified: changes.removed.has(sessionId) || changes.restored.has(sessionId),
+    affectedSessionIds: changedPeers(changes, new Set([sessionId])),
+  };
+}
+
+function nextBilledRow(
+  db: Database,
+  sessionId: number,
+  requestId: string,
+  replacedId: number,
+  appendedId: number,
+): number {
+  const next = queryRow<{ id: number }>(
+    db,
+    `SELECT m.id FROM message m
+      WHERE m.session_id = ?1
+        AND m.seq > (SELECT seq FROM message WHERE id = ?3)
+        AND m.seq < (SELECT seq FROM message WHERE id = ?4)
+        AND ${BILLED} AND ${REQUEST_ID} = ?2
+      ORDER BY m.seq LIMIT 1`,
+    [sessionId, requestId, replacedId, appendedId],
+  );
+  return next?.id ?? appendedId;
+}
+
+function hasCopies(db: Database, requestId: string): boolean {
+  return (
+    queryRow(db, "SELECT 1 FROM unbilled_request WHERE request_id = ?1 LIMIT 1", [requestId]) !=
+    null
+  );
 }
 
 export function releaseBilledRequests(db: Database, sessionIds: readonly number[]): number[] {
@@ -228,19 +291,12 @@ export function releaseBilledRequests(db: Database, sessionIds: readonly number[
       requests.add(requestId);
     }
   }
-  const changes: Changes = { removed: new Map(), restored: new Map() };
+  const changes = noChanges();
   for (const requestId of requests) {
     settle(db, requestId, null, gone, changes);
   }
   applyChanges(db, changes, () => true);
-  const affected = new Set<number>();
-  for (const id of changes.removed.keys()) {
-    if (!gone.has(id)) affected.add(id);
-  }
-  for (const id of changes.restored.keys()) {
-    if (!gone.has(id)) affected.add(id);
-  }
-  return [...affected];
+  return changedPeers(changes, gone);
 }
 
 export function unsettledRequests(db: Database, sessionId: number): string[] {
@@ -258,7 +314,7 @@ export function unsettledRequests(db: Database, sessionId: number): string[] {
 function settle(
   db: Database,
   requestId: string,
-  fresh: Reply | null,
+  fresh: FreshRows | null,
   gone: ReadonlySet<number>,
   changes: Changes,
 ): void {
@@ -267,51 +323,98 @@ function settle(
     "SELECT session_id, message_id FROM billed_request WHERE request_id = ?1",
     [requestId],
   );
-  const holders: Holder[] = [];
-  const hold = (sessionId: number, messageId: number, copy: CopyRow | null): void => {
-    const claim = gone.has(sessionId) ? null : requestClaim(db, messageId);
-    if (claim != null) {
-      holders.push({ sessionId, messageId, copy, claim });
+  const copies = queryRows<CopyRow>(
+    db,
+    `SELECT u.request_id, m.seq, u.session_id, u.message_id, u.input_tokens, u.output_tokens,
+            u.cache_read_tokens, u.cache_creation_tokens, u.cache_creation_1h_tokens,
+            u.totals_reduced
+       FROM unbilled_request u JOIN message m ON m.id = u.message_id
+      WHERE u.request_id = ?1`,
+    [requestId],
+  );
+  const holders = holdersOf(db, owner, copies, fresh, gone);
+  const winner = firstHolder(holders);
+  if (winner == null) {
+    return;
+  }
+  if (owner != null && owner.session_id !== winner.sessionId && !gone.has(owner.session_id)) {
+    for (const messageId of billedRows(db, owner.session_id, requestId, changes)) {
+      unbill(db, messageId, owner.session_id, requestId, changes.removed);
+    }
+  }
+  if (
+    fresh != null &&
+    fresh.sessionId !== winner.sessionId &&
+    fresh.sessionId !== owner?.session_id
+  ) {
+    for (const messageId of fresh.messageIds) {
+      unbill(db, messageId, fresh.sessionId, requestId, changes.removed);
+    }
+  }
+  for (const copy of winner.copies) {
+    restore(db, copy, changes.restored);
+  }
+  if (owner?.message_id !== winner.first.messageId) {
+    runStatement(db, CLAIM_REQUEST, [requestId, winner.sessionId, winner.first.messageId]);
+  }
+}
+
+function billedRows(
+  db: Database,
+  sessionId: number,
+  requestId: string,
+  changes: Changes,
+): readonly number[] {
+  let rows = changes.billedRows.get(sessionId);
+  if (rows == null) {
+    rows = billedRowsByRequest(db, sessionId);
+    changes.billedRows.set(sessionId, rows);
+  }
+  return rows.get(requestId) ?? [];
+}
+
+function holdersOf(
+  db: Database,
+  owner: OwnerRow | null,
+  copies: readonly CopyRow[],
+  fresh: FreshRows | null,
+  gone: ReadonlySet<number>,
+): Holder[] {
+  const held = new Map<number, { first: HeldRow; copies: CopyRow[] }>();
+  const hold = (sessionId: number, row: HeldRow | null): void => {
+    if (row == null || gone.has(sessionId)) {
+      return;
+    }
+    const known = held.get(sessionId);
+    if (known == null) {
+      held.set(sessionId, { first: row, copies: [] });
+    } else if (row.seq < known.first.seq) {
+      known.first = row;
     }
   };
   if (owner != null) {
-    hold(owner.session_id, owner.message_id, null);
+    hold(owner.session_id, heldRow(db, owner.message_id));
   }
-  for (const copy of queryRows<CopyRow>(
-    db,
-    `SELECT request_id, session_id, message_id, input_tokens, output_tokens,
-            cache_read_tokens, cache_creation_tokens, cache_creation_1h_tokens, totals_reduced
-       FROM unbilled_request WHERE request_id = ?1`,
-    [requestId],
-  )) {
-    hold(copy.session_id, copy.message_id, copy);
+  for (const copy of copies) {
+    hold(copy.session_id, { messageId: copy.message_id, seq: copy.seq });
+    held.get(copy.session_id)?.copies.push(copy);
   }
-  if (fresh != null) {
-    hold(fresh.sessionId, fresh.messageId, null);
+  if (fresh?.messageIds[0] != null) {
+    hold(fresh.sessionId, heldRow(db, fresh.messageIds[0]));
   }
-
-  const first = firstHolder(holders);
-  if (first == null || first.messageId === owner?.message_id) {
-    if (first != null && fresh != null) {
-      unbill(db, fresh.messageId, fresh.sessionId, requestId, changes.removed);
+  const holders: Holder[] = [];
+  for (const [sessionId, { first, copies: ownCopies }] of held) {
+    const claim = requestClaim(db, first.messageId);
+    if (claim != null) {
+      holders.push({ sessionId, first, copies: ownCopies, claim });
     }
-    return;
   }
-  if (owner != null && !gone.has(owner.session_id)) {
-    unbill(db, owner.message_id, owner.session_id, requestId, changes.removed);
-  }
-  if (fresh != null && first.messageId !== fresh.messageId) {
-    unbill(db, fresh.messageId, fresh.sessionId, requestId, changes.removed);
-  }
-  if (first.copy != null) {
-    restore(db, first.copy, changes.restored);
-  }
-  runStatement(
-    db,
-    `INSERT INTO billed_request(request_id, session_id, message_id) VALUES (?1, ?2, ?3)
-     ON CONFLICT(request_id) DO UPDATE SET session_id = ?2, message_id = ?3`,
-    [requestId, first.sessionId, first.messageId],
-  );
+  return holders;
+}
+
+function heldRow(db: Database, messageId: number): HeldRow | null {
+  const row = queryRow<{ seq: number }>(db, "SELECT seq FROM message WHERE id = ?1", [messageId]);
+  return row == null ? null : { messageId, seq: row.seq };
 }
 
 function firstHolder(holders: readonly Holder[]): Holder | null {

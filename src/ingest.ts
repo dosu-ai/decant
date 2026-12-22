@@ -79,7 +79,11 @@ import { regenerate as regenerateRecommendations } from "./recommendations.ts";
 import { resolveProjectRemotes } from "./repo-remote.ts";
 import { inheritDeletedSessionTombstone } from "./session-user-state.ts";
 import { parseAtifDocument } from "./sources/atif.ts";
-import { claudeSidecarMatchesSession, parseClaudeSession } from "./sources/claude.ts";
+import {
+  claudeSidecarFromSession,
+  claudeSidecarMatchesSession,
+  parseClaudeSession,
+} from "./sources/claude.ts";
 import { forkHistoryStart, parseCodexSession } from "./sources/codex.ts";
 import { parseCopilotSession } from "./sources/copilot.ts";
 import {
@@ -887,7 +891,9 @@ export function sync(
               if (file.tool === "claude_code") {
                 sidecarMeta = transcriptUnchanged
                   ? changedSidecar
-                  : (readClaudeSidecarMeta(file.path) ?? changedSidecar);
+                  : (readClaudeSidecarMeta(file.path) ??
+                    changedSidecar ??
+                    archivedMetaOfUnreadableSidecar(db, file.path, prior?.session_id ?? null));
               }
               if (
                 prior != null &&
@@ -4463,6 +4469,22 @@ function changedClaudeSidecar(
   return session == null || claudeSidecarMatchesSession(meta, parseObject(session.raw_meta) ?? null)
     ? null
     : meta;
+}
+
+function archivedMetaOfUnreadableSidecar(
+  db: Database,
+  path: string,
+  sessionId: number | null,
+): Json | null {
+  if (sessionId == null || !existsSync(claudeSidecarPath(path))) {
+    return null;
+  }
+  const session = queryRow<{ raw_meta: string | null }>(
+    db,
+    "SELECT raw_meta FROM session WHERE id = ?1 AND source_path = ?2",
+    [sessionId, path],
+  );
+  return claudeSidecarFromSession(parseObject(session?.raw_meta ?? null) ?? null);
 }
 
 function readClaudeSidecarMeta(path: string): Json | null {

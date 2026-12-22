@@ -365,6 +365,16 @@ export function claudeSidecarMatchesSession(sidecarMeta: Json, sessionRawMeta: J
   );
 }
 
+export function claudeSidecarFromSession(sessionRawMeta: Json): Json | null {
+  if (!isObject(sessionRawMeta)) {
+    return null;
+  }
+  const { spawnToolUseId = null, agentType = null, spawnDepth = null } = sessionRawMeta;
+  return spawnToolUseId == null && agentType == null && spawnDepth == null
+    ? null
+    : { toolUseId: spawnToolUseId, agentType, spawnDepth };
+}
+
 export function claudeSessionFromState(
   state: ClaudeStepperState,
   messages: NormalizedMessage[] = [],

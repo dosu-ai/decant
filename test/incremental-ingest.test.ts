@@ -550,6 +550,41 @@ describe("serve watch & cache incremental helpers", () => {
       }
     });
 
+    test.each([
+      ["cannot be read", null],
+      ["is half-written", '{"agentType":'],
+    ])("a changed transcript keeps its archived metadata when the file %s", (_name, torn) => {
+      const { config, db, transcript, sidecar, session } = seedSubagent();
+      const read = fs.readFileSync;
+      let failures = 0;
+      const spy = spyOn(fs, "readFileSync").mockImplementation(((...args: [string]) => {
+        if (args[0] !== sidecar) {
+          return read(...args);
+        }
+        failures += 1;
+        if (torn == null) {
+          throw Object.assign(new Error("busy"), { code: "EBUSY" });
+        }
+        return torn;
+      }) as typeof fs.readFileSync);
+      try {
+        appendFileSync(transcript, claudeTurn("root", 2, "req-2"));
+        expect(sync(db, config)).toMatchObject({ ingested: 1 });
+        expect(failures).toBeGreaterThan(0);
+        expect(session().agent_type).toBe("explorer");
+      } finally {
+        spy.mockRestore();
+      }
+      try {
+        expect(sync(db, config)).toMatchObject({ ingested: 0, skipped: 1 });
+        appendFileSync(transcript, claudeTurn("root", 3, "req-3"));
+        expect(sync(db, config)).toMatchObject({ ingested: 1 });
+        expect(session().agent_type).toBe("explorer");
+      } finally {
+        closeDb(db);
+      }
+    });
+
     test("a full scan recovers metadata written while its transcript was being ingested", () => {
       const { config, db, transcript, sidecar, session } = seedSubagent();
       const read = fs.readFileSync;

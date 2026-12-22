@@ -820,10 +820,10 @@ export function sync(
         }
         let bypassCoarseSkip = false;
         let changedSidecar: Json | null = null;
+        const readStartedAt = Math.trunc(Date.now() / 1000);
         for (let fileAttempt = 0; fileAttempt < MAX_FILE_CONFLICT_ATTEMPTS; fileAttempt += 1) {
           const skipCoarseCheck = bypassCoarseSkip;
           bypassCoarseSkip = false;
-          const readStartedAt = Math.trunc(Date.now() / 1000);
           let fd: number;
           try {
             fd = openSync(file.path, "r");

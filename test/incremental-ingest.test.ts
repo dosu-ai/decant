@@ -553,11 +553,13 @@ describe("serve watch & cache incremental helpers", () => {
       const { config, db, transcript, sidecar, session } = seedSubagent();
       const read = fs.readFileSync;
       let raced = false;
+      let racedAt = 0;
       const spy = spyOn(fs, "readFileSync").mockImplementation(((...args: [string]) => {
         const data = read(...args);
         if (args[0] === sidecar && !raced) {
           raced = true;
           writeFileSync(sidecar, JSON.stringify({ agentType: "reviewer" }));
+          racedAt = Math.trunc(Date.now() / 1000);
           Bun.sleepSync(1_100);
         }
         return data;
@@ -566,11 +568,54 @@ describe("serve watch & cache incremental helpers", () => {
         appendFileSync(transcript, claudeTurn("root", 2, "req-2"));
         expect(sync(db, config)).toMatchObject({ ingested: 1 });
         expect(raced).toBe(true);
+        const { startedAt } = db
+          .query(
+            "SELECT unixepoch(last_ingested_at) AS startedAt FROM ingest_source WHERE path = ?1",
+          )
+          .get(transcript) as { startedAt: number };
+        expect(startedAt).toBeLessThanOrEqual(racedAt);
         expect(session().agent_type).toBe("explorer");
         expect(sync(db, config)).toMatchObject({ ingested: 1 });
         expect(session().agent_type).toBe("reviewer");
       } finally {
         spy.mockRestore();
+        closeDb(db);
+      }
+    });
+
+    test("a full scan recovers metadata that a slow retry could not read", () => {
+      const { config, db, transcript, sidecar, session } = seedSubagent();
+      writeFileSync(sidecar, JSON.stringify({ agentType: "reviewer" }));
+      const now = Date.now;
+      let clockOffset = 0;
+      const clock = spyOn(Date, "now").mockImplementation(() => now() + clockOffset);
+      const read = fs.readFileSync;
+      let reads = 0;
+      const spy = spyOn(fs, "readFileSync").mockImplementation(((...args: [string]) => {
+        if (args[0] !== sidecar) {
+          return read(...args);
+        }
+        reads += 1;
+        if (reads === 2) {
+          throw Object.assign(new Error("busy"), { code: "EBUSY" });
+        }
+        const data = read(...args);
+        if (reads === 1) {
+          writeFileSync(sidecar, JSON.stringify({ agentType: "planner" }));
+          appendFileSync(transcript, claudeTurn("root", 2, "req-2"));
+          clockOffset = 10_000;
+        }
+        return data;
+      }) as typeof fs.readFileSync);
+      try {
+        expect(sync(db, config)).toMatchObject({ ingested: 1 });
+        expect(reads).toBe(2);
+        expect(session().agent_type).toBe("reviewer");
+        expect(sync(db, config)).toMatchObject({ ingested: 1 });
+        expect(session().agent_type).toBe("planner");
+      } finally {
+        spy.mockRestore();
+        clock.mockRestore();
         closeDb(db);
       }
     });

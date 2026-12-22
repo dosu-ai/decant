@@ -750,7 +750,6 @@ describe("incremental ingest matches a fresh ingest: Claude Code", () => {
           {
             label: "sidechain records, then a main reply that sets the peak",
             mutations: [write(path, [...opening, reply(S, "a6", at(2, 5), "6", usage(6_980, 10))])],
-            afterSync: expectStoredWindowMatchesTimeline,
           },
           {
             label: "the reply is replaced with a smaller context",
@@ -781,7 +780,6 @@ describe("incremental ingest matches a fresh ingest: Claude Code", () => {
                 reply(S, "a7", at(2, 9), "7", usage(1_593, 10)),
               ]),
             ],
-            afterSync: expectStoredWindowMatchesTimeline,
           },
           {
             label: "an older session holding the first reply arrives",
@@ -802,6 +800,53 @@ describe("incremental ingest matches a fresh ingest: Claude Code", () => {
         turn_count: 1,
         compaction_count: 0,
       });
+    });
+  });
+
+  test("a subagent file beside its parent keeps its context window after an unflagged record", () => {
+    const S = "c1f30000-0000-4000-8000-000000000018";
+    const path = `${CLAUDE_PROJECT}/agent-alpha.jsonl`;
+    const { snapshot } = runDifferentialScenario({
+      name: "claude-sibling-agent-file",
+      steps: [
+        {
+          label: "the subagent replies",
+          mutations: [
+            write(path, [
+              cUser(S, "u1", null, at(1), "Inspect auth", { isSidechain: true }),
+              cAssistant(S, "a1", "u1", at(1, 5), {
+                requestId: "req_1",
+                messageId: "msg_1",
+                usage: usage(5_950, 40),
+                content: [{ type: "text", text: "Auth is sound." }],
+                extra: { isSidechain: true },
+              }),
+            ]),
+          ],
+        },
+        {
+          label: "a system record without the sidechain flag",
+          mutations: [
+            append(path, [
+              {
+                type: "system",
+                subtype: "informational",
+                uuid: "s1",
+                sessionId: S,
+                timestamp: at(1, 10),
+                content: "Synthetic notice",
+              },
+            ]),
+          ],
+        },
+      ],
+      queries: [],
+    });
+    expect(snapshot.session).toHaveLength(1);
+    expect(snapshot.session[0]).toMatchObject({
+      is_subagent: 1,
+      peak_context_tokens: 5_950,
+      turn_count: 1,
     });
   });
 

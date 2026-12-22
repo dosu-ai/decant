@@ -249,7 +249,9 @@ export function contextWindowForSession(
   }>(
     db,
     `SELECT id, tool,
-              COALESCE(json_extract(raw_meta, '$.isSubagent'), is_subagent) AS parsed_as_subagent,
+              CASE WHEN tool = 'claude_code'
+                   THEN COALESCE(json_extract(raw_meta, '$.isSubagent'), is_subagent)
+                   ELSE is_subagent END AS parsed_as_subagent,
               model,
               json_extract(raw_meta, '$.model_context_window') AS explicit_window
        FROM session WHERE id = ?1`,

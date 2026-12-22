@@ -413,7 +413,8 @@ a deleted file's path. A session they continue then holds the new records only.
 
 An emptied Codex file that moves between `sessions/` and `archived_sessions/` in
 the same Codex directory keeps its session, which Decant then files under the new
-path.
+path. Decant does not follow the move when the Codex directory was given as a
+relative path, and adds a blank session for the moved file instead.
 
 When Decant first sees a file with no records, it files a blank session under
 the file's name (the directory's name for Copilot CLI). If records arrive later

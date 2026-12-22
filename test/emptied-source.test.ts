@@ -13,7 +13,6 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { resolveConfig } from "../src/config.ts";
 import { closeDb, openDb } from "../src/db.ts";
 import { type DiscoveryWarn, discover, type IngestConfig, sync } from "../src/ingest.ts";
 import { setSessionUserState } from "../src/session-user-state.ts";
@@ -826,239 +825,25 @@ describe("a file whose session ID changes", () => {
     });
   });
 
-  describe("a Codex home given as a relative path", () => {
-    const original = fixture("codex", "sample.jsonl");
-    const torn = original.slice(0, 40);
-    const rollout = (home: string) => join(home, "sessions", "rollout-sample.jsonl");
-    const archivedRollout = (home: string) =>
-      join(home, "archived_sessions", "rollout-sample.jsonl");
-    function syncFrom(db: Database, roots: Required<Roots>, cwd: string, codexDir: string): void {
-      const previous = process.cwd();
-      process.chdir(cwd);
+  test("two Codex homes synced from inside each stay apart", () => {
+    withArchive((db, roots, dir) => {
+      const original = fixture("codex", "sample.jsonl");
+      const [first, second] = [join(dir, "first"), join(dir, "second")];
+      write(join(first, "sessions", "rollout-sample.jsonl"), original);
+      write(join(second, "archived_sessions", "rollout-sample.jsonl"), original.slice(0, 40));
+      const session = (): unknown =>
+        db.query("SELECT * FROM session WHERE source_session_id = 'sess-codex-1'").get();
+      const cwd = process.cwd();
       try {
-        sync(db, { ...roots, codexDir: resolveConfig({ codexDir }).codexDir });
-      } finally {
-        process.chdir(previous);
-      }
-    }
-    function move(from: string, to: string): void {
-      mkdirSync(dirname(to), { recursive: true });
-      renameSync(from, to);
-    }
-
-    test("keeps a deleted session deleted when its torn file moves", () => {
-      withArchive((db, roots) => {
-        const home = roots.codexDir;
-        write(rollout(home), original);
-        syncFrom(db, roots, home, ".");
-        write(rollout(home), torn);
-        syncFrom(db, roots, home, ".");
-        const { id } = db.query("SELECT id FROM session").get() as { id: number };
-        setSessionUserState(db, id, "deleted");
-        move(rollout(home), archivedRollout(home));
-        syncFrom(db, roots, dirname(home), "codex");
-        expect(db.query("SELECT path FROM ingest_source").all()).toEqual([
-          { path: archivedRollout(home) },
-        ]);
-        expect(count(db, "session")).toBe(0);
-        expect(count(db, "ingest_issue")).toBe(0);
-      });
-    });
-
-    function syncPathFrom(db: Database, roots: Required<Roots>, cwd: string, path: string) {
-      const previous = process.cwd();
-      process.chdir(cwd);
-      try {
-        return sync(db, { ...roots, sourcePaths: [path] });
-      } finally {
-        process.chdir(previous);
-      }
-    }
-
-    test("is the same file when it is named with a relative --path", () => {
-      withArchive((db, roots) => {
-        const home = roots.codexDir;
-        const named = join("sessions", "rollout-sample.jsonl");
-        write(rollout(home), original);
-        syncFrom(db, roots, home, ".");
-        const before = db.query("SELECT * FROM session").all();
-        expect(syncPathFrom(db, roots, home, named)).toMatchObject({ ingested: 0, skipped: 1 });
-        expect(db.query("SELECT * FROM session").all()).toEqual(before);
-
-        write(rollout(home), "");
-        syncPathFrom(db, roots, home, named);
-        write(rollout(home), original.replaceAll("List", "tsiL"));
-        syncFrom(db, roots, home, ".");
-        expect(
-          db.query("SELECT source_session_id, source_path, message_count FROM session").all(),
-        ).toEqual([
-          { source_session_id: "sess-codex-1", source_path: rollout(home), message_count: 4 },
-        ]);
-        expect(db.query("SELECT path FROM ingest_source").all()).toEqual([{ path: rollout(home) }]);
-      });
-    });
-
-    function syncStoringRelativePaths(db: Database, roots: Required<Roots>, home: string): void {
-      const previous = process.cwd();
-      process.chdir(home);
-      try {
+        process.chdir(first);
         sync(db, { ...roots, codexDir: "." });
+        const before = session();
+        process.chdir(second);
+        sync(db, { ...roots, codexDir: "." });
+        expect(session()).toEqual(before);
       } finally {
-        process.chdir(previous);
+        process.chdir(cwd);
       }
-    }
-    const NAMED = join("sessions", "rollout-sample.jsonl");
-    const indexLine = (id: string, name: string): string => jsonl([{ id, thread_name: name }]);
-
-    describe("stored as a relative path by an earlier release", () => {
-      function upgraded(
-        run: (db: Database, roots: Required<Roots>, home: string, stored: object) => void,
-      ): void {
-        withArchive((db, roots, dir) => {
-          const home = roots.codexDir;
-          write(rollout(home), original);
-          write(join(home, "session_index.jsonl"), indexLine("sess-codex-1", "Synthetic title"));
-          syncStoringRelativePaths(db, roots, home);
-          expect(db.query("SELECT path FROM ingest_source").all()).toEqual([{ path: NAMED }]);
-          const stored = db.query("SELECT * FROM session").get() as object;
-          run(db, { ...roots, codexDir: join(dir, "default-codex") }, home, stored);
-        });
-      }
-      const sessions = (db: Database): unknown[] => db.query("SELECT * FROM session").all();
-      const paths = (db: Database): unknown[] =>
-        db
-          .query(
-            "SELECT path FROM ingest_source UNION ALL SELECT path || '#checkpoint' FROM ingest_checkpoint",
-          )
-          .all();
-
-      test("is renamed without being read again, even without a title index", () => {
-        upgraded((db, roots, home, stored) => {
-          rmSync(join(home, "session_index.jsonl"));
-          expect(syncPathFrom(db, roots, home, NAMED)).toMatchObject({ ingested: 0, skipped: 1 });
-          expect(sessions(db)).toEqual([{ ...stored, source_path: rollout(home) }]);
-          expect(paths(db)).toEqual([
-            { path: rollout(home) },
-            { path: `${rollout(home)}#checkpoint` },
-          ]);
-          assertDatabaseIntegrity(db);
-        });
-      });
-
-      test.each(WITHOUT_RECORDS)("keeps one session when it now holds $name", ({ content }) => {
-        upgraded((db, roots, home, stored) => {
-          write(rollout(home), content(original));
-          syncFrom(db, roots, home, ".");
-          expect(sessions(db)).toEqual([{ ...stored, source_path: rollout(home) }]);
-          assertDatabaseIntegrity(db);
-        });
-      });
-
-      test("stays deleted when it is now torn", () => {
-        upgraded((db, roots, home) => {
-          const { id } = db.query("SELECT id FROM session").get() as { id: number };
-          setSessionUserState(db, id, "deleted");
-          write(rollout(home), torn);
-          syncFrom(db, roots, home, ".");
-          expect(count(db, "session")).toBe(0);
-          expect(count(db, "ingest_issue")).toBe(0);
-        });
-      });
-
-      test("is left alone when another directory holds a file at the same relative path", () => {
-        upgraded((db, roots, home) => {
-          const other = join(dirname(home), "other-codex");
-          write(archivedRollout(other), torn);
-          syncFrom(db, roots, other, ".");
-          syncFrom(db, roots, dirname(home), "other-codex");
-          expect(db.query("SELECT source_path FROM session WHERE message_count > 0").all()).toEqual(
-            [{ source_path: NAMED }],
-          );
-        });
-      });
-    });
-
-    test("takes its title from its own directory first", () => {
-      withArchive((db, roots, dir) => {
-        const first = join(dir, "first");
-        const second = join(dir, "second");
-        const secondPath = join(second, "sessions", "rollout-second.jsonl");
-        write(rollout(first), original);
-        write(secondPath, original.replaceAll("sess-codex-1", "sess-codex-2"));
-        write(
-          join(first, "session_index.jsonl"),
-          indexLine("sess-codex-1", "First") + indexLine("sess-codex-2", "Stale second"),
-        );
-        write(
-          join(second, "session_index.jsonl"),
-          indexLine("sess-codex-1", "Stale first") + indexLine("sess-codex-2", "Second"),
-        );
-        sync(db, { ...roots, codexDir: first, sourcePaths: [rollout(first), secondPath] });
-        expect(db.query("SELECT title FROM session ORDER BY source_session_id").all()).toEqual([
-          { title: "First" },
-          { title: "Second" },
-        ]);
-      });
-    });
-
-    test("is archived when it is named from inside archived_sessions", () => {
-      withArchive((db, roots) => {
-        const path = archivedRollout(roots.codexDir);
-        write(path, original);
-        syncPathFrom(db, roots, dirname(path), "rollout-sample.jsonl");
-        expect(db.query("SELECT source_path, is_archived FROM session").all()).toEqual([
-          { source_path: path, is_archived: 1 },
-        ]);
-      });
-    });
-
-    test("replaces a blank session when its file moves and is written", () => {
-      withArchive((db, roots) => {
-        const home = roots.codexDir;
-        write(rollout(home), "");
-        syncFrom(db, roots, home, ".");
-        move(rollout(home), archivedRollout(home));
-        write(archivedRollout(home), original);
-        syncFrom(db, roots, home, ".");
-        expect(db.query("SELECT source_session_id FROM session").all()).toEqual([
-          { source_session_id: "sess-codex-1" },
-        ]);
-      });
-    });
-
-    test.each([
-      ["resolved", syncFrom],
-      [
-        "stored as given",
-        (db: Database, roots: Required<Roots>, cwd: string, codexDir: string) => {
-          const previous = process.cwd();
-          process.chdir(cwd);
-          try {
-            sync(db, { ...roots, codexDir });
-          } finally {
-            process.chdir(previous);
-          }
-        },
-      ],
-    ])("does not mix up two homes synced from inside each (%s)", (_, run) => {
-      withArchive((db, roots, dir) => {
-        const first = join(dir, "first");
-        const second = join(dir, "second");
-        write(rollout(first), original);
-        write(archivedRollout(second), torn);
-        run(db, roots, first, ".");
-        const before = db
-          .query("SELECT id, source_path, is_archived, message_count FROM session")
-          .get();
-        run(db, roots, second, ".");
-        expect(
-          db
-            .query(
-              "SELECT id, source_path, is_archived, message_count FROM session WHERE source_session_id = 'sess-codex-1'",
-            )
-            .get(),
-        ).toEqual(before);
-      });
     });
   });
 

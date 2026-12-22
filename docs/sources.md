@@ -23,11 +23,7 @@ For how sync discovers, re-reads, and stores each source, see
 | Hermes Agent | `~/.hermes` | `DECANT_HERMES_DIR` | `--hermes-dir` |
 | Pi | `~/.pi/agent/sessions` | `DECANT_PI_DIR` | `--pi-dir` |
 
-The flags work on `sync`, `watch`, and `serve`. A relative Codex directory, or a
-relative `--path` to a Codex file, is stored as an absolute path, so Decant can
-follow a session file into `archived_sessions/` from any working directory. For a
-Codex file named with `--path`, Decant also reads session titles from the
-`session_index.jsonl` in that file's own Codex directory.
+The flags work on `sync`, `watch`, and `serve`.
 
 ## Index specific files
 

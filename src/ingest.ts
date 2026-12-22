@@ -734,10 +734,8 @@ export function sync(
     ? discoverConfiguredCandidatePaths(config, candidatePaths)
     : discover(config);
   const namedPaths = new Set(candidatePaths);
-  for (const sessionId of storeCodexPathsAsAbsolute(db, files)) {
-    options?.onSessionChanged?.(sessionId);
-  }
-  const titles = new CodexTitles(config.codexDir);
+  const needsCodexTitles = files.some((file) => file.tool === "codex");
+  const titles = needsCodexTitles ? codexTitles(config) : new Map<string, string>();
   const mcpServers = new OpenCodeMcpServerNames({
     globalDir: config.opencodeConfigDir,
     globalFile: config.opencodeConfigPath,
@@ -952,7 +950,7 @@ export function sync(
                   ingestRevision: prior.ingest_revision,
                   expectedRevision: INGEST_PIPELINE_REVISION,
                   sidecarMeta,
-                  codexTitles: titles.for(file),
+                  codexTitles: titles,
                   readStartedAt,
                 });
                 if (inc.kind === "conflict") {
@@ -992,7 +990,7 @@ export function sync(
                   stem: fallbackSessionId(file),
                   archived: file.archived,
                   sidecarMeta,
-                  codexTitles: titles.for(file),
+                  codexTitles: titles,
                 });
                 if (fullRes.kind === "oversized") {
                   report.failed += 1;
@@ -1113,7 +1111,7 @@ export function sync(
                 parentSessionId: layout?.parentSessionId ?? null,
               });
             } else {
-              parsed = parseCodexSession(fallbackId, textContent, titles.for(file));
+              parsed = parseCodexSession(fallbackId, textContent, titles);
             }
             parsed.session.isArchived = file.archived;
             totalLineCount = lineCount(textContent);
@@ -2940,48 +2938,6 @@ function releasePlaceholderSession(
   }
 }
 
-function storeCodexPathsAsAbsolute(db: Database, files: readonly SourceFile[]): number[] {
-  const found = new Set(
-    files.filter((file) => file.tool === "codex" && isAbsolute(file.path)).map((file) => file.path),
-  );
-  if (found.size === 0) {
-    return [];
-  }
-  const relative = queryRows<{ path: string }>(
-    db,
-    `SELECT path FROM ingest_source
-      WHERE tool = 'codex' AND path NOT LIKE '/%'
-      ORDER BY session_id IS NULL, path`,
-  ).filter(({ path }) => !isAbsolute(path) && found.has(resolve(path)));
-  if (relative.length === 0) {
-    return [];
-  }
-  return withImmediateTransaction(db, () => {
-    db.exec("PRAGMA defer_foreign_keys = ON");
-    return relative.flatMap(({ path }) => {
-      const absolute = resolve(path);
-      if (queryRow(db, "SELECT 1 FROM ingest_source WHERE path = ?1", [absolute]) != null) {
-        return [];
-      }
-      for (const [table, column] of [
-        ["ingest_source", "path"],
-        ["ingest_checkpoint", "path"],
-        ["ingest_issue", "source_path"],
-      ]) {
-        runStatement(db, `UPDATE ${table} SET ${column} = ?2 WHERE ${column} = ?1`, [
-          path,
-          absolute,
-        ]);
-      }
-      return queryRows<{ id: number }>(
-        db,
-        "UPDATE session SET source_path = ?2 WHERE tool = 'codex' AND source_path = ?1 RETURNING id",
-        [path, absolute],
-      ).map((row) => row.id);
-    });
-  });
-}
-
 // Codex moves a rollout between sessions/ and archived_sessions/ under one name.
 function isMovedCodexFile(from: string, file: SourceFile): boolean {
   if (
@@ -4456,12 +4412,7 @@ function sourceFileForPath(path: string, roots: SourceRoots): SourceFile | null 
     return null;
   }
   if (isCodexRollout(name)) {
-    const absolute = resolve(path);
-    return {
-      tool: "codex",
-      path: absolute,
-      archived: hasPathSegment(absolute, "archived_sessions"),
-    };
+    return { tool: "codex", path, archived: hasPathSegment(path, "archived_sessions") };
   }
   if (geminiSessionLayout(path) != null) {
     return { tool: "gemini", path, archived: false };
@@ -4853,33 +4804,12 @@ function walk(root: string): string[] {
   return out;
 }
 
-class CodexTitles {
-  private readonly byHome = new Map<string, ReadonlyMap<string, string>>();
-
-  constructor(private readonly configuredHome: string) {}
-
-  for(file: SourceFile): ReadonlyMap<string, string> {
-    const home = file.tool === "codex" ? codexFolder(file.path)?.home : null;
-    return this.inHome(home ?? this.configuredHome);
-  }
-
-  private inHome(home: string): ReadonlyMap<string, string> {
-    let titles = this.byHome.get(home);
-    if (titles == null) {
-      const own = readCodexTitles(home);
-      titles =
-        home === this.configuredHome ? own : new Map([...this.inHome(this.configuredHome), ...own]);
-      this.byHome.set(home, titles);
-    }
-    return titles;
-  }
-}
-
-function readCodexTitles(home: string): Map<string, string> {
+function codexTitles(config: IngestConfig): Map<string, string> {
   const titles = new Map<string, string>();
+  const path = join(config.codexDir, "session_index.jsonl");
   let content: string;
   try {
-    content = readFileSync(join(home, "session_index.jsonl"), "utf8");
+    content = readFileSync(path, "utf8");
   } catch {
     return titles;
   }

@@ -215,7 +215,14 @@ one sync, and a log an agent keeps writing still syncs about every 5 seconds
 instead of waiting for the agent to pause. When a native event names an
 individual transcript file, the watch sync inspects only the changed paths and
 defers archive-wide recommendation refreshes to the periodic sweep or to manual
-and startup syncs. `decant serve` keeps one sync connection, so its sweep
+and startup syncs. A changed `.meta.json` file beside a Claude Code subagent's
+transcript syncs only that transcript, even when the transcript itself has not
+changed. If the watcher misses the event, the next full scan compares any
+metadata file modified since the transcript was last ingested. Metadata that is
+missing or cannot be parsed does not re-ingest an unchanged transcript. The
+watcher ignores what Claude Code writes under `tool-results/`, except `.jsonl`
+files. Any other file or directory that changes under the Claude Code projects
+directory starts a full scan. `decant serve` keeps one sync connection, so its sweep
 refreshes recommendations at most once every 5 minutes during continuous
 background activity. `decant watch` opens a fresh connection for each run, so
 each of its sweeps refreshes recommendations whenever an earlier sync left them

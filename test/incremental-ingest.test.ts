@@ -459,6 +459,107 @@ describe("serve watch & cache incremental helpers", () => {
     }
   });
 
+  describe("Claude metadata beside an unchanged transcript", () => {
+    function seedSubagent() {
+      const { dbPath, config } = freshCase();
+      const subagents = join(config.claudeDir, "proj", "root", "subagents");
+      mkdirSync(subagents, { recursive: true });
+      const transcript = join(subagents, "agent-a.jsonl");
+      const sidecar = join(subagents, "agent-a.meta.json");
+      writeFileSync(transcript, claudeTurn("root", 1, "req-1"));
+      writeFileSync(sidecar, JSON.stringify({ agentType: "explorer" }));
+      const longAgo = new Date("2026-01-01T00:00:00Z");
+      utimesSync(sidecar, longAgo, longAgo);
+      const db = openDb(dbPath);
+      expect(sync(db, config).ingested).toBe(1);
+      const session = () =>
+        db.query("SELECT id, agent_type FROM session").get() as { id: number; agent_type: string };
+      return { config, db, transcript, sidecar, session, longAgo };
+    }
+
+    test("a targeted sync naming the metadata file re-reads its transcript's session", () => {
+      const { config, db, sidecar, session, longAgo } = seedSubagent();
+      try {
+        const { id } = session();
+        writeFileSync(sidecar, JSON.stringify({ agentType: "reviewer" }));
+        utimesSync(sidecar, longAgo, longAgo);
+        const options = { candidatePaths: [sidecar], deferDerivedRefresh: true };
+        expect(sync(db, config, undefined, undefined, options)).toMatchObject({
+          scanned: 1,
+          ingested: 1,
+        });
+        expect(session()).toEqual({ id, agent_type: "reviewer" });
+        expect(sync(db, config, undefined, undefined, options)).toMatchObject({
+          scanned: 1,
+          ingested: 0,
+          skipped: 1,
+        });
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    test("naming a transcript and its metadata file scans the transcript once", () => {
+      const { config, db, transcript, sidecar, session } = seedSubagent();
+      try {
+        appendFileSync(transcript, claudeTurn("root", 2, "req-2"));
+        writeFileSync(sidecar, JSON.stringify({ agentType: "reviewer" }));
+        expect(
+          sync(db, config, undefined, undefined, {
+            candidatePaths: [transcript, sidecar],
+            deferDerivedRefresh: true,
+          }),
+        ).toMatchObject({ scanned: 1, ingested: 1 });
+        expect(session().agent_type).toBe("reviewer");
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    test("a full scan picks up metadata changed since the last ingest, once", () => {
+      const { config, db, sidecar, session } = seedSubagent();
+      try {
+        expect(sync(db, config)).toMatchObject({ ingested: 0, skipped: 1 });
+        writeFileSync(sidecar, JSON.stringify({ agentType: "reviewer" }));
+        expect(sync(db, config)).toMatchObject({ ingested: 1, skipped: 0 });
+        expect(session().agent_type).toBe("reviewer");
+        expect(sync(db, config)).toMatchObject({ ingested: 0, skipped: 1 });
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    test("removed or half-written metadata keeps what the archive has", () => {
+      const { config, db, sidecar, session } = seedSubagent();
+      try {
+        const options = { candidatePaths: [sidecar], deferDerivedRefresh: true };
+        writeFileSync(sidecar, '{"agentType":');
+        expect(sync(db, config, undefined, undefined, options)).toMatchObject({ skipped: 1 });
+        expect(sync(db, config)).toMatchObject({ skipped: 1 });
+        rmSync(sidecar);
+        expect(sync(db, config, undefined, undefined, options)).toMatchObject({ skipped: 1 });
+        expect(sync(db, config)).toMatchObject({ skipped: 1 });
+        expect(session().agent_type).toBe("explorer");
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    test("metadata without a transcript scans nothing", () => {
+      const { config, db, sidecar } = seedSubagent();
+      try {
+        const lone = sidecar.replace("agent-a", "agent-b");
+        writeFileSync(lone, JSON.stringify({ agentType: "reviewer" }));
+        expect(sync(db, config, undefined, undefined, { candidatePaths: [lone] })).toMatchObject({
+          scanned: 0,
+          failed: 0,
+        });
+      } finally {
+        closeDb(db);
+      }
+    });
+  });
+
   test("materialized session reply_count, tool_call_count, and search_count match SQL fallback across appends", () => {
     const { dbPath, config } = freshCase();
     const claudeFile = join(config.claudeDir, "proj", "c-counts.jsonl");

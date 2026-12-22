@@ -169,6 +169,13 @@ type EventFilter = (filename: string | null) => boolean;
 
 const anyEvent: EventFilter = () => true;
 
+/** Claude Code writes large tool output to `tool-results/` beside a session's
+ * transcripts. Ingest reads only `.jsonl` files there. */
+const claudeEvents: EventFilter = (filename) =>
+  filename == null ||
+  filename.endsWith(".jsonl") ||
+  !filename.split(/[\\/]/).includes("tool-results");
+
 const copilotEvents: EventFilter = (filename) =>
   filename == null || basename(filename) === "events.jsonl";
 
@@ -282,7 +289,7 @@ export function watchRoots(config: Config): WatchRoot[] {
     targetable?: boolean;
     accepts: () => EventFilter;
   }[] = [
-    { dir: config.claudeDir, recursive: true, targetable: true, accepts: () => anyEvent },
+    { dir: config.claudeDir, recursive: true, targetable: true, accepts: () => claudeEvents },
     {
       dir: join(config.codexDir, "sessions"),
       recursive: true,
@@ -457,7 +464,7 @@ function isTargetableWatchFile(filename: string | null): filename is string {
     return false;
   }
   const base = basename(filename);
-  if (base === "session_index.jsonl" || base.endsWith(".meta.json") || base === ".project_root") {
+  if (base === "session_index.jsonl" || base === ".project_root") {
     return false;
   }
   return base.endsWith(".jsonl") || base.endsWith(".json");

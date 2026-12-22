@@ -28,6 +28,7 @@ import { refreshPlannerStatistics, withImmediateTransaction } from "./db.ts";
 import { countToolUseBlocks, facets, fileRefs, isRenderableReply } from "./enrich.ts";
 import {
   buildAndPersistCheckpointAfterFullWrite,
+  checkpointHasSidecarMeta,
   type FullParseWithCheckpointResult,
   type FullWriteArtifact,
   isIncrementalTool,
@@ -297,7 +298,10 @@ function discoverConfiguredCandidatePaths(
   const codexSessionsDir = join(config.codexDir, "sessions");
   const codexArchivedDir = join(config.codexDir, "archived_sessions");
   const out: SourceFile[] = [];
-  for (const rawPath of candidatePaths) {
+  for (const candidatePath of candidatePaths) {
+    const rawPath = isInside(resolve(config.claudeDir), resolve(candidatePath))
+      ? claudeTranscriptPath(candidatePath)
+      : candidatePath;
     const name = pathBasename(rawPath);
     if (isRegularFileNoSymlinks(config.claudeDir, rawPath) && isSessionJsonl(name)) {
       out.push({ tool: "claude_code", path: rawPath, archived: false });
@@ -691,6 +695,7 @@ export function sync(
   const files = targeted
     ? discoverConfiguredCandidatePaths(config, candidatePaths)
     : discover(config);
+  const namedPaths = new Set(candidatePaths);
   const needsCodexTitles = files.some((file) => file.tool === "codex");
   const titles = needsCodexTitles ? codexTitles(config) : new Map<string, string>();
   const mcpServers = new OpenCodeMcpServerNames({
@@ -822,9 +827,12 @@ export function sync(
               ingest_revision: number;
               session_id: number | null;
               hash: string | null;
+              ingested_at: number | null;
             }>(
               db,
-              "SELECT size, mtime, ingest_revision, session_id, hash FROM ingest_source WHERE path = ?1",
+              `SELECT size, mtime, ingest_revision, session_id, hash,
+                      unixepoch(last_ingested_at) AS ingested_at
+               FROM ingest_source WHERE path = ?1`,
               [file.path],
             );
             priorSnapshot =
@@ -843,7 +851,11 @@ export function sync(
               prior != null &&
               prior.size === stats.size &&
               prior.mtime === mtimeSecs(stats) &&
-              prior.ingest_revision === INGEST_PIPELINE_REVISION
+              prior.ingest_revision === INGEST_PIPELINE_REVISION &&
+              !(
+                file.tool === "claude_code" &&
+                claudeSidecarChanged(db, file.path, prior.ingested_at, namedPaths)
+              )
             ) {
               report.skipped += 1;
               fileAction = "done";
@@ -4325,11 +4337,46 @@ function hasPathSegment(path: string, segment: string): boolean {
   return path.split(/[\\/]+/).includes(segment);
 }
 
+const CLAUDE_SIDECAR_SUFFIX = ".meta.json";
+
+function claudeSidecarPath(transcriptPath: string): string {
+  return `${transcriptPath.slice(0, -".jsonl".length)}${CLAUDE_SIDECAR_SUFFIX}`;
+}
+
+function claudeTranscriptPath(path: string): string {
+  return path.endsWith(CLAUDE_SIDECAR_SUFFIX)
+    ? `${path.slice(0, -CLAUDE_SIDECAR_SUFFIX.length)}.jsonl`
+    : path;
+}
+
+function claudeSidecarChanged(
+  db: Database,
+  path: string,
+  ingestedAt: number | null,
+  namedPaths: ReadonlySet<string>,
+): boolean {
+  const sidecarPath = claudeSidecarPath(path);
+  if (!namedPaths.has(sidecarPath) && !modifiedSince(sidecarPath, ingestedAt)) {
+    return false;
+  }
+  const meta = readClaudeSidecarMeta(path);
+  return meta != null && !checkpointHasSidecarMeta(db, path, meta);
+}
+
+function modifiedSince(path: string, epochSecs: number | null): boolean {
+  try {
+    const stats = statSync(path, { throwIfNoEntry: false });
+    return stats != null && mtimeSecs(stats) >= (epochSecs ?? 0);
+  } catch {
+    return false;
+  }
+}
+
 function readClaudeSidecarMeta(path: string): Json | null {
   if (!path.endsWith(".jsonl")) {
     return null;
   }
-  const metaPath = `${path.slice(0, -".jsonl".length)}.meta.json`;
+  const metaPath = claudeSidecarPath(path);
   let content: string;
   try {
     content = readFileSync(metaPath, "utf8");

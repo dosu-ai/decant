@@ -1895,6 +1895,11 @@ function externalKeyFor(
   return "";
 }
 
+export function checkpointHasSidecarMeta(db: Database, path: string, sidecarMeta: Json): boolean {
+  const loaded = loadCheckpoint(db, path);
+  return loaded?.state.externalKey === externalKeyFor("claude_code", sidecarMeta, null);
+}
+
 function durationBetween(start: string | null, end: string | null): number | null {
   if (start == null || end == null) return null;
   const startMs = Date.parse(start);

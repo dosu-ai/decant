@@ -508,6 +508,98 @@ describe("a file whose session ID changes", () => {
     });
   });
 
+  const piHeader = { type: "session", version: 3, id: "pi-other", cwd: "/work/synthetic" };
+  const zeroUsage = {
+    input_tokens: 0,
+    cached_input_tokens: 0,
+    output_tokens: 0,
+    reasoning_output_tokens: 0,
+    total_tokens: 0,
+  };
+  const RECORDED: {
+    name: string;
+    path: (r: Required<Roots>) => string;
+    first: object;
+    next: string;
+  }[] = [
+    {
+      name: "a title that reads []",
+      path: (r) => join(r.piDir, "--synthetic--", "sample.jsonl"),
+      first: { type: "session_info", name: "[]" },
+      next: jsonl([piHeader]),
+    },
+    {
+      name: "zero usage",
+      path: (r) => join(r.codexDir, "sessions", "rollout-sample.jsonl"),
+      first: {
+        type: "event_msg",
+        payload: {
+          type: "token_count",
+          info: { total_token_usage: zeroUsage, last_token_usage: zeroUsage },
+        },
+      },
+      next: fixture("codex", "sample.jsonl"),
+    },
+  ];
+  test.each(RECORDED)("a session that recorded only $name stays", ({ path, first, next }) => {
+    withArchive((db, roots) => {
+      write(path(roots), jsonl([first]));
+      sync(db, roots);
+      const { id } = db.query("SELECT id FROM session").get() as { id: number };
+      write(path(roots), next);
+      sync(db, roots);
+      expect(count(db, "session")).toBe(2);
+      expect(db.query("SELECT id FROM session WHERE id = ?1").get(id)).toEqual({ id });
+    });
+  });
+
+  test("replacing a moved blank session keeps the records of the path's own session", () => {
+    withArchive((db, roots) => {
+      const path = join(roots.codexDir, "sessions", "rollout-sample.jsonl");
+      write(path, `${fixture("codex", "sample.jsonl")}{"torn`);
+      sync(db, roots);
+      const bookkeeping = () => ({
+        source: db.query("SELECT * FROM ingest_source WHERE path = ?1").get(path),
+        issues: db.query("SELECT * FROM ingest_issue WHERE source_path = ?1").all(path),
+        checkpoint: db.query("SELECT path FROM ingest_checkpoint WHERE path = ?1").all(path),
+      });
+      const before = bookkeeping();
+      expect(before.issues).toHaveLength(1);
+      expect(before.checkpoint).toHaveLength(1);
+      db.query(
+        "INSERT INTO session(tool, source_session_id, source_path) VALUES ('codex', 'rollout-sample', ?1)",
+      ).run(path);
+
+      rmSync(path);
+      write(
+        join(roots.codexDir, "archived_sessions", "rollout-sample.jsonl"),
+        fixture("codex", "sample.jsonl").replaceAll("sess-codex-1", "sess-codex-2"),
+      );
+      sync(db, roots);
+      expect(
+        db.query("SELECT source_session_id FROM session ORDER BY source_session_id").all(),
+      ).toEqual([{ source_session_id: "sess-codex-1" }, { source_session_id: "sess-codex-2" }]);
+      expect(bookkeeping()).toEqual(before);
+    });
+  });
+
+  test("a file that loses its session to a copy has no diagnostics or issue status", () => {
+    withArchive((db, roots) => {
+      const first = join(roots.codexDir, "sessions", "rollout-sample.jsonl");
+      write(first, `${fixture("codex", "sample.jsonl")}{"torn`);
+      sync(db, roots);
+      write(
+        join(roots.codexDir, "sessions", "copy", "rollout-sample.jsonl"),
+        fixture("codex", "sample.jsonl"),
+      );
+      sync(db, roots);
+      expect(count(db, "ingest_issue")).toBe(0);
+      expect(db.query("SELECT status FROM ingest_source WHERE path = ?1").get(first)).toEqual({
+        status: "ok",
+      });
+    });
+  });
+
   test("a blank Codex session stays while its own file is still there", () => {
     withArchive((db, roots) => {
       write(join(roots.codexDir, "sessions", "rollout-sample.jsonl"), "");

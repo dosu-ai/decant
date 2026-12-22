@@ -2873,8 +2873,13 @@ function releasePlaceholderSession(
   ) {
     return;
   }
+  const ownsPath =
+    queryRow(db, "SELECT 1 FROM ingest_source WHERE path = ?1 AND session_id = ?2", [
+      path,
+      Number(placeholder.id),
+    ]) != null;
   deleteSessionRow(db, Number(placeholder.id), affectedOut);
-  if (path !== file.path) {
+  if (path !== file.path && ownsPath) {
     runStatement(db, "DELETE FROM ingest_issue WHERE source_path = ?1", [path]);
     runStatement(db, "DELETE FROM ingest_checkpoint WHERE path = ?1", [path]);
     runStatement(db, "DELETE FROM ingest_source WHERE path = ?1", [path]);
@@ -2900,8 +2905,12 @@ const COLUMNS_SET_WITHOUT_RECORDS: ReadonlySet<string> = new Set([
   "is_subagent",
   "agent_id",
   "reasoning_effort_checked",
-  "reasoning_source",
 ]);
+
+const DEFAULTS_WITHOUT_RECORDS: Readonly<Record<string, string>> = {
+  reasoning_effort_levels: "[]",
+  reasoning_source: "none",
+};
 
 const LOCATION_FACTS: Partial<Record<Tool, { columns: string[]; meta: string[] }>> = {
   gemini: { columns: ["cwd"], meta: ["parentSessionId"] },
@@ -2918,7 +2927,7 @@ function recordedNothing(tool: Tool, session: Record<string, string | number | n
     return (
       value === null ||
       value === 0 ||
-      value === "[]" ||
+      value === DEFAULTS_WITHOUT_RECORDS[column] ||
       COLUMNS_SET_WITHOUT_RECORDS.has(column) ||
       location.columns.includes(column)
     );
@@ -3222,7 +3231,7 @@ function writeSession(
       }
       runStatement(
         db,
-        "UPDATE ingest_source SET session_id = NULL WHERE session_id = ?1 AND path != ?2",
+        "UPDATE ingest_source SET session_id = NULL, status = 'ok' WHERE session_id = ?1 AND path != ?2",
         [existing.id, sourcePath],
       );
       runStatement(db, "DELETE FROM billed_request WHERE session_id = ?1", [existing.id]);

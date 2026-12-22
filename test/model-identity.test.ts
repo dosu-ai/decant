@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { isPriceable } from "../src/cost.ts";
 import { canonicalModelId, isFastModeId, mostUsedModel } from "../src/model-identity.ts";
 
 describe("canonicalModelId", () => {
@@ -155,13 +156,44 @@ describe("canonicalModelId", () => {
       expect(canonicalModelId(model)).toBe(model);
     }
   });
+
+  test("reads a snapshot date only when that day exists", () => {
+    for (const [dated, model] of [
+      ["gpt-5.4-2026-02-28", "gpt-5.4"],
+      ["claude-opus-5-6-20261130", "claude-opus-5-6"],
+      ["claude-opus-5-6@20261130", "claude-opus-5-6"],
+      ["gemini-3.1-pro-2026-02-19", "gemini-3.1-pro"],
+      ["gemini-2.5-flash-preview-05-20", "gemini-2.5-flash"],
+      ["gemini-2.5-flash-preview-09-2025", "gemini-2.5-flash"],
+      ["glm-5.4-20261101", "glm-5.4"],
+    ] as const) {
+      expect(canonicalModelId(dated), dated).toBe(model);
+    }
+    for (const undated of [
+      "openai/gpt-5.4-2026-02-31",
+      "gpt-5.4-2026-02-29",
+      "claude-opus-5-6-20269999",
+      "claude-opus-5-6@20260431",
+      "gemini-3.1-pro-2026-99-99",
+      "gemini-3.1-pro-20261301",
+      "gemini-2.5-flash-preview-02-31",
+      "gemini-2.5-flash-preview-13-2025",
+      "glm-5.4-99999999",
+      "glm-5.4-261301",
+      "glm-5.4-1234567",
+    ]) {
+      expect(isPriceable(undated), undated).toBe(false);
+    }
+  });
 });
 
 describe("isFastModeId", () => {
   test("reads fast mode from the ID, whatever route it came through", () => {
     expect(isFastModeId("anthropic/claude-opus-5.5-fast")).toBe(true);
     expect(isFastModeId("openrouter/anthropic/claude-opus-5.5-fast:nitro")).toBe(true);
-    expect(isFastModeId("claude-opus-5-5")).toBe(false);
+    expect(isFastModeId("claude-opus-5-6-fast@eu")).toBe(true);
+    expect(isFastModeId("claude-opus-5-6-fast-batch")).toBe(true);
+    expect(isFastModeId("claude-opus-5-5@eu")).toBe(false);
   });
 });
 

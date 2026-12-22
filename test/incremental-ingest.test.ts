@@ -3353,38 +3353,56 @@ describe("model rates across an upgrade and an append", () => {
 });
 
 describe("Claude session model across an upgrade and an append", () => {
-  function request(turn: number, model: string | null, records = 1): string {
-    return Array.from({ length: records }, (_, part) =>
-      JSON.stringify({
-        type: "assistant",
-        uuid: `a-${turn}-${part}`,
-        requestId: `req-${turn}`,
-        sessionId: "c-model",
-        cwd: "/home/dev/work/app",
-        timestamp: `2026-11-01T10:0${turn}:0${part}.000Z`,
-        message: {
-          id: `msg-${turn}`,
-          role: "assistant",
-          ...(model == null ? {} : { model }),
-          usage: { input_tokens: 1_000_000, output_tokens: 0 },
-          content: [{ type: "text", text: `Reply ${turn} part ${part}` }],
-        },
-      }),
-    )
-      .map((line) => `${line}\n`)
-      .join("");
+  function request(turn: number, ...models: (string | null)[]): string {
+    return models.map((model, part) => record(turn, part, model, { id: `msg-${turn}` })).join("");
+  }
+
+  function requestWithoutMessageId(turn: number, ...models: (string | null)[]): string {
+    return models.map((model, part) => record(turn, part, model, {})).join("");
+  }
+
+  function record(
+    turn: number,
+    part: number,
+    model: string | null,
+    messageId: { id?: string },
+  ): string {
+    return `${JSON.stringify({
+      type: "assistant",
+      uuid: `a-${turn}-${part}`,
+      requestId: `req-${turn}`,
+      sessionId: "c-model",
+      cwd: "/home/dev/work/app",
+      timestamp: `2026-11-01T10:0${turn}:0${part}.000Z`,
+      message: {
+        ...messageId,
+        role: "assistant",
+        ...(model == null ? {} : { model }),
+        usage: { input_tokens: 1_000_000, output_tokens: 0 },
+        content: [{ type: "text", text: `Reply ${turn} part ${part}` }],
+      },
+    })}\n`;
   }
 
   const cases = [
     {
-      name: "one request split over three records counts once",
+      name: "a request split over records without a message ID counts every record",
       requests: [
         request(1, "claude-sonnet-4-6"),
-        request(2, "private-model", 3),
+        requestWithoutMessageId(2, "private-model", "private-model", "private-model"),
         request(3, null),
         request(4, "claude-sonnet-4-6"),
       ],
-      expected: { model: "claude-sonnet-4-6", estimated_cost_usd: 9 },
+      expected: { model: "private-model", estimated_cost_usd: 6 },
+    },
+    {
+      name: "a model named only on a later record of a request counts",
+      requests: [
+        request(1, "private-model"),
+        request(2, null, "claude-sonnet-4-6", "claude-sonnet-4-6"),
+        request(3, null),
+      ],
+      expected: { model: "claude-sonnet-4-6", estimated_cost_usd: 6 },
     },
     {
       name: "the spellings of one model count together",

@@ -264,9 +264,6 @@ export function stepClaudeLine(
     const rawMessage = parseAssistant(value, state.seq);
     const requestId = assistantRequestId(value);
     const turnKey = requestId ?? `\0seq${state.seq}`;
-    const startsRequest =
-      ownGet(state.turns, turnKey) == null &&
-      (requestId == null || ownGet(state.billed, requestId) == null);
     state.turns[turnKey] = accumulateReasoning(ownGet(state.turns, turnKey), rawMessage);
 
     let message = rawMessage;
@@ -300,9 +297,7 @@ export function stepClaudeLine(
       addUsageInto(state.messageTotals, message.usage, 1);
     }
     state.seq += 1;
-    if (startsRequest) {
-      noteModelCount(state.modelCounts, message.model);
-    }
+    noteModelCount(state.modelCounts, message.model);
     return { message, requestId, unbilledPrevious };
   }
 

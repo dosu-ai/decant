@@ -60,12 +60,14 @@ export function canonicalModelId(recorded: string): string {
   if (LOCAL_RUNTIME.test(lower) && !OLLAMA_CLOUD.test(id.toLowerCase())) {
     return id;
   }
-  const name = lower
+  const name = withoutRegion(lower)
     .slice(lower.lastIndexOf("/") + 1)
     .replace(PROVIDER_SCHEME, "")
     .replace(ROUTE_NAME_PREFIX, "")
-    .replace(REGION, "")
     .replace(BATCH, "");
+  if (namesImpossibleDate(name)) {
+    return id;
+  }
   const claude = claudeModelId(name);
   if (claude != null) {
     return claude;
@@ -80,35 +82,57 @@ function withoutSettings(id: string): string {
   return id.replace(CONTEXT_MARKER, "").replace(HOSTED_ROUTE, "").replace(CONTEXT_MARKER, "");
 }
 
-/** Whether the ID itself asks for fast mode, as `claude-opus-5.5-fast` does. */
-export function isFastModeId(recorded: string): boolean {
-  return FAST.test(withoutSettings(recorded.trim()).toLowerCase());
+function withoutRegion(id: string): string {
+  return id.replace(REGION, "");
 }
 
-/** The recorded ID of the model with the most requests. Spellings of one model
+const SNAPSHOT_DATE = /[-@](?:(20\d{2})-(\d{2})-(\d{2})|(\d{4}|\d{2})(\d{2})(\d{2}))(?=$|[-@])/;
+const GEMINI_MONTH_DAY = /-(?:preview|exp)-(\d{2})-(\d{2})(?=$|-)/;
+const LEAP_YEAR = 2024;
+
+function namesImpossibleDate(name: string): boolean {
+  const date = SNAPSHOT_DATE.exec(name);
+  if (date != null) {
+    const [year, month, day] = date.slice(1).filter((part) => part != null);
+    return !isCalendarDate(Number(year?.padStart(4, "20")), Number(month), Number(day));
+  }
+  const monthDay = GEMINI_MONTH_DAY.exec(name);
+  return monthDay != null && !isCalendarDate(LEAP_YEAR, Number(monthDay[1]), Number(monthDay[2]));
+}
+
+function isCalendarDate(year: number, month: number, day: number): boolean {
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return year >= 2020 && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+}
+
+/** Whether the ID itself asks for fast mode, as `claude-opus-5.5-fast` does. */
+export function isFastModeId(recorded: string): boolean {
+  return FAST.test(
+    withoutRegion(withoutSettings(recorded.trim()).toLowerCase()).replace(BATCH, ""),
+  );
+}
+
+/** The recorded ID of the model on the most records. Spellings of one model
  * count together, and its most used spelling stands for it. */
-export function mostUsedModel(requestsById: Iterable<readonly [string, number]>): string | null {
-  const models = new Map<
-    string,
-    { requests: number; spelling: string; spellingRequests: number }
-  >();
-  for (const [recorded, requests] of requestsById) {
+export function mostUsedModel(recordsById: Iterable<readonly [string, number]>): string | null {
+  const models = new Map<string, { records: number; spelling: string; spellingRecords: number }>();
+  for (const [recorded, records] of recordsById) {
     const id = canonicalModelId(recorded);
-    const model = models.get(id) ?? { requests: 0, spelling: recorded, spellingRequests: 0 };
-    model.requests += requests;
+    const model = models.get(id) ?? { records: 0, spelling: recorded, spellingRecords: 0 };
+    model.records += records;
     if (
-      requests > model.spellingRequests ||
-      (requests === model.spellingRequests && compareCodePoints(recorded, model.spelling) < 0)
+      records > model.spellingRecords ||
+      (records === model.spellingRecords && compareCodePoints(recorded, model.spelling) < 0)
     ) {
       model.spelling = recorded;
-      model.spellingRequests = requests;
+      model.spellingRecords = records;
     }
     models.set(id, model);
   }
   const [best] = [...models.values()].sort(
     (left, right) =>
       Number(isRecordedModel(right.spelling)) - Number(isRecordedModel(left.spelling)) ||
-      right.requests - left.requests ||
+      right.records - left.records ||
       compareCodePoints(left.spelling, right.spelling),
   );
   return best?.spelling ?? null;
@@ -155,7 +179,7 @@ function claudeId(
 const OPENAI_FAMILY = /^(?:gpt-|o\d(?:$|-)|codex-)/;
 const OPENAI_REASONING_LEVEL = /^((?:gpt-[5-9]|o\d).*)-(?:minimal|low|medium|high|xhigh)$/;
 // OpenAI publishes no dated GPT-6 snapshots.
-const OPENAI_SNAPSHOT = /^((?:gpt-[345]|o\d).*)-20\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])$/;
+const OPENAI_SNAPSHOT = /^((?:gpt-[345]|o\d).*)-20\d{2}-\d{2}-\d{2}$/;
 const OPENAI_SHORT_SNAPSHOT = /^(gpt-4-32k|gpt-3\.5-turbo-instruct)-\d{4}$/;
 // OpenAI bills these snapshots at their own rates.
 const OPENAI_SEPARATE_SNAPSHOTS: ReadonlySet<string> = new Set([
@@ -192,7 +216,7 @@ function openAiModelId(name: string): string | null {
 
 const GEMINI_FAMILY = /^gemini-(?:\d|helium)/;
 const GEMINI_RELEASE =
-  /-(?:latest|minimal|low|medium|high|xhigh|preview|exp|preview-customtools|(?:(?:preview|exp)-)?(?:\d{3}|\d{8}|\d{2}-\d{2}(?:\d{2})?|\d{4}-\d{2}-\d{2}))$/;
+  /-(?:latest|minimal|low|medium|high|xhigh|preview|exp|preview-customtools|(?:(?:preview|exp)-)?(?:\d{3}|\d{8}|\d{2}-\d{2}|(?:0[1-9]|1[0-2])-20\d{2}|\d{4}-\d{2}-\d{2}))$/;
 
 function geminiModelId(name: string): string | null {
   if (!GEMINI_FAMILY.test(name)) {
@@ -226,7 +250,7 @@ function labModelId(name: string): string | null {
   if (!LAB_FAMILY.test(name)) {
     return null;
   }
-  const model = name.replace(/-free$/, "").replace(/-\d{6,8}$/, "");
+  const model = name.replace(/-free$/, "").replace(/-(?:\d{6}|\d{8})$/, "");
   return LAB_ALIASES.get(model) ?? model;
 }
 

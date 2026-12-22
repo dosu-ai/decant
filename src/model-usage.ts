@@ -20,7 +20,7 @@ import { queryRow, queryRows, runStatement } from "./sqlite-statements.ts";
 // Bump when a rate is removed or when requestPriceTier assigns a different tier
 // to a recorded request. Repricing reuses the stored rows, tier included, and
 // incremental checkpoints written under another version are discarded.
-export const MODEL_USAGE_FORMAT_VERSION = 5;
+export const MODEL_USAGE_FORMAT_VERSION = 6;
 
 export interface ModelUsageRow {
   model: string;
@@ -201,17 +201,15 @@ export function materializeModelUsage(db: Database, sessionId: number): ModelUsa
 }
 
 function relabelClaudeSession(db: Database, sessionId: number): void {
-  const requests = queryRows<{ model: string; requests: number }>(
+  const counts = queryRows<{ model: string; records: number }>(
     db,
-    `SELECT m.model, COUNT(DISTINCT COALESCE(
-              CASE WHEN json_valid(${MESSAGE_METADATA_SQL})
-                THEN json_extract(${MESSAGE_METADATA_SQL}, '$.message.id') END, m.id)) AS requests
+    `SELECT m.model, COUNT(*) AS records
        FROM message m JOIN session s ON s.id = m.session_id
       WHERE m.session_id = ?1 AND s.tool = 'claude_code' AND m.model IS NOT NULL
       GROUP BY m.model`,
     [sessionId],
   );
-  const model = mostUsedModel(requests.map((row) => [row.model, row.requests]));
+  const model = mostUsedModel(counts.map((row) => [row.model, row.records]));
   if (model != null) {
     runStatement(
       db,

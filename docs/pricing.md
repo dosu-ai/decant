@@ -394,7 +394,8 @@ ID name a route or a setting, not a model:
 - A reasoning level on a GPT-5 or later, o-series, Gemini, or Claude ID, such as
   `gpt-5.4-high`, and OpenRouter's `-pro` on a GPT-5.6 ID, which turns on that
   model's pro mode.
-- A dated snapshot, such as `gpt-5.4-2026-03-05`. OpenAI publishes no dated
+- A dated snapshot, such as `gpt-5.4-2026-03-05`. A date that is not on the
+  calendar names no snapshot, so the ID stays unpriced. OpenAI publishes no dated
   GPT-6 snapshots, so Decant does not recognize one. `gpt-4o-2024-05-13` and
   `gpt-4-turbo-2024-04-09` have their own rates, so they count as separate
   models.

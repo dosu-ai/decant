@@ -154,7 +154,8 @@ economics vectors in place. The checkpoint keeps the 64 most recent Claude Code
 and Pi responses apart from the settled economics totals, because later lines can
 still add to them. Decant rebuilds a session's totals from the archive each time
 a Pi line continues an older response, and once when a checkpoint holds totals it
-cannot use, such as one written by an earlier release. A Claude Code line that
+cannot use. A checkpoint from an earlier release whose format has changed is
+discarded, and Decant reads that file in full once, the next time it grows. A Claude Code line that
 continues a request that old makes Decant read the whole file again. The new checkpoint's hash comes from the verified
 head and tail samples plus the appended bytes it just parsed, never from a
 second read of the file, so bytes Decant has not ingested never enter it. Truncation, same-size rewrites that change the
@@ -948,7 +949,11 @@ part of the cost every sync reconciles, so a rate added later replaces the
 recorded figure with Decant's estimate on the next sync. The reverse needs a
 re-derive: rows derived while a model had a rate store no recorded figure, so
 removing a rate requires bumping `MODEL_USAGE_FORMAT_VERSION`, which rebuilds
-the rows from the stored messages without the source database.
+the rows from the stored messages without the source database. Each row also
+stores its price tier, so a change to which requests bill at the fast or
+long-prompt tier needs the same bump. Incremental checkpoints store tiers as
+well, so Decant discards one written under another version and re-reads that
+file in full the next time it grows.
 
 ## API visibility
 

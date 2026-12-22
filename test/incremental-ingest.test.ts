@@ -47,6 +47,7 @@ import {
 } from "../src/ingest.ts";
 import { MAX_JSON_DEPTH } from "../src/json.ts";
 import type { Issue } from "../src/model.ts";
+import { MODEL_USAGE_FORMAT_VERSION } from "../src/model-usage.ts";
 import { getSession, search } from "../src/query.ts";
 import { ReadConnection } from "../src/read-connection.ts";
 import { regenerate as regenerateRecommendations } from "../src/recommendations.ts";
@@ -3143,6 +3144,80 @@ describe("Sol review regression coverage (F1-F13)", () => {
   });
 });
 
+describe("price tiers across an upgrade and an append", () => {
+  function fastTurn(model: string, turn: number): string {
+    return claudeTurn("c-tier", turn, `req-${turn}`)
+      .replaceAll('"claude-sonnet-4-6"', JSON.stringify(model))
+      .replaceAll('"usage":{', '"usage":{"speed":"fast",');
+  }
+
+  function usageRows(db: Database): unknown {
+    return {
+      usage: db
+        .query(
+          `SELECT model, tier, requests, input_tokens, output_tokens, format_version
+             FROM session_model_usage ORDER BY model, tier`,
+        )
+        .all(),
+      cost: db.query("SELECT estimated_cost_usd FROM session").get(),
+    };
+  }
+
+  for (const [format, stored, version] of [
+    ["usage format 3", 3, undefined],
+    ["no usage format, as v0.19.0 wrote it", undefined, 8],
+    // A version 9 writer keeps a usage format it does not know about, so the
+    // format alone cannot show that its tiers are current.
+    ["the current usage format from a version 9 writer", MODEL_USAGE_FORMAT_VERSION, 9],
+  ] as const) {
+    for (const model of ["claude-opus-5.6", "anthropic/claude-opus-5.6:nitro"]) {
+      test(`${model} stays fast after an append to a checkpoint with ${format}`, () => {
+        const { dir, dbPath, config } = freshCase();
+        const file = join(config.claudeDir, "proj", "c-tier.jsonl");
+        writeFileSync(file, fastTurn(model, 1));
+        const db = openDb(dbPath);
+        const freshDb = openDb(join(dir, "fresh.db"));
+        try {
+          expect(sync(db, config).ingested).toBe(1);
+
+          // Rewrite the archive as the older release left it: the request was
+          // recorded at the standard tier in the rows and in the checkpoint.
+          db.exec("UPDATE session_model_usage SET tier = 'standard', format_version = 3");
+          const row = db.query("SELECT state_blob FROM ingest_checkpoint").get() as {
+            state_blob: Uint8Array;
+          };
+          const json = new TextDecoder().decode(Bun.zstdDecompressSync(row.state_blob));
+          expect(json).toContain('"tier":"fast"');
+          const state = JSON.parse(
+            json
+              .replaceAll('"tier":"fast"', '"tier":"standard"')
+              .replaceAll("\\u0000fast", "\\u0000standard"),
+          );
+          state.modelUsageFormat = stored;
+          state.version = version ?? state.version;
+          db.query("UPDATE ingest_checkpoint SET state_blob = ?1").run(
+            Bun.zstdCompressSync(JSON.stringify(state)),
+          );
+
+          appendFileSync(file, fastTurn(model, 2));
+          expect(sync(db, config).ingested).toBe(1);
+          expect(sync(freshDb, config).ingested).toBe(1);
+          expect(usageRows(db)).toEqual(usageRows(freshDb));
+          expect(usageRows(db)).toMatchObject({ usage: [{ tier: "fast", requests: 2 }] });
+
+          // The replacement checkpoint supports appends again.
+          appendFileSync(file, fastTurn(model, 3));
+          expect(sync(db, config).ingested).toBe(1);
+          expect(usageRows(db)).toMatchObject({ usage: [{ tier: "fast", requests: 3 }] });
+        } finally {
+          closeDb(db);
+          closeDb(freshDb);
+        }
+      });
+    }
+  }
+});
+
 describe("economics totals across appends", () => {
   const SENTINEL_MS = 1_000_000_000;
 
@@ -3484,41 +3559,6 @@ describe("economics totals across appends", () => {
       }
     });
   }
-
-  test("a checkpoint from format 8 with invalid totals is rebuilt once and stays incremental", () => {
-    const { dir, dbPath, config } = freshCase();
-    const file = join(config.claudeDir, "proj", "c-format-8.jsonl");
-    writeFileSync(file, claudeTurn("c-format-8", 1, "req-1"));
-    const db = openDb(dbPath);
-    const freshDb = openDb(join(dir, "fresh.db"));
-    try {
-      expect(sync(db, config).ingested).toBe(1);
-      const current = readCheckpoint(db, file);
-      writeCheckpoint(db, file, {
-        ...current,
-        version: 8,
-        replyCount: 1_000,
-        economics: { valid: false, sawMessageOutput: false, buckets: {} },
-      });
-
-      appendFileSync(file, claudeTurn("c-format-8", 2, "req-2"));
-      expect(sync(db, config).ingested).toBe(1);
-
-      const upgraded = readCheckpoint(db, file);
-      expect(upgraded.version).toBe(current.version);
-      expect((upgraded.economics as { valid: boolean }).valid).toBe(true);
-      expect(upgraded.replyCount).toBe(1_001);
-
-      writeCheckpoint(db, file, { ...upgraded, replyCount: 2 });
-      appendFileSync(file, claudeTurn("c-format-8", 3, "req-3"));
-      expect(sync(db, config).ingested).toBe(1);
-      expect(sync(freshDb, config).ingested).toBe(1);
-      expect(captureCanonicalSnapshot(db)).toEqual(captureCanonicalSnapshot(freshDb));
-    } finally {
-      closeDb(db);
-      closeDb(freshDb);
-    }
-  });
 });
 
 describe("holistic audit regressions", () => {
@@ -5664,9 +5704,9 @@ describe("bounded full-parse memory and per-row diff writes", () => {
       writeFileSync(path, c.bytes);
       const fd = openSync(path, "r");
       const gotLines: { line: string; lineNo: number }[] = [];
-      let fdMeta: ReturnType<typeof scanLinesFromFd>;
+      let fdScan: ReturnType<typeof scanLinesFromFd>;
       try {
-        fdMeta = scanLinesFromFd(fd, c.bytes.length, (line, lineNo) => {
+        fdScan = scanLinesFromFd(fd, c.bytes.length, (line, lineNo) => {
           gotLines.push({ line, lineNo });
         });
       } finally {
@@ -5674,7 +5714,11 @@ describe("bounded full-parse memory and per-row diff writes", () => {
       }
       const bufScanned = scanLinesFromBuffer(c.bytes, 0, 1);
       const { lines: expectedLines, ...expectedMeta } = bufScanned;
-      expect(fdMeta).toEqual(expectedMeta);
+      expect(fdScan).toEqual({
+        kind: "ok",
+        scanned: expectedMeta,
+        prefixHash: computePrefixHashFromBuffer(c.bytes, expectedMeta.parsedOffset),
+      });
       expect(gotLines).toEqual(expectedLines);
     }
   });
@@ -5699,10 +5743,188 @@ describe("bounded full-parse memory and per-row diff writes", () => {
         (total, result) => total + (result.value as Buffer).byteLength,
         0,
       );
-      expect(joinedBytes).toBeLessThanOrEqual(content.byteLength);
+      const checkpointSampleBytes = 2 * ANCHOR_SAMPLE_BYTES * (content.byteLength / 1024 ** 2 + 1);
+      expect(joinedBytes).toBeLessThanOrEqual(content.byteLength + checkpointSampleBytes);
     } finally {
       concat.mockRestore();
       closeSync(fd);
+    }
+  });
+
+  const racePrompt = (n: number) =>
+    `${JSON.stringify({
+      type: "user",
+      uuid: `u-race-${n}`,
+      sessionId: "c-race",
+      cwd: "/home/dev/work/app",
+      timestamp: `2026-11-01T10:00:0${n}.000Z`,
+      message: { role: "user", content: `Prompt ${n}` },
+    })}\n`;
+
+  const positionOf = (args: readonly unknown[]) => args[4];
+
+  test("a file rewritten while it is being read is read again by the next sync", () => {
+    const { dir, dbPath, config } = freshCase();
+    const file = join(config.claudeDir, "proj", "c-race.jsonl");
+    let content = racePrompt(1);
+    writeFileSync(file, content);
+
+    const db = openDb(dbPath);
+    const freshDb = openDb(join(dir, "fresh.db"));
+    try {
+      const readSync = fs.readSync;
+      let wholeFileReads = 0;
+      const readSpy = spyOn(fs, "readSync").mockImplementation(((
+        ...args: Parameters<typeof readSync>
+      ) => {
+        const count = readSync(...args);
+        const readWholeFile = positionOf(args) === 0 && count === Buffer.byteLength(content);
+        if (readWholeFile && wholeFileReads < 4) {
+          wholeFileReads += 1;
+          if (wholeFileReads === 4) content = content.replace("Prompt 1", "Prompt 9");
+          content += racePrompt(wholeFileReads + 1);
+          const fd = openSync(file, "r+");
+          writeSync(fd, content);
+          closeSync(fd);
+        }
+        return count;
+      }) as typeof readSync);
+      try {
+        expect(sync(db, config).ingested).toBe(1);
+      } finally {
+        readSpy.mockRestore();
+      }
+      expect(wholeFileReads).toBe(4);
+
+      expect(sync(db, config).ingested).toBe(1);
+      expect(sync(freshDb, config).ingested).toBe(1);
+      assertDatabaseIntegrity(db);
+      expect(captureCanonicalSnapshot(db)).toEqual(captureCanonicalSnapshot(freshDb));
+    } finally {
+      closeDb(db);
+      closeDb(freshDb);
+    }
+  });
+
+  test("a read that ends before the recorded file size is retried, not archived as complete", () => {
+    const { dir, dbPath, config } = freshCase();
+    const file = join(config.claudeDir, "proj", "c-race.jsonl");
+    const firstRecord = racePrompt(1);
+    writeFileSync(file, firstRecord + racePrompt(2));
+
+    const db = openDb(dbPath);
+    const freshDb = openDb(join(dir, "fresh.db"));
+    try {
+      const readSync = fs.readSync;
+      let shortReads = 0;
+      const readSpy = spyOn(fs, "readSync").mockImplementation(((
+        ...args: Parameters<typeof readSync>
+      ) => {
+        if (shortReads === 2) return readSync(...args);
+        shortReads += 1;
+        if (positionOf(args) !== 0) return 0;
+        return readSync(args[0], args[1] as Buffer, 0, Buffer.byteLength(firstRecord), 0);
+      }) as typeof readSync);
+      try {
+        expect(sync(db, config).ingested).toBe(1);
+      } finally {
+        readSpy.mockRestore();
+      }
+      expect(shortReads).toBe(2);
+
+      expect(sync(freshDb, config).ingested).toBe(1);
+      assertDatabaseIntegrity(db);
+      expect(captureCanonicalSnapshot(db)).toEqual(captureCanonicalSnapshot(freshDb));
+    } finally {
+      closeDb(db);
+      closeDb(freshDb);
+    }
+  });
+
+  test("an appended range that ends early is retried, not recorded at the full size", () => {
+    const { dir, dbPath, config } = freshCase();
+    const file = join(config.claudeDir, "proj", "c-race.jsonl");
+    writeFileSync(file, racePrompt(1));
+
+    const db = openDb(dbPath);
+    const freshDb = openDb(join(dir, "fresh.db"));
+    try {
+      expect(sync(db, config).ingested).toBe(1);
+      const appendedAt = Buffer.byteLength(racePrompt(1));
+      appendFileSync(file, racePrompt(2) + racePrompt(3));
+
+      const readSync = fs.readSync;
+      let shortReads = 0;
+      const readSpy = spyOn(fs, "readSync").mockImplementation(((
+        ...args: Parameters<typeof readSync>
+      ) => {
+        if (shortReads === 2 || Number(positionOf(args)) < appendedAt) return readSync(...args);
+        shortReads += 1;
+        if (positionOf(args) !== appendedAt) return 0;
+        return readSync(
+          args[0],
+          args[1] as Buffer,
+          0,
+          Buffer.byteLength(racePrompt(2)),
+          appendedAt,
+        );
+      }) as typeof readSync);
+      try {
+        expect(sync(db, config).ingested).toBe(1);
+      } finally {
+        readSpy.mockRestore();
+      }
+      expect(shortReads).toBe(2);
+
+      expect(sync(freshDb, config).ingested).toBe(1);
+      assertDatabaseIntegrity(db);
+      expect(captureCanonicalSnapshot(db)).toEqual(captureCanonicalSnapshot(freshDb));
+    } finally {
+      closeDb(db);
+      closeDb(freshDb);
+    }
+  });
+
+  test("a file rewritten to its archived size during an append is read again, not skipped", () => {
+    const { dir, dbPath, config } = freshCase();
+    const file = join(config.claudeDir, "proj", "c-race.jsonl");
+    const second = 1_800_000_000;
+    writeFileSync(file, racePrompt(1));
+    utimesSync(file, second, second + 0.1);
+
+    const db = openDb(dbPath);
+    const freshDb = openDb(join(dir, "fresh.db"));
+    try {
+      expect(sync(db, config).ingested).toBe(1);
+      const archivedSize = Buffer.byteLength(racePrompt(1));
+      appendFileSync(file, racePrompt(2));
+      utimesSync(file, second, second + 0.2);
+
+      const readSync = fs.readSync;
+      let rewritten = false;
+      const readSpy = spyOn(fs, "readSync").mockImplementation(((
+        ...args: Parameters<typeof readSync>
+      ) => {
+        if (!rewritten && positionOf(args) === archivedSize) {
+          rewritten = true;
+          writeFileSync(file, racePrompt(9));
+          utimesSync(file, second, second + 0.3);
+        }
+        return readSync(...args);
+      }) as typeof readSync);
+      try {
+        expect(sync(db, config).ingested).toBe(1);
+      } finally {
+        readSpy.mockRestore();
+      }
+      expect(rewritten).toBe(true);
+
+      expect(sync(freshDb, config).ingested).toBe(1);
+      assertDatabaseIntegrity(db);
+      expect(captureCanonicalSnapshot(db)).toEqual(captureCanonicalSnapshot(freshDb));
+    } finally {
+      closeDb(db);
+      closeDb(freshDb);
     }
   });
 

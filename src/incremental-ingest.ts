@@ -66,6 +66,7 @@ import {
   type Tool,
 } from "./model.ts";
 import {
+  MODEL_USAGE_FORMAT_VERSION,
   type ModelUsageRow,
   materializeModelUsage,
   sessionCostParts,
@@ -127,8 +128,7 @@ import { classifyTool, previewHeadTail } from "./tools.ts";
 
 export type IncrementalTool = "claude_code" | "codex" | "pi";
 
-const CHECKPOINT_VERSION = 9;
-const CHECKPOINT_VERSION_WITH_REBUILDABLE_ECONOMICS = 8;
+const CHECKPOINT_VERSION = 10;
 export const ANCHOR_SAMPLE_BYTES = 32_768;
 const CHARS_PER_TOKEN = 4;
 const ACTIVE_GAP_CAP_MS = ACTIVE_GAP_CAP_SECONDS * 1000;
@@ -437,34 +437,33 @@ function forEachScannedLineInBuffer(
   );
 }
 
+export type FdScan =
+  | { kind: "ok"; scanned: ScannedLinesMeta; prefixHash: string }
+  | { kind: "oversized" }
+  | { kind: "short_read" };
+
 export function scanLinesFromFd(
   fd: number,
   maxBytes: number,
   onLine: (line: string, lineNo: number) => void,
-): ScannedLinesMeta | null {
+): FdScan {
   if (maxBytes > MAX_SOURCE_FILE_BYTES) {
-    return null;
+    return { kind: "oversized" };
   }
-  if (maxBytes === 0) {
-    return {
-      parsedOffset: 0,
-      parsedLineCount: 0,
-      needsLeadingNewline: false,
-      tornIssue: null,
-      totalLines: 0,
-    };
-  }
-  const chunkSize = Math.min(STREAM_READ_CHUNK_BYTES, maxBytes);
-  const chunk = Buffer.allocUnsafe(chunkSize);
+  const chunk = Buffer.allocUnsafe(Math.min(STREAM_READ_CHUNK_BYTES, maxBytes));
   const unfinished: Buffer[] = [];
+  let samples: PrefixSamples = {
+    parsedOffset: 0,
+    head: Buffer.alloc(0),
+    tail: Buffer.alloc(0),
+  };
   let bytesRead = 0;
-  let parsedOffset = 0;
   let parsedLineCount = 0;
 
   while (bytesRead < maxBytes) {
-    const toRead = Math.min(chunkSize, maxBytes - bytesRead);
+    const toRead = Math.min(chunk.length, maxBytes - bytesRead);
     const count = readSync(fd, chunk, 0, toRead, bytesRead);
-    if (count === 0) break;
+    if (count === 0) return { kind: "short_read" };
     bytesRead += count;
     const view = chunk.subarray(0, count);
     let lineStart = 0;
@@ -473,41 +472,41 @@ export function scanLinesFromFd(
       if (nl === -1) break;
       const lineEnd = view.subarray(lineStart, nl);
       const line = unfinished.length === 0 ? lineEnd : Buffer.concat([...unfinished, lineEnd]);
+      samples = unfinished.reduce(extendPrefixSamples, samples);
       unfinished.length = 0;
       parsedLineCount += 1;
       onLine(line.toString("utf8"), parsedLineCount);
       lineStart = nl + 1;
-      parsedOffset = bytesRead - count + lineStart;
     }
+    samples = extendPrefixSamples(samples, view.subarray(0, lineStart));
     if (lineStart < count) unfinished.push(Buffer.from(view.subarray(lineStart)));
   }
 
-  if (bytesRead === 0) {
-    return {
-      parsedOffset: 0,
-      parsedLineCount: 0,
-      needsLeadingNewline: false,
-      tornIssue: null,
-      totalLines: 0,
-    };
-  }
   if (unfinished.length === 0) {
     return {
-      parsedOffset,
-      parsedLineCount,
-      needsLeadingNewline: false,
-      tornIssue: null,
-      totalLines: parsedLineCount,
+      kind: "ok",
+      scanned: {
+        parsedOffset: samples.parsedOffset,
+        parsedLineCount,
+        needsLeadingNewline: false,
+        tornIssue: null,
+        totalLines: parsedLineCount,
+      },
+      prefixHash: hashPrefixSamples(samples),
     };
   }
 
-  return finalizeScannedTail(
+  const scanned = finalizeScannedTail(
     Buffer.concat(unfinished),
-    parsedOffset,
+    samples.parsedOffset,
     parsedLineCount,
     bytesRead,
     onLine,
   );
+  if (scanned.parsedOffset === bytesRead) {
+    samples = unfinished.reduce(extendPrefixSamples, samples);
+  }
+  return { kind: "ok", scanned, prefixHash: hashPrefixSamples(samples) };
 }
 
 export interface PrefixSamples {
@@ -553,16 +552,14 @@ function readPrefixSamples(fd: number, parsedOffset: number): PrefixSamples | nu
 
 export function extendPrefixSamples(prior: PrefixSamples, delta: Buffer): PrefixSamples {
   const parsedOffset = prior.parsedOffset + delta.length;
+  const missingHead = headLength(parsedOffset) - prior.head.length;
   const head =
-    prior.parsedOffset >= ANCHOR_SAMPLE_BYTES
-      ? prior.head
-      : Buffer.concat([prior.head, delta]).subarray(0, headLength(parsedOffset));
-  const tail =
-    delta.length >= ANCHOR_SAMPLE_BYTES
-      ? delta.subarray(delta.length - ANCHOR_SAMPLE_BYTES)
-      : Buffer.concat([prior.tail, delta]).subarray(
-          prior.tail.length + delta.length - (parsedOffset - tailStart(parsedOffset)),
-        );
+    missingHead === 0 ? prior.head : Buffer.concat([prior.head, delta.subarray(0, missingHead)]);
+  const keptTail = Math.max(0, parsedOffset - tailStart(parsedOffset) - delta.length);
+  const tail = Buffer.concat([
+    prior.tail.subarray(prior.tail.length - keptTail),
+    delta.subarray(Math.max(0, delta.length - ANCHOR_SAMPLE_BYTES)),
+  ]);
   return { parsedOffset, head, tail };
 }
 
@@ -703,6 +700,7 @@ interface ClaudeBilledRuntime {
 
 export interface IncrementalCheckpointState {
   version: typeof CHECKPOINT_VERSION;
+  modelUsageFormat: typeof MODEL_USAGE_FORMAT_VERSION;
   tool: IncrementalTool;
   sessionId: number;
   isArchived: boolean;
@@ -2250,11 +2248,12 @@ function loadCheckpoint(
   try {
     const json = zstdDecompressSync(row.state_blob).toString("utf8");
     const state = JSON.parse(json) as IncrementalCheckpointState;
-    if (Number(state.version) === CHECKPOINT_VERSION_WITH_REBUILDABLE_ECONOMICS) {
-      state.version = CHECKPOINT_VERSION;
-      state.economics = { ...createEmptyEconomics(), valid: false };
-    }
     if (state.version !== CHECKPOINT_VERSION) {
+      return null;
+    }
+    // The usage groups and billed requests store price tiers. An append folded
+    // onto tiers from an older format would write them back over rebuilt rows.
+    if (state.modelUsageFormat !== MODEL_USAGE_FORMAT_VERSION) {
       return null;
     }
     if (!isEconomicsFoldState(state.economics)) {
@@ -2356,21 +2355,20 @@ export type FullParseFromFdResult =
 
 function parseFullForCheckpointCore(
   input: Omit<FullParseWithCheckpointInput, "rawBuffer">,
-  scan: (onLine: (line: string, lineNo: number) => void) => ScannedLinesMeta | null,
-  computePrefixHash: (parsedOffset: number) => string | null,
+  readLines: (onLine: (line: string, lineNo: number) => void) => FdScan,
 ): FullParseFromFdResult {
   const issues: Issue[] = [];
   const messages: NormalizedMessage[] = [];
   let stepper: ClaudeStepperState | CodexStepperState | PiStepperState;
   let session: NormalizedSession;
-  let scanned: ScannedLinesMeta | null;
+  let scan: FdScan;
 
   if (input.tool === "claude_code") {
     const st = createClaudeStepper(input.stem, {
       sourcePath: input.sourcePath,
       sidecarMeta: input.sidecarMeta ?? undefined,
     });
-    scanned = scan((line, lineNo) => {
+    scan = readLines((line, lineNo) => {
       const step = stepClaudeLine(st, line, lineNo, issues);
       if (step.unbilledPrevious != null) {
         const prev = messages[step.unbilledPrevious.seq];
@@ -2382,14 +2380,14 @@ function parseFullForCheckpointCore(
         messages.push(step.message);
       }
     });
-    if (scanned == null) return { kind: "oversized" };
-    if (scanned.tornIssue != null) issues.push(scanned.tornIssue);
+    if (scan.kind !== "ok") return scan;
+    if (scan.scanned.tornIssue != null) issues.push(scan.scanned.tornIssue);
     issues.push(...claudeUnknownTypeIssues(st));
     session = claudeSessionFromState(st, messages, input.archived);
     stepper = st;
   } else if (input.tool === "codex") {
     const st = createCodexStepper(input.stem);
-    scanned = scan((line, lineNo) => {
+    scan = readLines((line, lineNo) => {
       const step = stepCodexLine(st, line, lineNo, issues);
       if (step.stampedAssistant != null) {
         const prev = messages[step.stampedAssistant.seq];
@@ -2401,15 +2399,15 @@ function parseFullForCheckpointCore(
         messages.push(msg);
       }
     });
-    if (scanned == null) return { kind: "oversized" };
-    if (scanned.tornIssue != null) issues.push(scanned.tornIssue);
+    if (scan.kind !== "ok") return scan;
+    if (scan.scanned.tornIssue != null) issues.push(scan.scanned.tornIssue);
     issues.push(...codexUnknownTypeIssues(st));
     session = codexSessionFromState(st, input.codexTitles, messages, input.archived);
     stepper = st;
   } else {
     const st = createPiStepper(input.stem);
     const toolUses = new Map<string, NormalizedBlock>();
-    scanned = scan((line, lineNo) => {
+    scan = readLines((line, lineNo) => {
       const step = stepPiLine(st, line, lineNo, issues);
       if (step.nestedCalls != null) {
         const wrapper = toolUses.get(step.nestedCalls.toolCallId);
@@ -2426,8 +2424,8 @@ function parseFullForCheckpointCore(
         messages.push(step.message);
       }
     });
-    if (scanned == null) return { kind: "oversized" };
-    if (scanned.tornIssue != null) issues.push(scanned.tornIssue);
+    if (scan.kind !== "ok") return scan;
+    if (scan.scanned.tornIssue != null) issues.push(scan.scanned.tornIssue);
     issues.push(...piUnknownTypeIssues(st));
     session = piSessionFromState(st, messages, input.archived);
     stepper = st;
@@ -2474,10 +2472,6 @@ function parseFullForCheckpointCore(
     }
   }
 
-  const prefixHash = computePrefixHash(scanned.parsedOffset);
-  if (prefixHash == null) {
-    return { kind: "short_read" };
-  }
   const externalKey = externalKeyFor(
     input.tool,
     input.sidecarMeta,
@@ -2487,33 +2481,31 @@ function parseFullForCheckpointCore(
     kind: "ok",
     result: {
       parsed: { session, issues },
-      scanned,
+      scanned: scan.scanned,
       stepper,
-      prefixHash,
+      prefixHash: scan.prefixHash,
       externalKey,
     },
   };
 }
 
 export function parseFullForCheckpointFromFd(input: FullParseFromFdInput): FullParseFromFdResult {
-  return parseFullForCheckpointCore(
-    input,
-    (onLine) => scanLinesFromFd(input.fd, input.size, onLine),
-    (parsedOffset) => {
-      const samples = readPrefixSamples(input.fd, parsedOffset);
-      return samples == null ? null : hashPrefixSamples(samples);
-    },
+  return parseFullForCheckpointCore(input, (onLine) =>
+    scanLinesFromFd(input.fd, input.size, onLine),
   );
 }
 
 export function parseFullForCheckpoint(
   input: FullParseWithCheckpointInput,
 ): FullParseWithCheckpointResult {
-  const outcome = parseFullForCheckpointCore(
-    input,
-    (onLine) => forEachScannedLineInBuffer(input.rawBuffer, 0, 1, onLine),
-    (parsedOffset) => computePrefixHashFromBuffer(input.rawBuffer, parsedOffset),
-  );
+  const outcome = parseFullForCheckpointCore(input, (onLine) => {
+    const scanned = forEachScannedLineInBuffer(input.rawBuffer, 0, 1, onLine);
+    return {
+      kind: "ok",
+      scanned,
+      prefixHash: computePrefixHashFromBuffer(input.rawBuffer, scanned.parsedOffset),
+    };
+  });
   if (outcome.kind !== "ok") {
     throw new Error(`unexpected in-memory parse outcome: ${outcome.kind}`);
   }
@@ -2726,6 +2718,7 @@ export function buildAndPersistCheckpointAfterFullWrite(
 
   const state: IncrementalCheckpointState = {
     version: CHECKPOINT_VERSION,
+    modelUsageFormat: MODEL_USAGE_FORMAT_VERSION,
     tool,
     sessionId: artifact.sessionId,
     isArchived: s.isArchived,
@@ -2976,6 +2969,9 @@ export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAtt
 
   const deltaLen = stats.size - readStart;
   const deltaBuf = deltaLen > 0 ? readSlice(fd, readStart, deltaLen) : Buffer.alloc(0);
+  if (deltaBuf.length < deltaLen) {
+    return { kind: "conflict", liveChanged: true };
+  }
   const scanned = scanLinesFromBuffer(deltaBuf, readStart, loaded.parsedLineCount + 1);
 
   const prevCwd =

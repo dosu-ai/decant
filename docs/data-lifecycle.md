@@ -165,7 +165,11 @@ cross-session billed-request adjustments fall back automatically to a full
 re-parse of that file. Two edits go unseen until something else changes the
 file. A rewrite that keeps the size and lands in the whole second the archive
 already recorded is skipped, because size and whole-second modification time
-both match. An in-place edit that grows a file and changes bytes only outside
+both match. The exception is a file that Decant saw change while reading it.
+Decant tries such a file up to four times in one sync. If no later try stores
+the file, it clears the recorded modification time, so the next sync reads the
+file even when its size and second match. An in-place edit that
+grows a file and changes bytes only outside
 the sampled prefix regions is read as an append, so the archive keeps the old
 prefix. A later full re-parse of that file corrects either one, and no archive
 rebuild is needed. A later edit inside the sampled regions, a truncation, or a

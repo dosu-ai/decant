@@ -166,7 +166,8 @@ export async function runCli(argv: string[], options: CliRunOptions = {}): Promi
       setCode(commanderExitCode(error));
     }
   }
-  return { code, stdout: io.stdout, stderr: io.stderr };
+  const result: CliResult = { code, stdout: io.stdout, stderr: io.stderr };
+  return ctx.serverStopped ? { ...result, serverStopped: true } : result;
 }
 
 interface CommanderExit {
@@ -220,5 +221,9 @@ function commanderExitCode(error: { exitCode: number; code?: string }): number {
 if (import.meta.main) {
   configureLogging({ level: process.env.DECANT_LOG_LEVEL });
   const result = await runCli(process.argv.slice(2), { liveOutput: true });
+  if (result.serverStopped === true) {
+    // Bun keeps a process alive while any worker is blocked in a system call.
+    process.exit(result.code);
+  }
   process.exitCode = result.code;
 }

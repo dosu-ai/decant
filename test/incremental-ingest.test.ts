@@ -47,6 +47,7 @@ import {
 } from "../src/ingest.ts";
 import { MAX_JSON_DEPTH } from "../src/json.ts";
 import type { Issue } from "../src/model.ts";
+import { MODEL_USAGE_FORMAT_VERSION } from "../src/model-usage.ts";
 import { getSession, search } from "../src/query.ts";
 import { ReadConnection } from "../src/read-connection.ts";
 import { regenerate as regenerateRecommendations } from "../src/recommendations.ts";
@@ -3162,9 +3163,12 @@ describe("price tiers across an upgrade and an append", () => {
     };
   }
 
-  for (const [format, stored] of [
-    ["3", 3],
-    ["no recorded format, as v0.19.0 wrote it", undefined],
+  for (const [format, stored, version] of [
+    ["usage format 3", 3, undefined],
+    ["no usage format, as v0.19.0 wrote it", undefined, 8],
+    // A version 9 writer keeps a usage format it does not know about, so the
+    // format alone cannot show that its tiers are current.
+    ["the current usage format from a version 9 writer", MODEL_USAGE_FORMAT_VERSION, 9],
   ] as const) {
     for (const model of ["claude-opus-5.6", "anthropic/claude-opus-5.6:nitro"]) {
       test(`${model} stays fast after an append to a checkpoint with ${format}`, () => {
@@ -3190,6 +3194,7 @@ describe("price tiers across an upgrade and an append", () => {
               .replaceAll("\\u0000fast", "\\u0000standard"),
           );
           state.modelUsageFormat = stored;
+          state.version = version ?? state.version;
           db.query("UPDATE ingest_checkpoint SET state_blob = ?1").run(
             Bun.zstdCompressSync(JSON.stringify(state)),
           );

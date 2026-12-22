@@ -898,29 +898,105 @@ describe("a file whose session ID changes", () => {
       });
     });
 
-    test("keeps its indexed title when its stored path becomes absolute", () => {
-      withArchive((db, roots, dir) => {
-        const home = roots.codexDir;
-        const title = (): unknown => db.query("SELECT title FROM session").get();
-        write(rollout(home), original);
-        write(
-          join(home, "session_index.jsonl"),
-          jsonl([{ id: "sess-codex-1", thread_name: "Synthetic title" }]),
-        );
-        const previous = process.cwd();
-        process.chdir(home);
-        try {
-          sync(db, { ...roots, codexDir: "." });
-        } finally {
-          process.chdir(previous);
-        }
-        expect(title()).toEqual({ title: "Synthetic title" });
+    function syncStoringRelativePaths(db: Database, roots: Required<Roots>, home: string): void {
+      const previous = process.cwd();
+      process.chdir(home);
+      try {
+        sync(db, { ...roots, codexDir: "." });
+      } finally {
+        process.chdir(previous);
+      }
+    }
+    const NAMED = join("sessions", "rollout-sample.jsonl");
+    const indexLine = (id: string, name: string): string => jsonl([{ id, thread_name: name }]);
 
-        const elsewhere = { ...roots, codexDir: join(dir, "default-codex") };
-        syncPathFrom(db, elsewhere, home, join("sessions", "rollout-sample.jsonl"));
-        expect(title()).toEqual({ title: "Synthetic title" });
-        expect(db.query("SELECT source_path FROM session").all()).toEqual([
-          { source_path: rollout(home) },
+    describe("stored as a relative path by an earlier release", () => {
+      function upgraded(
+        run: (db: Database, roots: Required<Roots>, home: string, stored: object) => void,
+      ): void {
+        withArchive((db, roots, dir) => {
+          const home = roots.codexDir;
+          write(rollout(home), original);
+          write(join(home, "session_index.jsonl"), indexLine("sess-codex-1", "Synthetic title"));
+          syncStoringRelativePaths(db, roots, home);
+          expect(db.query("SELECT path FROM ingest_source").all()).toEqual([{ path: NAMED }]);
+          const stored = db.query("SELECT * FROM session").get() as object;
+          run(db, { ...roots, codexDir: join(dir, "default-codex") }, home, stored);
+        });
+      }
+      const sessions = (db: Database): unknown[] => db.query("SELECT * FROM session").all();
+      const paths = (db: Database): unknown[] =>
+        db
+          .query(
+            "SELECT path FROM ingest_source UNION ALL SELECT path || '#checkpoint' FROM ingest_checkpoint",
+          )
+          .all();
+
+      test("is renamed without being read again, even without a title index", () => {
+        upgraded((db, roots, home, stored) => {
+          rmSync(join(home, "session_index.jsonl"));
+          expect(syncPathFrom(db, roots, home, NAMED)).toMatchObject({ ingested: 0, skipped: 1 });
+          expect(sessions(db)).toEqual([{ ...stored, source_path: rollout(home) }]);
+          expect(paths(db)).toEqual([
+            { path: rollout(home) },
+            { path: `${rollout(home)}#checkpoint` },
+          ]);
+          assertDatabaseIntegrity(db);
+        });
+      });
+
+      test.each(WITHOUT_RECORDS)("keeps one session when it now holds $name", ({ content }) => {
+        upgraded((db, roots, home, stored) => {
+          write(rollout(home), content(original));
+          syncFrom(db, roots, home, ".");
+          expect(sessions(db)).toEqual([{ ...stored, source_path: rollout(home) }]);
+          assertDatabaseIntegrity(db);
+        });
+      });
+
+      test("stays deleted when it is now torn", () => {
+        upgraded((db, roots, home) => {
+          const { id } = db.query("SELECT id FROM session").get() as { id: number };
+          setSessionUserState(db, id, "deleted");
+          write(rollout(home), torn);
+          syncFrom(db, roots, home, ".");
+          expect(count(db, "session")).toBe(0);
+          expect(count(db, "ingest_issue")).toBe(0);
+        });
+      });
+
+      test("is left alone when another directory holds a file at the same relative path", () => {
+        upgraded((db, roots, home) => {
+          const other = join(dirname(home), "other-codex");
+          write(archivedRollout(other), torn);
+          syncFrom(db, roots, other, ".");
+          syncFrom(db, roots, dirname(home), "other-codex");
+          expect(db.query("SELECT source_path FROM session WHERE message_count > 0").all()).toEqual(
+            [{ source_path: NAMED }],
+          );
+        });
+      });
+    });
+
+    test("takes its title from its own directory first", () => {
+      withArchive((db, roots, dir) => {
+        const first = join(dir, "first");
+        const second = join(dir, "second");
+        const secondPath = join(second, "sessions", "rollout-second.jsonl");
+        write(rollout(first), original);
+        write(secondPath, original.replaceAll("sess-codex-1", "sess-codex-2"));
+        write(
+          join(first, "session_index.jsonl"),
+          indexLine("sess-codex-1", "First") + indexLine("sess-codex-2", "Stale second"),
+        );
+        write(
+          join(second, "session_index.jsonl"),
+          indexLine("sess-codex-1", "Stale first") + indexLine("sess-codex-2", "Second"),
+        );
+        sync(db, { ...roots, codexDir: first, sourcePaths: [rollout(first), secondPath] });
+        expect(db.query("SELECT title FROM session ORDER BY source_session_id").all()).toEqual([
+          { title: "First" },
+          { title: "Second" },
         ]);
       });
     });

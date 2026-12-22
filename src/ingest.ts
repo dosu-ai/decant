@@ -734,7 +734,10 @@ export function sync(
     ? discoverConfiguredCandidatePaths(config, candidatePaths)
     : discover(config);
   const namedPaths = new Set(candidatePaths);
-  const titles = codexTitles(config.codexDir, files);
+  for (const sessionId of storeCodexPathsAsAbsolute(db, files)) {
+    options?.onSessionChanged?.(sessionId);
+  }
+  const titles = new CodexTitles(config.codexDir);
   const mcpServers = new OpenCodeMcpServerNames({
     globalDir: config.opencodeConfigDir,
     globalFile: config.opencodeConfigPath,
@@ -949,7 +952,7 @@ export function sync(
                   ingestRevision: prior.ingest_revision,
                   expectedRevision: INGEST_PIPELINE_REVISION,
                   sidecarMeta,
-                  codexTitles: titles,
+                  codexTitles: titles.for(file),
                   readStartedAt,
                 });
                 if (inc.kind === "conflict") {
@@ -989,7 +992,7 @@ export function sync(
                   stem: fallbackSessionId(file),
                   archived: file.archived,
                   sidecarMeta,
-                  codexTitles: titles,
+                  codexTitles: titles.for(file),
                 });
                 if (fullRes.kind === "oversized") {
                   report.failed += 1;
@@ -1110,7 +1113,7 @@ export function sync(
                 parentSessionId: layout?.parentSessionId ?? null,
               });
             } else {
-              parsed = parseCodexSession(fallbackId, textContent, titles);
+              parsed = parseCodexSession(fallbackId, textContent, titles.for(file));
             }
             parsed.session.isArchived = file.archived;
             totalLineCount = lineCount(textContent);
@@ -2935,6 +2938,48 @@ function releasePlaceholderSession(
   if (path !== file.path && ownsPath) {
     deleteSourceRecords(db, path);
   }
+}
+
+function storeCodexPathsAsAbsolute(db: Database, files: readonly SourceFile[]): number[] {
+  const found = new Set(
+    files.filter((file) => file.tool === "codex" && isAbsolute(file.path)).map((file) => file.path),
+  );
+  if (found.size === 0) {
+    return [];
+  }
+  const relative = queryRows<{ path: string }>(
+    db,
+    `SELECT path FROM ingest_source
+      WHERE tool = 'codex' AND path NOT LIKE '/%'
+      ORDER BY session_id IS NULL, path`,
+  ).filter(({ path }) => !isAbsolute(path) && found.has(resolve(path)));
+  if (relative.length === 0) {
+    return [];
+  }
+  return withImmediateTransaction(db, () => {
+    db.exec("PRAGMA defer_foreign_keys = ON");
+    return relative.flatMap(({ path }) => {
+      const absolute = resolve(path);
+      if (queryRow(db, "SELECT 1 FROM ingest_source WHERE path = ?1", [absolute]) != null) {
+        return [];
+      }
+      for (const [table, column] of [
+        ["ingest_source", "path"],
+        ["ingest_checkpoint", "path"],
+        ["ingest_issue", "source_path"],
+      ]) {
+        runStatement(db, `UPDATE ${table} SET ${column} = ?2 WHERE ${column} = ?1`, [
+          path,
+          absolute,
+        ]);
+      }
+      return queryRows<{ id: number }>(
+        db,
+        "UPDATE session SET source_path = ?2 WHERE tool = 'codex' AND source_path = ?1 RETURNING id",
+        [path, absolute],
+      ).map((row) => row.id);
+    });
+  });
 }
 
 // Codex moves a rollout between sessions/ and archived_sessions/ under one name.
@@ -4808,25 +4853,35 @@ function walk(root: string): string[] {
   return out;
 }
 
-function codexTitles(codexDir: string, files: readonly SourceFile[]): Map<string, string> {
-  const titles = new Map<string, string>();
-  const rollouts = files.filter((file) => file.tool === "codex");
-  if (rollouts.length === 0) {
+class CodexTitles {
+  private readonly byHome = new Map<string, ReadonlyMap<string, string>>();
+
+  constructor(private readonly configuredHome: string) {}
+
+  for(file: SourceFile): ReadonlyMap<string, string> {
+    const home = file.tool === "codex" ? codexFolder(file.path)?.home : null;
+    return this.inHome(home ?? this.configuredHome);
+  }
+
+  private inHome(home: string): ReadonlyMap<string, string> {
+    let titles = this.byHome.get(home);
+    if (titles == null) {
+      const own = readCodexTitles(home);
+      titles =
+        home === this.configuredHome ? own : new Map([...this.inHome(this.configuredHome), ...own]);
+      this.byHome.set(home, titles);
+    }
     return titles;
   }
-  const homes = rollouts.flatMap((file) => codexFolder(file.path)?.home ?? []);
-  for (const home of new Set([codexDir, ...homes])) {
-    addCodexTitles(join(home, "session_index.jsonl"), titles);
-  }
-  return titles;
 }
 
-function addCodexTitles(path: string, titles: Map<string, string>): void {
+function readCodexTitles(home: string): Map<string, string> {
+  const titles = new Map<string, string>();
   let content: string;
   try {
-    content = readFileSync(path, "utf8");
+    content = readFileSync(join(home, "session_index.jsonl"), "utf8");
   } catch {
-    return;
+    return titles;
   }
   for (const line of content.split(/\n/)) {
     if (line.trim() === "") {
@@ -4841,6 +4896,7 @@ function addCodexTitles(path: string, titles: Map<string, string>): void {
       }
     } catch {}
   }
+  return titles;
 }
 
 const INGEST_GC_THRESHOLD_BYTES = 16 * 1024 * 1024;

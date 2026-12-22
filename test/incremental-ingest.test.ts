@@ -5845,6 +5845,49 @@ describe("bounded full-parse memory and per-row diff writes", () => {
     }
   });
 
+  test("a file rewritten to its archived size during an append is read again, not skipped", () => {
+    const { dir, dbPath, config } = freshCase();
+    const file = join(config.claudeDir, "proj", "c-race.jsonl");
+    const second = 1_800_000_000;
+    writeFileSync(file, racePrompt(1));
+    utimesSync(file, second, second + 0.1);
+
+    const db = openDb(dbPath);
+    const freshDb = openDb(join(dir, "fresh.db"));
+    try {
+      expect(sync(db, config).ingested).toBe(1);
+      const archivedSize = Buffer.byteLength(racePrompt(1));
+      appendFileSync(file, racePrompt(2));
+      utimesSync(file, second, second + 0.2);
+
+      const readSync = fs.readSync;
+      let rewritten = false;
+      const readSpy = spyOn(fs, "readSync").mockImplementation(((
+        ...args: Parameters<typeof readSync>
+      ) => {
+        if (!rewritten && positionOf(args) === archivedSize) {
+          rewritten = true;
+          writeFileSync(file, racePrompt(9));
+          utimesSync(file, second, second + 0.3);
+        }
+        return readSync(...args);
+      }) as typeof readSync);
+      try {
+        expect(sync(db, config).ingested).toBe(1);
+      } finally {
+        readSpy.mockRestore();
+      }
+      expect(rewritten).toBe(true);
+
+      expect(sync(freshDb, config).ingested).toBe(1);
+      assertDatabaseIntegrity(db);
+      expect(captureCanonicalSnapshot(db)).toEqual(captureCanonicalSnapshot(freshDb));
+    } finally {
+      closeDb(db);
+      closeDb(freshDb);
+    }
+  });
+
   test("in-place diff write streams message, block, and tool_call payloads per row instead of loading whole sessions", () => {
     const { dir, dbPath, config } = freshCase();
     const file = join(config.claudeDir, "proj", "c-per-row-diff.jsonl");

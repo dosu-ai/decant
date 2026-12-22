@@ -2967,7 +2967,7 @@ export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAtt
   const deltaLen = stats.size - readStart;
   const deltaBuf = deltaLen > 0 ? readSlice(fd, readStart, deltaLen) : Buffer.alloc(0);
   if (deltaBuf.length < deltaLen) {
-    return { kind: "conflict" };
+    return { kind: "conflict", liveChanged: true };
   }
   const scanned = scanLinesFromBuffer(deltaBuf, readStart, loaded.parsedLineCount + 1);
 

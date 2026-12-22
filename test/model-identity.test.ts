@@ -23,11 +23,27 @@ describe("canonicalModelId", () => {
       "openai/gpt-5.6-sol-fast",
       "openai/gpt-5.6-sol-pro",
       "us.openai.gpt-5.6-sol",
+      "openai-gpt-5.6-sol",
+      "gpt-5-6-sol",
+      "databricks-gpt-5-6-sol",
+      "duo-chat-gpt-5-6-sol",
+      "gpt-5.6-sol@apac",
+      "azure/gpt-5.6-sol@eastus2",
+      "azure/gpt-5.6-sol@swedencentral",
+      "openai/gpt-5.6-sol:flex",
+      "gpt-5.6-sol[context=400k,reasoning=high,fast=false]",
+      "gpt-5.6-sol[]",
       "arn:aws:bedrock:us-east-1:1:inference-profile/us.openai.gpt-5.6-sol",
     ],
-    "gpt-5.2-chat-latest": ["openai/gpt-5.2-chat"],
+    "gpt-5.2-chat-latest": ["openai/gpt-5.2-chat", "openai/gpt-5.2-instant"],
     "gpt-5.1": ["openai/gpt-5.1-thinking", "openai/gpt-5.1-thinking-fast"],
     "gpt-5.5": ["gpt-5.5-2026-04-23", "openrouter/openai/gpt-5.5-2026-04-23-high"],
+    "gpt-4o-2024-05-13": ["OpenAI: GPT-4o (2024-05-13)", "gpt-4o-2024-05-13"],
+    "amazon.nova-pro-v1:0": [
+      "us.amazon.nova-pro-v1:0",
+      "eu.amazon.nova-pro-v1:0",
+      "bedrock/us.amazon.nova-pro-v1:0",
+    ],
     "gpt-4-32k": ["gpt-4-32k-0613"],
     "claude-opus-5-6": [
       "claude-opus-5-6",
@@ -51,6 +67,18 @@ describe("canonicalModelId", () => {
       "anthropic/claude-opus-5.6-fast",
       "claude-opus-5-6-thinking-high-fast",
     ],
+    "claude-opus-4-6": [
+      "anthropic-claude-opus-4.6",
+      "anthropic--claude-4.6-opus",
+      "claude-opus4-6",
+      "claude-opus-4-6-think",
+      "anthropic/claude-opus-4.6:thinking:low",
+      "infer/claude-opus-4-6:low-cost",
+      "claude-opus-4-6[thinking=true,context=200k,effort=high,fast=false]",
+    ],
+    "gemini-3.5-flash": ["gemini-3.5-flash-thinking", "databricks-gemini-3-5-flash"],
+    "gemini-3-flash": ["google/gemini-3-flash-preview-thinking"],
+    "glm-5.3": ["us.zai.glm-5.3", "zai-glm-5-3", "fw-glm-5.3"],
     "claude-opus-4": ["claude-opus-4-20250514", "claude-opus-4-0", "claude-4-opus"],
     "claude-haiku-3-5": [
       "Claude 3.5 Haiku",
@@ -129,6 +157,10 @@ describe("canonicalModelId", () => {
       "claude-mythos-5-2",
       "gemini-2.5-pro",
       "gemini-2.5-pro-preview",
+      "gemini-2.0-flash",
+      "gemini-3.8-live-extended",
+      "gemini-3.8-live-extended-thinking",
+      "gemini-2.0-flash-thinking-exp-01-21",
       "gemini-3.5-flash",
       "gemini-3.5-flash-lite",
       "glm-5.3",
@@ -148,6 +180,9 @@ describe("canonicalModelId", () => {
     for (const model of [
       "gpt-5.6-sol:q4_K_M",
       "claude-opus-5-6:q4_K_M",
+      "gpt-5.6-sol@q4_k_m",
+      "gpt-5.6-sol@q8",
+      "GLM-5.3-Flash:peft:262144",
       "qwen3.8:27b",
       "ollama/glm-5.4",
       "openai:ollama/gpt-5.6-sol",
@@ -157,6 +192,8 @@ describe("canonicalModelId", () => {
       "opencode/ollama/qwen3.5-27b",
       "lmstudio/qwen3.8-27b",
       "hf.co/example/GLM-5.4-GGUF:Q4_K_M",
+      "hf.co/kjarni-ai/Qwen3.5-27B",
+      "ollama/hf.co/kjarni-ai/Qwen3.5-27B",
     ]) {
       expect(canonicalModelId(model)).toBe(model);
     }
@@ -165,6 +202,8 @@ describe("canonicalModelId", () => {
   test("keeps the recorded form of an ID it cannot identify", () => {
     for (const model of [
       "openrouter/auto",
+      "~google/gemini-helium-latest",
+      "~anthropic/claude-opus-latest",
       "someone/Custom-Model-7B",
       "example-model",
       "<synthetic>",
@@ -185,6 +224,7 @@ describe("canonicalModelId", () => {
       ["gemini-2.5-flash-preview-05-20", "gemini-2.5-flash"],
       ["gemini-2.5-flash-preview-09-2025", "gemini-2.5-flash"],
       ["glm-5.4-20261101", "glm-5.4"],
+      ["hy3-202608", "hy3"],
     ] as const) {
       expect(canonicalModelId(dated), dated).toBe(model);
     }
@@ -202,6 +242,7 @@ describe("canonicalModelId", () => {
       "gemini-2.5-flash-preview-13-2025",
       "glm-5.4-99999999",
       "glm-5.4-261301",
+      "glm-5.4-202613",
       "glm-5.4-1234567",
     ]) {
       expect(isPriceable(undated), undated).toBe(false);
@@ -216,6 +257,9 @@ describe("isFastModeId", () => {
     expect(isFastModeId("claude-opus-5-6-fast@eu")).toBe(true);
     expect(isFastModeId("Claude Opus 5.6 Fast")).toBe(true);
     expect(isFastModeId("claude-opus-5-6-fast-batch")).toBe(true);
+    expect(isFastModeId("anthropic-claude-opus-4.8-fast")).toBe(true);
+    expect(isFastModeId("claude-opus-4-8[thinking=true,fast=true]")).toBe(true);
+    expect(isFastModeId("claude-opus-4-8[thinking=true,fast=false]")).toBe(false);
     expect(isFastModeId("claude-opus-5-5@eu")).toBe(false);
   });
 });

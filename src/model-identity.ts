@@ -1,22 +1,35 @@
 import { compareCodePoints } from "./order.ts";
 
-const CONTEXT_MARKER = /\[\d+[km]\]$/i;
-// OpenRouter's routing variants, and Ollama's tag for its hosted service. Any
-// other `:tag` names a local Ollama or LM Studio build.
-const HOSTED_ROUTE = /:(?:batch|free|nitro|floor|online|extended|beta|tee|thinking|exacto|cloud)$/i;
+// Claude Code's `[1m]`, and Cursor's `[thinking=true,context=200k,fast=false]`.
+const SETTINGS = /\[(?:\d+[km]|[^\]=]+=[^\]]*)?\]$/i;
+const FAST_SETTING = /\[(?:[^\]]*,)?fast=true[,\]]/i;
+// Routing variants that OpenRouter, Requesty, and Infer publish, NanoGPT's
+// thinking levels, and Ollama's tag for its hosted service. Any other `:tag`
+// names a local Ollama or LM Studio build.
+const HOSTED_ROUTE =
+  /:(?:batch|flex|priority|free|nitro|floor|online|extended|beta|tee|exacto|cloud|low-cost|official|thinking(?::(?:low|medium|high|max))?)$/i;
 const OLLAMA_CLOUD = /:cloud(?:\[\d+[km]\])?$/;
+// Ollama pulls local builds from Hugging Face under `hf.co/`.
 const LOCAL_RUNTIME =
-  /(?:^|[/:])(?:ollama|ollama_chat|lmstudio|lm-studio|lm_studio|llamafile|llama\.cpp|llama-cpp|llamacpp|localai|mlx|sglang|vllm|hosted_vllm)\//;
-// Requesty's region suffix, such as `claude-haiku-5-5@eu`.
-const REGION = /@(?:eu|us|global|[a-z]+-[a-z]+-?\d+)$/;
+  /(?:^|[/:])(?:ollama|ollama_chat|lmstudio|lm-studio|lm_studio|llamafile|llama\.cpp|llama-cpp|llamacpp|localai|mlx|sglang|vllm|hosted_vllm|hf\.co|huggingface\.co)\//;
+// OpenRouter's `~author/family-latest` serves a different model over time.
+const MOVING_ALIAS = /(?:^|\/)~/;
+// Requesty's region suffix, such as `claude-haiku-5-5@eu` or `gpt-5.6-sol@eastus2`.
+// LM Studio writes a local build's quantization in the same place.
+const REGION =
+  /@(?:eu|us|global|apac|[a-z]+(?:-[a-z]+)+-?\d+|[a-z]*(?:east|west|north|south|central)[a-z]*\d?)$/;
 const NAME_SPACE = /\s+/g;
+const PARENTHESES = /[()]/g;
 // Vercel AI Gateway publishes Batch and fast-mode requests under these suffixes.
 const BATCH = /-batch$/;
 const FAST = /-fast$/;
 const PROVIDER_SCHEME =
   /^(?:openai|anthropic|google(?:-(?:genai|gla|vertex))?|bedrock|openrouter):/;
 const ROUTE_NAME_PREFIX =
-  /^(?:antigravity-|databricks-|system\.ai\.|(?:[a-z-]+\.)?(?:anthropic|openai)\.)+/;
+  /^(?:antigravity-|databricks-|duo-chat-|fw-|system\.ai\.|(?:[a-z-]+\.)?(?:anthropic|openai|xai|zai|moonshotai)\.|(?:anthropic|openai|zai-org|z-?ai)--?)+/;
+// Databricks and others write GPT-5.6 as `gpt-5-6`.
+const DASHED_VERSION =
+  /^((?:gpt-|gemini-|glm-|grok-|step-|kimi-k|minimax-m|mimo-v|deepseek-v)\d)-(\d)(?=-|$)/;
 
 const ROUTE_SEGMENTS: ReadonlySet<string> = new Set([
   "amazon",
@@ -64,6 +77,9 @@ export function canonicalModelId(recorded: string): string {
   if (LOCAL_RUNTIME.test(lower) && !OLLAMA_CLOUD.test(id.toLowerCase())) {
     return id;
   }
+  if (MOVING_ALIAS.test(lower)) {
+    return withoutRoute(unrouted);
+  }
   const name = unroutedName(lower);
   if (namesImpossibleDate(name)) {
     return id;
@@ -72,14 +88,14 @@ export function canonicalModelId(recorded: string): string {
   if (claude != null) {
     return claude;
   }
-  if (name.includes(":")) {
+  if (name.includes(":") && !BEDROCK_VERSION.test(name)) {
     return id;
   }
   return openAiModelId(name) ?? geminiModelId(name) ?? labModelId(name) ?? withoutRoute(unrouted);
 }
 
 function withoutSettings(id: string): string {
-  return id.replace(CONTEXT_MARKER, "").replace(HOSTED_ROUTE, "").replace(CONTEXT_MARKER, "");
+  return id.replace(SETTINGS, "").replace(HOSTED_ROUTE, "").replace(SETTINGS, "");
 }
 
 function unroutedName(lower: string): string {
@@ -89,15 +105,21 @@ function unroutedName(lower: string): string {
     .replace(PROVIDER_SCHEME, "")
     .trim()
     .replace(NAME_SPACE, "-")
+    .replace(PARENTHESES, "")
     .replace(ROUTE_NAME_PREFIX, "")
+    .replace(DASHED_VERSION, "$1.$2")
     .replace(BATCH, "");
 }
 
 const SNAPSHOT_DATE = /[-@](?:(\d{4})-(\d{2})-(\d{2})|(\d{4}|\d{2})(\d{2})(\d{2}))(?=$|[-@])/;
+const YEAR_MONTH = /[-@]20[2-9]\d(?:0[1-9]|1[0-2])(?=$|[-@])/;
 const GEMINI_MONTH_DAY = /^gemini-.*-(\d{2})-(\d{2})(?=$|-)/;
 const LEAP_YEAR = 2024;
 
 function namesImpossibleDate(name: string): boolean {
+  if (YEAR_MONTH.test(name)) {
+    return false;
+  }
   const date = SNAPSHOT_DATE.exec(name);
   if (date != null) {
     const [year, month, day] = date.slice(1).filter((part) => part != null);
@@ -114,7 +136,10 @@ function isCalendarDate(year: number, month: number, day: number): boolean {
 
 /** Whether the ID itself asks for fast mode, as `claude-opus-5.5-fast` does. */
 export function isFastModeId(recorded: string): boolean {
-  return FAST.test(unroutedName(withoutSettings(recorded.trim()).toLowerCase()));
+  return (
+    FAST_SETTING.test(recorded) ||
+    FAST.test(unroutedName(withoutSettings(recorded.trim()).toLowerCase()))
+  );
 }
 
 /** The recorded ID of the model on the most records. Spellings of one model
@@ -152,8 +177,8 @@ export function isRecordedModel(model: string | null): model is string {
 const CLAUDE_TIER = "(opus|sonnet|haiku|fable|mythos)";
 const CLAUDE_VERSION = "(\\d+)(?:[-.](\\d{1,2}))?";
 const CLAUDE_RELEASE =
-  "(?:[-@](?:\\d{8}|latest|default))?(?:-v\\d+(?::\\d+k?)*)?(?:-1m)?(?:-(?:low|medium|high|xhigh|max|thinking)){0,2}(?:-fast)?";
-const CLAUDE_TIER_FIRST = new RegExp(`^claude-${CLAUDE_TIER}-${CLAUDE_VERSION}${CLAUDE_RELEASE}$`);
+  "(?:[-@](?:\\d{8}|latest|default))?(?:-v\\d+(?::\\d+k?)*)?(?:-1m)?(?:-(?:low|medium|high|xhigh|max|thinking|think)){0,2}(?:-fast)?";
+const CLAUDE_TIER_FIRST = new RegExp(`^claude-${CLAUDE_TIER}-?${CLAUDE_VERSION}${CLAUDE_RELEASE}$`);
 const CLAUDE_VERSION_FIRST = new RegExp(
   `^claude-${CLAUDE_VERSION}-${CLAUDE_TIER}${CLAUDE_RELEASE}$`,
 );
@@ -182,7 +207,7 @@ function claudeId(
 }
 
 const OPENAI_FAMILY = /^(?:gpt-|o\d(?:$|-)|codex-|(?:davinci|babbage)-002$)/;
-const OPENAI_REASONING_LEVEL = /^((?:gpt-[5-9]|o\d).*)-(?:minimal|low|medium|high|xhigh)$/;
+const OPENAI_REASONING_LEVEL = /^((?:gpt-[5-9]|o\d).*)-(?:minimal|low|medium|high|xhigh|thinking)$/;
 // OpenAI publishes no dated GPT-6 snapshots.
 const OPENAI_SNAPSHOT = /^((?:gpt-[345]|o\d).*)-20\d{2}-\d{2}-\d{2}$/;
 const OPENAI_SHORT_SNAPSHOT = /^(?:(gpt-4-32k)-(?:0314|0613)|(gpt-3\.5-turbo-instruct)-0914)$/;
@@ -201,7 +226,9 @@ const OPENAI_ALIASES: ReadonlyMap<string, string> = new Map([
   ["gpt-5.2-chat", "gpt-5.2-chat-latest"],
   ["gpt-5.1-chat", "gpt-5.1-chat-latest"],
   ["gpt-5-chat", "gpt-5-chat-latest"],
-  ["gpt-5.1-thinking", "gpt-5.1"],
+  ["gpt-5.3-instant", "gpt-5.3-chat-latest"],
+  ["gpt-5.2-instant", "gpt-5.2-chat-latest"],
+  ["gpt-5.1-instant", "gpt-5.1-chat-latest"],
 ]);
 
 function openAiModelId(name: string): string | null {
@@ -220,6 +247,8 @@ function openAiModelId(name: string): string | null {
 }
 
 const GEMINI_FAMILY = /^gemini-(?:\d|helium)/;
+// `gemini-2.0-flash-thinking-exp` was a model of its own.
+const GEMINI_THINKING = /^(gemini-(?:2\.5|[3-9]).*)(?<!-extended)-(?:thinking|nothink)$/;
 const GEMINI_RELEASE =
   /-(?:latest|minimal|low|medium|high|xhigh|preview|exp|preview-customtools|(?:(?:preview|exp)-)?(?:\d{3}|\d{8}|\d{2}-\d{2}|(?:0[1-9]|1[0-2])-20\d{2}|\d{4}-\d{2}-\d{2}))$/;
 
@@ -227,7 +256,7 @@ function geminiModelId(name: string): string | null {
   if (!GEMINI_FAMILY.test(name)) {
     return null;
   }
-  let model = name;
+  let model = name.replace(GEMINI_THINKING, "$1");
   while (GEMINI_RELEASE.test(model)) {
     model = model.replace(GEMINI_RELEASE, "");
   }
@@ -262,14 +291,18 @@ function labModelId(name: string): string | null {
 // `openrouter/auto` and similar two-part IDs name OpenRouter's own routers.
 const OPENROUTER_ROUTER = /^openrouter\/[^/]+$/i;
 
+// Bedrock's cross-region inference profiles, such as `us.amazon.nova-pro-v1:0`.
+const BEDROCK_PROFILE = /^(?:us|us-gov|eu|apac|ap|global|au|ca|in|jp|sa|me)\.(?=[a-z0-9]+\.)/i;
+const BEDROCK_VERSION = /-v?\d+:\d+$/;
+
 function withoutRoute(id: string): string {
   let rest = PROVIDER_SCHEME.test(id.toLowerCase()) ? id.replace(":", "/") : id;
   while (!OPENROUTER_ROUTER.test(rest)) {
     const slash = rest.indexOf("/");
     if (slash < 0 || !ROUTE_SEGMENTS.has(rest.slice(0, slash).toLowerCase())) {
-      return rest;
+      return rest.replace(BEDROCK_PROFILE, "");
     }
     rest = rest.slice(slash + 1);
   }
-  return rest;
+  return rest.replace(BEDROCK_PROFILE, "");
 }

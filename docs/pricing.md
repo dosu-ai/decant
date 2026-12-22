@@ -385,15 +385,21 @@ ID name a route or a setting, not a model:
 
 - Spaces and capital letters, so `Claude Opus 5.6` is `claude-opus-5-6`.
 - Path prefixes such as `openrouter/`, `openai/`, `azure/`, and `z-ai/`, and
-  the Amazon Bedrock, Databricks, and Google Vertex AI forms of an ID.
+  the Amazon Bedrock, Databricks, Google Vertex AI, and GitLab Duo forms of an
+  ID. A provider's name joined with a dash counts too, as in
+  `anthropic-claude-opus-4.8` or `anthropic--claude-4.6-opus`.
+- A dash in place of the version's dot, so `gpt-5-6-sol` is `gpt-5.6-sol`.
 - Hosted routing suffixes, such as OpenRouter's `:nitro`, `:free`, and `:batch`,
-  Ollama's `:cloud`, and a region such as `@eu`.
+  Requesty's `:flex`, Infer's `:low-cost`, Ollama's `:cloud`, and a region such
+  as `@eu` or `@eastus2`.
 - Vercel AI Gateway's `-batch`, and `-fast` on an OpenAI or Claude ID. A `-fast`
   Claude ID bills at the fast-mode rate where the model has one. Decant applies
-  no Batch or OpenAI Fast rates, so the others use the standard rate.
-- Claude Code's `[1m]` context marker.
+  no Batch, Flex, Priority, or OpenAI Fast rates, and no gateway discounts or
+  markups, so the others use the standard rate.
+- Claude Code's `[1m]` context marker, and Cursor's settings in brackets, such
+  as `[thinking=true,context=200k,fast=false]`. `fast=true` counts as fast mode.
 - A reasoning level on a GPT-5 or later, o-series, Gemini, or Claude ID, such as
-  `gpt-5.4-high`, and OpenRouter's `-pro` on a GPT-5.6 ID, which turns on that
+  `gpt-5.4-high`, or `-thinking` in its place, and OpenRouter's `-pro` on a GPT-5.6 ID, which turns on that
   model's pro mode.
 - A dated snapshot, such as `gpt-5.4-2026-03-05`. A date that is not on the
   calendar names no snapshot, so the ID stays unpriced. OpenAI publishes no dated
@@ -412,7 +418,8 @@ unpriced until its rate is added.
 
 A tag that is not a hosted route, such as `:q4_K_M` or `:27b`, names a local
 Ollama or LM Studio build with no API spend. So does a local runtime prefix such
-as `ollama/` or `hosted_vllm/`. Local builds stay unpriced and never count as
+as `ollama/` or `hosted_vllm/`, or the `hf.co/` that Ollama puts on a build from
+Hugging Face. Local builds stay unpriced and never count as
 the hosted model.
 
 ## Request tiers

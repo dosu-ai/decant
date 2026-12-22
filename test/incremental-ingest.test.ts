@@ -3475,6 +3475,28 @@ describe("Claude session model across an upgrade and an append", () => {
     });
   }
 
+  test("an upgrade corrects a stored window whose model keeps its name", () => {
+    const { dbPath, config } = freshCase();
+    const file = join(config.claudeDir, "proj", "c-model.jsonl");
+    writeFileSync(file, request(1, "claude-4.6-opus-high-thinking").replace("1000000", "50000"));
+    const db = openDb(dbPath);
+    const window = () =>
+      db
+        .query("SELECT context_window_tokens AS size, peak_context_tokens AS peak FROM session")
+        .get();
+    try {
+      sync(db, config);
+      expect(window()).toEqual({ size: 1_000_000, peak: 50_000 });
+      rmSync(file);
+      db.exec("UPDATE session SET context_window_tokens = 200000");
+      db.exec("UPDATE session_model_usage SET format_version = 4");
+      sync(db, config);
+      expect(window()).toEqual({ size: 1_000_000, peak: 50_000 });
+    } finally {
+      closeDb(db);
+    }
+  });
+
   test("an upgrade refreshes recommendations even when no cost changes", () => {
     const { dbPath, config } = freshCase();
     const file = join(config.claudeDir, "proj", "c-model.jsonl");

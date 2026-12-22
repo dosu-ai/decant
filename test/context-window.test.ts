@@ -240,6 +240,9 @@ describe("contextWindowForSession", () => {
       "anthropic.claude-haiku-5-5-v1:0",
       "claude-opus-5-5@20260922",
       "claude-sonnet-5-5[1m]",
+      "sonnet[1m]",
+      "claude-sonnet-4-5[1m]",
+      "claude-sonnet-4-5[thinking=true,context=1m,effort=high]",
       "claude-fable-5",
       "claude-mythos-5",
       "claude-mythos-preview",
@@ -252,6 +255,8 @@ describe("contextWindowForSession", () => {
       "claude-haiku-4-5-20251001",
       "claude-opus-4-5",
       "claude-opus-4-60",
+      "claude-sonnet-4-5[thinking=true,context=200k]",
+      "sonnet",
       null,
     ]) {
       expect(inferClaudeContextWindowTokens(model, 50_000)).toBe(200_000);

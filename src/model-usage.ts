@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { invalidateStaleClaudeWindow } from "./context-window.ts";
 import {
   type CostParts,
   defaultPricing,
@@ -20,7 +21,7 @@ import { queryRow, queryRows, runStatement } from "./sqlite-statements.ts";
 // Bump when a rate is removed or when requestPriceTier assigns a different tier
 // to a recorded request. Repricing reuses the stored rows, tier included, and
 // incremental checkpoints written under another version are discarded.
-export const MODEL_USAGE_FORMAT_VERSION = 8;
+export const MODEL_USAGE_FORMAT_VERSION = 9;
 
 export interface ModelUsageRow {
   model: string;
@@ -211,11 +212,10 @@ function relabelClaudeSession(db: Database, sessionId: number): void {
   );
   const model = mostUsedModel(counts.map((row) => [row.model, row.records]));
   if (model != null) {
-    runStatement(
-      db,
-      "UPDATE session SET model = ?2, peak_context_tokens = NULL WHERE id = ?1 AND model IS NOT ?2",
-      [sessionId, model],
-    );
+    runStatement(db, "UPDATE session SET model = ?2 WHERE id = ?1 AND model IS NOT ?2", [
+      sessionId,
+      model,
+    ]);
   }
 }
 
@@ -246,6 +246,7 @@ export function materializeMissingModelUsage(
     }
     for (const id of ids) {
       relabelClaudeSession(db, id);
+      invalidateStaleClaudeWindow(db, id);
       materializeModelUsage(db, id);
     }
     return ids.length;

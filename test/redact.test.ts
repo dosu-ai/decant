@@ -11,6 +11,7 @@ import { redactJson, redactSecrets } from "../src/redact.ts";
 import { parseClaudeSession } from "../src/sources/claude.ts";
 import { parseCursorSession, readCursorSource } from "../src/sources/cursor.ts";
 import { parseSourceJson } from "../src/sources/shared.ts";
+import { resolveWorktreeRoots } from "../src/worktree.ts";
 import { writeCursorStore } from "./cursor-fixture.ts";
 import { buildOpenCodeDb } from "./opencode-fixture.ts";
 
@@ -232,6 +233,15 @@ describe("redacting parsed records", () => {
     expect(session.session.messages).toHaveLength(1);
     expect(session.session.messages[0]?.role).toBe("other");
     expect(session.issues[0]?.code).toBe("unknown_record_type");
+  });
+
+  test("a complete key block larger than 16 KB is still redacted in linear time", () => {
+    const bigBody = `${BODY}\n`.repeat(600);
+    expect(bigBody.length).toBeGreaterThan(24_000);
+    const bigKey = `${PEM_BEGIN}\n${bigBody}${PEM_END}`;
+    const started = performance.now();
+    expect(redactSecrets(`before ${bigKey} after`)).toBe("before [REDACTED:private_key] after");
+    expect(performance.now() - started).toBeLessThan(1000);
   });
 
   test("a long run of key prefixes is scanned in linear time", () => {
@@ -1314,6 +1324,121 @@ describe("secrets at ingest", () => {
         .get(childId);
       expect(childRow).toEqual({ is_subagent: 1, spawn_tool_use_id: "call-spawn-1" });
       expect(archivedText(dbPath)).not.toContain(GITHUB);
+    } finally {
+      closeDb(db);
+    }
+  });
+
+  test("resumed Pi sessions inherit provider and merge duplicate redacted routes like full ingest", () => {
+    const { dir, dbPath, config } = freshCase("pi-resume-routes");
+    const piDir = join(dir, "pi");
+    mkdirSync(join(piDir, "proj"), { recursive: true });
+    const piLog = join(piDir, "proj", "2026-11-01T10-00-00-000Z_pi-r.jsonl");
+    const model = `pi-${GITHUB}`;
+    const provider = `prov-${GITHUB}`;
+    writeFileSync(
+      piLog,
+      [
+        {
+          type: "session",
+          id: "pi-r",
+          timestamp: "2026-11-01T10:00:00.000Z",
+          cwd: "/home/dev/app",
+        },
+        {
+          type: "model_change",
+          id: "mc1",
+          timestamp: "2026-11-01T10:00:00.500Z",
+          modelId: model,
+          provider,
+        },
+        {
+          type: "message",
+          id: "a1",
+          timestamp: "2026-11-01T10:00:01.000Z",
+          message: {
+            role: "assistant",
+            model,
+            usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0 },
+            content: [{ type: "text", text: "first" }],
+          },
+        },
+      ]
+        .map((r) => `${JSON.stringify(r)}\n`)
+        .join(""),
+    );
+
+    const db = openDb(dbPath);
+    try {
+      expect(sync(db, { ...config, piDir }).ingested).toBe(1);
+      appendFileSync(
+        piLog,
+        `${JSON.stringify({
+          type: "message",
+          id: "a2",
+          timestamp: "2026-11-01T10:00:02.000Z",
+          message: {
+            role: "assistant",
+            model,
+            usage: { input: 20, output: 7, cacheRead: 0, cacheWrite: 0 },
+            content: [{ type: "text", text: "second" }],
+          },
+        })}\n`,
+      );
+      expect(sync(db, { ...config, piDir }).ingested).toBe(1);
+      const row = db
+        .query<{ raw_meta: string | null }, []>("SELECT raw_meta FROM session WHERE tool = 'pi'")
+        .get();
+      const meta = JSON.parse(row?.raw_meta ?? "{}") as {
+        model_routes?: {
+          model: string;
+          provider: string | null;
+          usage: { input: number; output: number };
+        }[];
+      };
+      expect(meta.model_routes).toHaveLength(1);
+      expect(meta.model_routes?.[0]?.model).toBe("pi-[REDACTED:github_token]");
+      expect(meta.model_routes?.[0]?.provider).toBe("prov-[REDACTED:github_token]");
+      expect(meta.model_routes?.[0]?.usage.input).toBe(30);
+      expect(meta.model_routes?.[0]?.usage.output).toBe(12);
+      expect(archivedText(dbPath)).not.toContain(GITHUB);
+    } finally {
+      closeDb(db);
+    }
+  });
+
+  test("resolveWorktreeRoots redacts root_path and worktree_label including legacy git-sourced rows", () => {
+    const { dir, dbPath } = freshCase("worktree-redact");
+    const db = openDb(dbPath);
+    try {
+      const repoDir = join(dir, `repo-${GITHUB}`);
+      const wtDir = join(dir, "wt-clean");
+      const gitCommon = join(repoDir, ".git");
+      const wtGitDir = join(gitCommon, "worktrees", `wt-${GITHUB}`);
+      mkdirSync(wtGitDir, { recursive: true });
+      mkdirSync(wtDir, { recursive: true });
+      writeFileSync(join(wtGitDir, "commondir"), "../..\n");
+      writeFileSync(join(wtDir, ".git"), `gitdir: ${wtGitDir}\n`);
+
+      db.query(
+        `INSERT INTO project(path, name, first_seen_at, last_seen_at)
+         VALUES (?1, 'wt-clean', datetime('now'), datetime('now'))`,
+      ).run(wtDir);
+      db.query(
+        `INSERT INTO project(path, name, first_seen_at, last_seen_at, is_worktree, root_path, worktree_label, worktree_tool, root_source)
+         VALUES ('/home/dev/legacy-wt', 'legacy-wt', datetime('now'), datetime('now'), 1, ?1, ?2, 'git', 'git')`,
+      ).run(`/home/dev/repo-${GITHUB}`, `label-${GITHUB}`);
+
+      resolveWorktreeRoots(db);
+      const rows = db
+        .query<{ path: string; root_path: string | null; worktree_label: string | null }, []>(
+          "SELECT path, root_path, worktree_label FROM project ORDER BY path",
+        )
+        .all();
+      expect(rows.every((r) => !(r.root_path ?? "").includes(GITHUB))).toBe(true);
+      expect(rows.every((r) => !(r.worktree_label ?? "").includes(GITHUB))).toBe(true);
+      expect(rows.some((r) => r.root_path?.includes("[REDACTED:github_token]"))).toBe(true);
+      expect(rows.some((r) => r.worktree_label?.includes("[REDACTED:github_token]"))).toBe(true);
     } finally {
       closeDb(db);
     }

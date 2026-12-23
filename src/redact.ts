@@ -1,21 +1,70 @@
-import type {
-  Issue,
-  Json,
-  NormalizedInnerToolCall,
-  NormalizedMessage,
-  ParsedSession,
-  Tool,
+import {
+  emptyUsage,
+  type Issue,
+  type Json,
+  type NormalizedInnerToolCall,
+  type NormalizedMessage,
+  type ParsedSession,
+  type TokenUsage,
+  type Tool,
 } from "./model.ts";
+import type { RouteUsage } from "./model-provider.ts";
 import type { ClaudeStepperState } from "./sources/claude.ts";
 import type { CodexStepperState } from "./sources/codex.ts";
 import type { PiStepperState } from "./sources/pi.ts";
 import { nullRecord } from "./sources/shared.ts";
 
+const PEM_BEGIN_RE = /-----BEGIN (?:[A-Z]+ ){0,4}PRIVATE KEY-----/g;
+const PEM_END_RE = /-----END (?:[A-Z]+ ){0,4}PRIVATE KEY-----/y;
+
+function redactPemPrivateKeys(value: string): string {
+  if (!value.includes("-----BEGIN ")) {
+    return value;
+  }
+  let out = "";
+  let copiedTo = 0;
+  PEM_BEGIN_RE.lastIndex = 0;
+  while (true) {
+    const begin = PEM_BEGIN_RE.exec(value);
+    if (begin == null) {
+      break;
+    }
+    const start = begin.index;
+    let i = start + begin[0].length;
+    let matchedEnd = -1;
+    while (i < value.length) {
+      const ch = value[i];
+      if (ch === "\\") {
+        i += 2;
+        continue;
+      }
+      if (ch === '"') {
+        i += 1;
+        break;
+      }
+      if (ch === "-" && value.startsWith("-----", i)) {
+        PEM_END_RE.lastIndex = i;
+        const end = PEM_END_RE.exec(value);
+        if (end != null) {
+          matchedEnd = i + end[0].length;
+        }
+        break;
+      }
+      i += 1;
+    }
+    if (matchedEnd !== -1) {
+      out += value.slice(copiedTo, start);
+      out += "[REDACTED:private_key]";
+      copiedTo = matchedEnd;
+      PEM_BEGIN_RE.lastIndex = matchedEnd;
+    } else {
+      PEM_BEGIN_RE.lastIndex = i;
+    }
+  }
+  return copiedTo === 0 ? value : out + value.slice(copiedTo);
+}
+
 const SECRET_PATTERNS: readonly (readonly [kind: string, pattern: RegExp])[] = [
-  [
-    "private_key",
-    /-----BEGIN (?:[A-Z]+ ){0,4}PRIVATE KEY-----(?:[^"\\-]|\\[\s\S]|-(?!----)){0,16384}-----END (?:[A-Z]+ ){0,4}PRIVATE KEY-----/g,
-  ],
   ["github_token", /gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,}/g],
   ["anthropic_key", /sk-ant-[A-Za-z0-9_-]{32,}/g],
   ["openai_key", /sk-(?:[a-z]{1,16}-)?[A-Za-z0-9_-]{16,256}T3BlbkFJ[A-Za-z0-9_-]{16,}/g],
@@ -27,7 +76,7 @@ const SECRET_PATTERNS: readonly (readonly [kind: string, pattern: RegExp])[] = [
 ];
 
 export function redactSecrets(value: string): string {
-  let out = value;
+  let out = redactPemPrivateKeys(value);
   for (const [kind, pattern] of SECRET_PATTERNS) {
     out = out.replace(pattern, `[REDACTED:${kind}]`);
   }
@@ -468,6 +517,54 @@ function redactStringArray(values: string[]): string[] {
   return values.map((value) => redactSecrets(value));
 }
 
+const USAGE_KEYS = Object.keys(emptyUsage()) as (keyof TokenUsage)[];
+
+function mergeRedactedOutputByModel(
+  entries: [model: string, output: number][],
+): [model: string, output: number][] {
+  const merged: [model: string, output: number][] = [];
+  const indexByModel = new Map<string, number>();
+  for (const [model, output] of entries) {
+    const safeModel = redactSecrets(model);
+    const existing = indexByModel.get(safeModel);
+    if (existing == null) {
+      indexByModel.set(safeModel, merged.length);
+      merged.push([safeModel, output]);
+    } else {
+      const target = merged[existing];
+      if (target != null) {
+        target[1] += output;
+      }
+    }
+  }
+  return merged;
+}
+
+function mergeRedactedRoutes(routes: RouteUsage[]): RouteUsage[] {
+  const merged: RouteUsage[] = [];
+  for (const route of routes) {
+    const model = redactSecrets(route.model);
+    const provider = redactNullable(route.provider);
+    const existing = merged.find(
+      (known) => known.model === model && known.provider === provider && known.tier === route.tier,
+    );
+    if (existing == null) {
+      merged.push({
+        ...route,
+        model,
+        provider,
+        usage: { ...route.usage },
+      });
+    } else {
+      for (const key of USAGE_KEYS) {
+        existing.usage[key] += route.usage[key];
+      }
+      existing.reportedCostUsd += route.reportedCostUsd;
+    }
+  }
+  return merged;
+}
+
 export function redactStepperState(
   tool: "claude_code" | "codex" | "pi",
   parser: ClaudeStepperState | CodexStepperState | PiStepperState,
@@ -513,10 +610,6 @@ export function redactStepperState(
   st.startedAt = redactNullable(st.startedAt);
   st.endedAt = redactNullable(st.endedAt);
   st.efforts = redactStringArray(st.efforts);
-  st.outputByModel = st.outputByModel.map(([model, output]) => [redactSecrets(model), output]);
-  st.routes = st.routes.map((route) => ({
-    ...route,
-    model: redactSecrets(route.model),
-    provider: redactNullable(route.provider),
-  }));
+  st.outputByModel = mergeRedactedOutputByModel(st.outputByModel);
+  st.routes = mergeRedactedRoutes(st.routes);
 }

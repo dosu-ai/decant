@@ -3,6 +3,7 @@ import { isAbsolute } from "node:path";
 import { boundedFs, type ProbeFs } from "./bounded-fs.ts";
 import { withImmediateTransaction } from "./db.ts";
 import { compareCodePoints } from "./order.ts";
+import { redactNullable, redactSecrets } from "./redact.ts";
 
 export type RootSource = "self" | "git" | "intree" | "namematch" | "synthetic";
 
@@ -293,7 +294,21 @@ export function resolveWorktreeRoots(
 
     for (const project of projects) {
       if (project.source === "git") {
-        noteRoot(project.rootPath ?? project.path, project.sessions, project.lastSeen);
+        const safeRoot = redactNullable(project.rootPath);
+        const safeLabel = redactNullable(project.worktreeLabel);
+        if (safeRoot !== project.rootPath || safeLabel !== project.worktreeLabel) {
+          writes.push({
+            id: project.id,
+            resolution: {
+              isWorktree: project.isWorktree !== 0,
+              rootPath: safeRoot ?? redactSecrets(project.path),
+              worktreeLabel: safeLabel,
+              worktreeTool: project.worktreeTool,
+              source: "git",
+            },
+          });
+        }
+        noteRoot(safeRoot ?? project.path, project.sessions, project.lastSeen);
         continue;
       }
       const git = resolveGitRoot(project.path, fs);
@@ -357,16 +372,21 @@ export function resolveWorktreeRoots(
     try {
       for (const { id, resolution } of writes) {
         const project = byId.get(id);
-        if (project == null || unchanged(project, resolution)) {
+        const safeResolution: Resolution = {
+          ...resolution,
+          rootPath: redactSecrets(resolution.rootPath),
+          worktreeLabel: redactNullable(resolution.worktreeLabel),
+        };
+        if (project == null || unchanged(project, safeResolution)) {
           continue;
         }
         update.run(
           id,
-          resolution.isWorktree ? 1 : 0,
-          resolution.rootPath,
-          resolution.worktreeLabel,
-          resolution.worktreeTool,
-          resolution.source,
+          safeResolution.isWorktree ? 1 : 0,
+          safeResolution.rootPath,
+          safeResolution.worktreeLabel,
+          safeResolution.worktreeTool,
+          safeResolution.source,
         );
       }
     } finally {

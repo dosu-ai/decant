@@ -15,6 +15,7 @@ import {
 } from "../model.ts";
 import { heaviestModel } from "../model-identity.ts";
 import { modelRoutesMeta, noteRouteUsage, type RouteUsage } from "../model-provider.ts";
+import { redactNullable } from "../redact.ts";
 import { preview } from "../tools.ts";
 import {
   block,
@@ -626,7 +627,10 @@ function providerOf(
   model: string | null,
   recorded: Json | undefined,
 ): string | null {
-  return asString(recorded) ?? (model === state.currentModel ? state.currentProvider : null);
+  return (
+    asString(recorded) ??
+    (redactNullable(model) === redactNullable(state.currentModel) ? state.currentProvider : null)
+  );
 }
 
 function rawMetaFrom(

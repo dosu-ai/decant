@@ -578,7 +578,9 @@ is. An object key that holds a credential is renamed to the placeholder, with
 titles, message text, tool names and inputs, tool results, session fields such
 as the Git branch and project path, raw records, ingest diagnostics, and
 incremental sync checkpoints. Link identifiers (session, message, and tool-call
-IDs) are left as they are so session and tool-call relationships stay intact.
+IDs), source file paths in `ingest_source.path`, and ATIF subagent reference
+paths are left as they are so session tracking and tool-call relationships stay
+intact.
 
 This is a safety net, not a guarantee. Decant does not recognize passwords, AWS
 secret access keys, tokens in other formats, encoded or split values, or

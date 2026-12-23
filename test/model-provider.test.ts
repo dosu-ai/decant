@@ -16,7 +16,8 @@ import {
   sessionModelRoutes,
 } from "../src/model-provider.ts";
 import { getSession, listSessions } from "../src/query.ts";
-import { byDimension } from "../src/stats.ts";
+import { byDimension, totals } from "../src/stats.ts";
+import { modelRouteLines } from "../src/ui/model-routes.tsx";
 
 const workDir = mkdtempSync(join(tmpdir(), "decant-model-provider-test-"));
 afterAll(() => rmSync(workDir, { recursive: true, force: true }));
@@ -295,6 +296,67 @@ describe("a session that switches provider", () => {
     sync(db, config);
     expect(listSessions(db)[0]?.model).toBe("gpt-5.6-sol");
     expect(listSessions(db, { model: "GPT-5.6 Sol" })).toHaveLength(1);
+    closeDb(db);
+  });
+
+  test("a popover's routes add up to its model's tokens and cost", () => {
+    const { db, file, config } = archive();
+    const models = [
+      "claude-haiku-5-5",
+      "anthropic/claude-haiku-5.5",
+      "openrouter/openai/gpt-5.6-sol",
+      "gpt-5.6-sol",
+      "example-unpriced",
+      undefined,
+    ];
+    const providers = ["openai", "openrouter", "anthropic", undefined];
+    const inputs = [0, 100, 40_000, 90_000, 150_000];
+    let seed = 7;
+    const pick = <T>(from: readonly T[]): T => {
+      seed = (seed * 48_271) % 2_147_483_647;
+      return from[seed % from.length] as T;
+    };
+    for (let index = 0; index < 60; index++) {
+      const requests = Array.from({ length: 1 + (index % 8) }, (_, minute) => {
+        const input = pick(inputs);
+        const cost = { total: pick([0, 0.25]) };
+        const usage = { input, output: input / 10, cacheRead: pick([0, 500]), cacheWrite: 0, cost };
+        return pick([true, true, true, false])
+          ? answer(minute + 1, pick(providers), input, { model: pick(models), usage })
+          : {
+              type: "message",
+              id: `t${minute}`,
+              timestamp: at(minute + 1),
+              message: { role: "toolResult", toolCallId: "c", content: "ok", usage },
+            };
+      });
+      writeFileSync(
+        file.replace("_s1", `_s${index}`),
+        jsonl({ ...HEADER, id: `s${index}` }, ...requests),
+      );
+    }
+    expect(sync(db, config)).toMatchObject({ ingested: 60, failed: 0 });
+
+    const rows = byDimension(db, "model");
+    const sum = (values: number[]) => values.reduce((total, value) => total + value, 0);
+    for (const row of rows) {
+      if (row.key === "(unknown)") {
+        expect(row.recorded_models).toEqual([]);
+        continue;
+      }
+      const lines = modelRouteLines(row.recorded_models ?? []);
+      expect(lines.every(({ tokens, cost }) => tokens >= 0 && cost >= 0)).toBe(true);
+      expect(sum(lines.map(({ tokens }) => tokens))).toBe(row.input_tokens + row.output_tokens);
+      expect(sum(lines.map(({ cost }) => cost))).toBeCloseTo(row.estimated_cost_usd, 8);
+    }
+    expect(rows.filter(({ recorded_models: ids }) => (ids?.length ?? 0) > 3)).not.toHaveLength(0);
+    const archived = totals(db);
+    expect(sum(rows.map((row) => row.input_tokens))).toBe(archived.input_tokens);
+    expect(sum(rows.map((row) => row.output_tokens))).toBe(archived.output_tokens);
+    expect(sum(rows.map((row) => row.estimated_cost_usd))).toBeCloseTo(
+      archived.estimated_cost_usd,
+      8,
+    );
     closeDb(db);
   });
 

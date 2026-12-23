@@ -280,8 +280,10 @@ export function isDeletedAtifFile(db: Database, file: AtifFile): boolean {
   return (
     isDeletedRunOf(file.path) ||
     (!file.hasOwnId && isDeletedAtifPath(db, file.path)) ||
-    deletedAtifPathsWithSameContent(db, file).some((other) =>
-      file.hasOwnId ? isDeletedRunOf(other.path) : !existsSync(other.path) && other.contentMatched,
+    deletedAtifPathsWithSameContent(db, file).some(
+      (other) =>
+        (other.contentMatched && !existsSync(other.path)) ||
+        (file.hasOwnId && isDeletedRunOf(other.path)),
     ) ||
     (deletedAtifSubagents(db, file.path).some((deleted) => isSameTrajectory(deleted, ids)) &&
       !isNamedAsAtifSubagent(db, file.path, ids))
@@ -326,28 +328,11 @@ function deletedAtifPathsWithSameContent(
       if (digest != null && oldDigest === digest) {
         matched.push({ path: old.path, contentMatched: true });
       }
-    } else if (old.hash === baseHash && !isEmbeddedAtifIngestPath(db, old.path)) {
+    } else if (old.hash === baseHash) {
       matched.push({ path: old.path, contentMatched: false });
     }
   }
   return matched;
-}
-
-function isEmbeddedAtifIngestPath(db: Database, path: string): boolean {
-  if (!path.includes("#")) {
-    return false;
-  }
-  return (
-    db
-      .query(
-        `SELECT 1 FROM ingest_source
-          WHERE tool = 'atif' AND path != ?1
-            AND length(?1) > length(path) + 1
-            AND substr(?1, 1, length(path) + 1) = path || '#'
-          LIMIT 1`,
-      )
-      .get(path) != null
-  );
 }
 
 /** A reference that gives no IDs names whichever file is at its path. */

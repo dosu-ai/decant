@@ -1360,18 +1360,22 @@ describe("deleting a session", () => {
         closeDb(reopened);
       }
 
-      // 4. Legacy metadata-only hash on file.json#1.json moved before upgraded sync
+      // 4. Legacy metadata-only hash on file.json#1.json beside file.json, moved before upgraded sync
       {
         const base = freshConfig();
         const atifDir = base.atifDir ?? join(dirname(base.dbPath), "atif");
         const config: Config = { ...base, atifDir };
         mkdirSync(atifDir, { recursive: true });
         const db = openDb(config.dbPath);
+        writeFileSync(
+          join(atifDir, "file.json"),
+          JSON.stringify(trajectory("kept sibling", { trajectory_id: "sibling" })),
+        );
         const from = join(atifDir, "file.json#1.json");
         const to = join(atifDir, "moved.json");
         writeFileSync(from, JSON.stringify(trajectory(DELETED.prompt, { session_id: "run-hash" })));
         sync(db, config);
-        setSessionUserState(db, nextSession(db) as number, "deleted");
+        setSessionUserState(db, sessionId(db, "run-hash/file.json#1"), "deleted");
         db.exec(
           "UPDATE ingest_source SET hash = substr(hash, 1, instr(hash, '|') - 1) WHERE instr(hash, '|') > 0",
         );
@@ -1379,7 +1383,52 @@ describe("deleting a session", () => {
         sync(db, config);
         purgeDeletedSearchText(db);
         expect(columnsHolding(db, DELETED.prompt)).toEqual([]);
+        expect(
+          (
+            db.query("SELECT source_session_id FROM session").all() as {
+              source_session_id: string;
+            }[]
+          ).map((r) => r.source_session_id),
+        ).toEqual(["sibling"]);
         closeDb(db);
+      }
+
+      // 5. Unrelated tombstone gone:second does not detach a verified external child second
+      {
+        const base = freshConfig();
+        const atifDir = base.atifDir ?? join(dirname(base.dbPath), "atif");
+        const config: Config = { ...base, atifDir };
+        mkdirSync(atifDir, { recursive: true });
+        const db = openDb(config.dbPath);
+        writeFileSync(
+          join(atifDir, "gone.json"),
+          JSON.stringify(
+            trajectory(DELETED.prompt, {
+              trajectory_id: "gone",
+              ...refersTo("summary.json", { trajectory_id: "second" }),
+            }),
+          ),
+        );
+        writeFileSync(
+          join(atifDir, "summary.json"),
+          JSON.stringify(trajectory(DELETED.childPrompt, { trajectory_id: "second" })),
+        );
+        sync(db, config);
+        const parentId = sessionId(db, "gone");
+        db.query(
+          `INSERT OR IGNORE INTO session_user_state(tool, source_session_id, state, updated_at)
+           VALUES ('atif', 'gone:second', 'deleted', datetime('now'))`,
+        ).run();
+        db.exec("DELETE FROM schema_migrations WHERE version >= 44");
+        rmSync(join(atifDir, "gone.json"));
+        closeDb(db);
+
+        const reopened = openDb(config.dbPath);
+        setSessionUserState(reopened, parentId, "deleted");
+        purgeDeletedSearchText(reopened);
+        expect(reopened.query("SELECT id FROM session").all()).toEqual([]);
+        expect(columnsHolding(reopened, DELETED.childPrompt)).toEqual([]);
+        closeDb(reopened);
       }
     });
 

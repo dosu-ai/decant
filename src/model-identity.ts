@@ -69,6 +69,14 @@ const ROUTE_SEGMENTS: ReadonlySet<string> = new Set([
   "vertex_ai",
 ]);
 
+/** Whether a model ID's leading segments change what it names — a local
+ * runtime, a moving OpenRouter alias, or an OpenRouter router — so a parser
+ * must not strip them down to the last path segment. */
+export function keepsModelRoutePrefix(recorded: string): boolean {
+  const lower = withoutSettings(recorded.trim()).toLowerCase();
+  return LOCAL_RUNTIME.test(lower) || MOVING_ALIAS.test(lower) || OPENROUTER_ROUTER.test(lower);
+}
+
 /** The model a recorded ID names, without the route it was reached through.
  * An ID that names no model Decant can identify keeps its recorded form, so it
  * never merges with another model. */

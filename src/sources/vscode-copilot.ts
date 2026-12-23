@@ -13,7 +13,7 @@ import {
   summarizeReasoningEfforts,
   type TokenUsage,
 } from "../model.ts";
-import { heaviestModel } from "../model-identity.ts";
+import { heaviestModel, keepsModelRoutePrefix } from "../model-identity.ts";
 import {
   modelRoutesMeta,
   noteRouteUsage,
@@ -653,19 +653,25 @@ function isCancelled(request: JsonObject): boolean {
 }
 
 /** VS Code names a model `<vendor>/<id>`, or `<vendor>/<group>/<id>` for some
- * providers. */
+ * providers. Local runtimes (such as `ollama/...`), moving OpenRouter aliases
+ * (`openrouter/~...`), and OpenRouter routers (`openrouter/auto`) keep their
+ * prefix so they never collide with hosted models or Copilot's `auto`. */
 export function vscodeModelId(identifier: string | null): string | null {
   if (identifier == null || identifier.trim() === "") {
     return null;
   }
-  const slash = identifier.indexOf("/");
+  const trimmed = identifier.trim();
+  const slash = trimmed.indexOf("/");
   if (slash < 0) {
-    return identifier;
+    return trimmed;
   }
-  if (identifier.slice(0, slash) === "copilot") {
-    return identifier.slice(slash + 1);
+  if (trimmed.slice(0, slash).toLowerCase() === "copilot") {
+    return trimmed.slice(slash + 1) || trimmed;
   }
-  return identifier.slice(identifier.lastIndexOf("/") + 1) || identifier;
+  if (keepsModelRoutePrefix(trimmed)) {
+    return trimmed;
+  }
+  return trimmed.slice(trimmed.lastIndexOf("/") + 1) || trimmed;
 }
 
 /** The model that served a turn. The "auto" model names the model it routed

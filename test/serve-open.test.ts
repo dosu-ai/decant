@@ -124,7 +124,11 @@ describe("serve banner and auto-open", () => {
     const spy = spyBrowser(scratch);
     const cli = startCli(["serve", "--port", String(port)], scratch, { BROWSER: spy.script });
     try {
-      await waitFor(() => existsSync(spy.log), "spy browser invocation");
+      // The shell creates the log before printf writes to it, so wait for the whole line.
+      await waitFor(
+        () => existsSync(spy.log) && readFileSync(spy.log, "utf8").endsWith("\n"),
+        "spy browser invocation",
+      );
       expect(readFileSync(spy.log, "utf8").trim()).toBe(`http://127.0.0.1:${port}`);
       await waitFor(() => cli.stderr().includes("Opening your browser"), "opening banner");
     } finally {

@@ -8,6 +8,7 @@ import {
   JsonDepthError,
 } from "../json.ts";
 import type { BlockType, Issue, Json, NormalizedBlock } from "../model.ts";
+import { redactSecrets } from "../redact.ts";
 
 export const MAX_RECORD_BYTES = 16 * 1024 * 1024;
 export const RECORD_LIMIT_MESSAGE = "record exceeds the byte limit";
@@ -32,13 +33,20 @@ export function jsonProblem(error: unknown): string {
 }
 
 export function diagnosticRawLine(error: unknown, text: string): string | null {
-  return error instanceof JsonDepthError || error instanceof RecordLimitError ? null : text;
+  return error instanceof JsonDepthError || error instanceof RecordLimitError
+    ? null
+    : redactSecrets(text);
 }
 
 export function printableType(typ: string): string {
-  return /^[A-Za-z][A-Za-z0-9_.:-]{0,63}$/.test(typ)
-    ? typ
-    : `(unprintable type) sha256:${createHash("sha256").update(typ).digest("hex").slice(0, 12)}`;
+  const safe = redactSecrets(typ);
+  const valid =
+    safe !== typ
+      ? /^[A-Za-z0-9_.:[\]-]{1,64}$/.test(safe)
+      : /^[A-Za-z][A-Za-z0-9_.:-]{0,63}$/.test(safe);
+  return valid
+    ? safe
+    : `(unprintable type) sha256:${createHash("sha256").update(safe).digest("hex").slice(0, 12)}`;
 }
 
 export type UnknownTypes = Map<string, { count: number; firstLine: number }>;

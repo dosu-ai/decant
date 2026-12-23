@@ -76,6 +76,14 @@ import {
 } from "./model-usage.ts";
 import { compareCodePoints } from "./order.ts";
 import {
+  redactInnerToolCall,
+  redactIssue,
+  redactNormalizedMessage,
+  redactNullable,
+  redactSecrets,
+  redactStepperState,
+} from "./redact.ts";
+import {
   type ClaudeStepperState,
   claudeSessionFromState,
   claudeTurnsReasoningSum,
@@ -338,7 +346,7 @@ function finalizeScannedTail(
         code: "unparsed_line",
         lineNo: nextLineNo,
         error: overLimit ? RECORD_LIMIT_MESSAGE : "record is not valid JSON",
-        rawLine: overLimit ? null : lossy,
+        rawLine: overLimit ? null : redactSecrets(lossy),
       },
       totalLines: nextLineNo,
     };
@@ -2722,6 +2730,8 @@ export function buildAndPersistCheckpointAfterFullWrite(
     }
   }
 
+  redactStepperState(tool, full.stepper);
+
   const state: IncrementalCheckpointState = {
     version: CHECKPOINT_VERSION,
     modelUsageFormat: MODEL_USAGE_FORMAT_VERSION,
@@ -3120,6 +3130,40 @@ export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAtt
 
   if (scanned.tornIssue != null) {
     deltaIssues.push(scanned.tornIssue);
+  }
+
+  redactStepperState(tool, state.parser);
+  let codexSpawnIds: Set<string> | undefined;
+  if (tool === "codex") {
+    for (const [callId, queue] of Object.entries(state.unmatchedCalls)) {
+      if (queue.some((call) => call.toolName === "spawn_agent")) {
+        codexSpawnIds ??= new Set();
+        codexSpawnIds.add(callId);
+      }
+    }
+    for (const msg of newMessages) {
+      for (const blk of msg.blocks) {
+        if (
+          blk.blockType === "tool_use" &&
+          blk.toolName === "spawn_agent" &&
+          blk.toolUseId != null
+        ) {
+          codexSpawnIds ??= new Set();
+          codexSpawnIds.add(blk.toolUseId);
+        }
+      }
+    }
+  }
+  for (const msg of newMessages) {
+    redactNormalizedMessage(msg, tool, codexSpawnIds);
+  }
+  for (const nc of piNestedCalls) {
+    for (const inner of nc.inner) {
+      redactInnerToolCall(inner, tool);
+    }
+  }
+  for (const issue of deltaIssues) {
+    redactIssue(issue);
   }
 
   const nextSummary =
@@ -4071,7 +4115,13 @@ export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAtt
         );
         try {
           for (const issue of issuesToInsert) {
-            insertIssue.run(sourcePath, issue.lineNo, issue.error, issue.rawLine, issue.code);
+            insertIssue.run(
+              sourcePath,
+              issue.lineNo,
+              redactSecrets(issue.error),
+              redactNullable(issue.rawLine),
+              issue.code,
+            );
           }
         } finally {
           insertIssue.finalize();

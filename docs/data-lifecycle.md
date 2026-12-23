@@ -551,8 +551,8 @@ Large tool outputs in `block.tool_result` use standard Zstandard BLOBs under
 the same threshold when compression saves space, with `block.tool_result_bytes`
 recording the original UTF-8 byte count so economics and size queries avoid
 decompression. Small records and tool results stay as text. Compression
-preserves the complete canonical JSON and complete tool output without
-truncating or redacting content. Searchable transcript blocks (`block.text`,
+preserves the complete canonical JSON and complete tool output, after
+[secret redaction](#secret-redaction), without truncating them. Searchable transcript blocks (`block.text`,
 `block.tool_name`, and `block.tool_input`) stay unchanged, so search returns the
 same results. Rewriting only a block's tool result, as compression does, leaves
 the full-text index untouched.
@@ -565,9 +565,35 @@ results directly from SQLite should use `decodeMessageRaw` and
 `decodeBlockToolResult` from `src/message-storage.ts` for both TEXT and BLOB
 rows.
 
-There is no redaction step. Decant does not detect, mask, or strip secrets,
-tokens, keys, or personal data. Whatever your agents read, and whatever was
-pasted into a session, is in the archive in the clear.
+### Secret redaction
+
+Before writing a session, Decant replaces credentials it can recognize by their
+format with a placeholder such as `[REDACTED:github_token]`. It covers GitHub,
+Anthropic, OpenAI, AWS access key ID, Slack, Stripe live, npm, and GitLab
+tokens, and complete PEM private key blocks. Each JSON record is redacted
+after it is parsed, one string value at a time, so a replacement never changes
+the record's structure, and a key block split across two values is left as it
+is. An object key that holds a credential is renamed to the placeholder, with
+`#2`, `#3` and so on appended when one object has several. This applies to
+titles, message text, tool names and inputs, tool results, session fields such
+as the Git branch and project path, raw records, ingest diagnostics, and
+incremental sync checkpoints. Link identifiers (session, message, and tool-call
+IDs) are left as they are so session and tool-call relationships stay intact.
+
+This is a safety net, not a guarantee. Decant does not recognize passwords, AWS
+secret access keys, tokens in other formats, encoded or split values, or
+personal data. Those stay in the archive in the clear. The agents' own logs are
+never changed.
+
+After an upgrade from a version without redaction, the next sync re-ingests each
+readable source that still has records and replaces its stored copy. A session
+whose source log is gone, empty, or unreadable keeps its archived copy under the
+[retention rules above](#missing-and-emptied-source-files) until the source is
+rewritten or you delete the session. That sync also merges the full-text index,
+as it does after a deletion, so replaced terms leave the index. Replaced text
+can remain in freed pages until you run `decant db vacuum`. An older Decant
+still running, such as a background service, can write unredacted copies again,
+so upgrade or stop every copy first.
 
 ### Permissions
 

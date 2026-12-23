@@ -1,5 +1,12 @@
 import { createHash } from "node:crypto";
-import { asString, assertJsonDepth, canonicalJson, get, JsonDepthError } from "../json.ts";
+import {
+  asString,
+  assertJsonDepth,
+  canonicalJson,
+  get,
+  isObject,
+  JsonDepthError,
+} from "../json.ts";
 import type { BlockType, Issue, Json, NormalizedBlock } from "../model.ts";
 
 export const MAX_RECORD_BYTES = 16 * 1024 * 1024;
@@ -76,6 +83,17 @@ export function parseJsonLine(line: string, lineNo: number, issues: Issue[]): Js
       rawLine: diagnosticRawLine(error, line),
     });
     return undefined;
+  }
+}
+
+export function isRecordLine(line: string): boolean {
+  if (line.trim() === "") {
+    return false;
+  }
+  try {
+    return isObject(parseSourceJson(line));
+  } catch {
+    return false;
   }
 }
 

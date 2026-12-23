@@ -93,6 +93,7 @@ export interface AtifDocumentSession {
 }
 
 export interface ParsedAtifDocument {
+  unreadable: boolean;
   sessions: AtifDocumentSession[];
 }
 
@@ -114,6 +115,9 @@ export function parseAtifDocument(
   content: string,
   options: AtifParseOptions = {},
 ): ParsedAtifDocument {
+  if (content.trim() === "") {
+    return unreadable(fallbackId, options);
+  }
   let value: unknown;
   try {
     value = JSON.parse(content);
@@ -194,22 +198,20 @@ export function parseAtifDocument(
     parsed.session.cwd ??= root?.cwd ?? null;
     parsed.session.projectPath ??= root?.projectPath ?? null;
   }
-  return { sessions };
+  return { unreadable: false, sessions };
 }
 
 function unreadable(
   fallbackId: string,
   options: AtifParseOptions,
-  error: string,
+  error?: string,
 ): ParsedAtifDocument {
   const session = baseSession(fallbackId, options.projectPath ?? null);
+  const issues: Issue[] =
+    error == null ? [] : [{ code: "unparsed_line", lineNo: 1, error, rawLine: null }];
   return {
-    sessions: [
-      {
-        key: null,
-        parsed: { session, issues: [{ code: "unparsed_line", lineNo: 1, error, rawLine: null }] },
-      },
-    ],
+    unreadable: true,
+    sessions: [{ key: null, parsed: { session, issues } }],
   };
 }
 

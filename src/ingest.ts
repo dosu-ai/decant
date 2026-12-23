@@ -85,8 +85,9 @@ import {
 } from "./model-usage.ts";
 import { compareCodePoints } from "./order.ts";
 import { regenerate as regenerateRecommendations } from "./recommendations.ts";
+import { redactJson, redactParsedSession, redactSecrets } from "./redact.ts";
 import { resolveProjectRemotes } from "./repo-remote.ts";
-import { purgeDeletedSearchText } from "./search-purge.ts";
+import { purgeDeletedSearchText, requestSearchPurge } from "./search-purge.ts";
 import {
   atifSubagentFiles,
   deletedSha256,
@@ -182,7 +183,8 @@ export interface IngestConfig {
   sourcePaths?: string[];
 }
 
-export const INGEST_PIPELINE_REVISION = 34;
+export const INGEST_PIPELINE_REVISION = 35;
+const FIRST_REDACTING_REVISION = 35;
 
 export interface SyncReport {
   repriced?: number;
@@ -3169,6 +3171,8 @@ function writeIngestedFileInTx(
   sources?: SourceDatabaseRun,
   checkpointFull?: FullParseWithCheckpointResult,
 ): { kind: "ingested"; sessionId: number; affectedSessionIds: number[] } | { kind: "tombstoned" } {
+  redactParsedSession(parsed);
+  purgeUnredactedSearchText(db, prepared.file.path);
   const affectedSessionIds: number[] = [];
   releasePlaceholderSession(db, prepared.file, parsed, affectedSessionIds);
   returnSessionToOrigin(db, prepared.file, parsed, affectedSessionIds);
@@ -3546,6 +3550,17 @@ function writeIngestSource(
       prepared.readStartedAt ?? null,
     ],
   );
+}
+
+function purgeUnredactedSearchText(db: Database, path: string): void {
+  const prior = db
+    .query<{ ingest_revision: number | null }, [string]>(
+      "SELECT ingest_revision FROM ingest_source WHERE path = ?1 AND session_id IS NOT NULL",
+    )
+    .get(path);
+  if (prior != null && (prior.ingest_revision ?? 0) < FIRST_REDACTING_REVISION) {
+    requestSearchPurge(db);
+  }
 }
 
 function recheckSourceOnNextSync(db: Database, path: string): void {
@@ -5164,7 +5179,7 @@ function readClaudeSidecarMeta(path: string): Json | null {
   try {
     const meta = JSON.parse(content) as Json;
     assertJsonDepth(meta);
-    return meta;
+    return redactJson(meta);
   } catch {
     return null;
   }
@@ -5204,7 +5219,7 @@ function codexTitles(config: IngestConfig): Map<string, string> {
       const id = asString(get(value, "id"));
       const threadName = asString(get(value, "thread_name"));
       if (id != null && threadName != null) {
-        titles.set(id, threadName);
+        titles.set(id, redactSecrets(threadName));
       }
     } catch {}
   }

@@ -8,6 +8,7 @@ import {
   JsonDepthError,
 } from "../json.ts";
 import type { BlockType, Issue, Json, NormalizedBlock } from "../model.ts";
+import { redactJson, redactSecrets } from "../redact.ts";
 
 export const MAX_RECORD_BYTES = 16 * 1024 * 1024;
 export const RECORD_LIMIT_MESSAGE = "record exceeds the byte limit";
@@ -16,7 +17,7 @@ export function parseSourceJson(text: string): Json {
   if (Buffer.byteLength(text, "utf8") > MAX_RECORD_BYTES) throw new RecordLimitError();
   const value = JSON.parse(text) as Json;
   assertJsonDepth(value);
-  return value;
+  return redactJson(value);
 }
 
 export class RecordLimitError extends Error {
@@ -32,7 +33,9 @@ export function jsonProblem(error: unknown): string {
 }
 
 export function diagnosticRawLine(error: unknown, text: string): string | null {
-  return error instanceof JsonDepthError || error instanceof RecordLimitError ? null : text;
+  return error instanceof JsonDepthError || error instanceof RecordLimitError
+    ? null
+    : redactSecrets(text);
 }
 
 export function printableType(typ: string): string {

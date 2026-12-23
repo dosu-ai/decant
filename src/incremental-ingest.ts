@@ -75,6 +75,7 @@ import {
   writeModelUsageRows,
 } from "./model-usage.ts";
 import { compareCodePoints } from "./order.ts";
+import { redactSecrets } from "./redact.ts";
 import {
   type ClaudeStepperState,
   claudeSessionFromState,
@@ -338,7 +339,7 @@ function finalizeScannedTail(
         code: "unparsed_line",
         lineNo: nextLineNo,
         error: overLimit ? RECORD_LIMIT_MESSAGE : "record is not valid JSON",
-        rawLine: overLimit ? null : lossy,
+        rawLine: overLimit ? null : redactSecrets(lossy),
       },
       totalLines: nextLineNo,
     };

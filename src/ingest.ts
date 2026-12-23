@@ -1956,6 +1956,77 @@ function tombstoneDeletedAtifId(
   );
 }
 
+function atifEmbeddedOwnerPath(
+  db: Database,
+  row: { path: string; session_id: number | null; raw_meta: string | null },
+  docPath: string,
+): string | null {
+  const parentSessionIdOf = (rawMeta: string | null): string | null => {
+    const parsed = parseObject(rawMeta);
+    if (!isObject(parsed)) {
+      return null;
+    }
+    return typeof parsed.parentSessionId === "string" && parsed.parentSessionId !== ""
+      ? parsed.parentSessionId
+      : null;
+  };
+  if (row.session_id != null) {
+    let parentSid = parentSessionIdOf(row.raw_meta);
+    if (parentSid == null) {
+      return null;
+    }
+    const seen = new Set<string>();
+    while (parentSid != null && !seen.has(parentSid)) {
+      seen.add(parentSid);
+      const parent = queryRow<{ source_path: string | null; raw_meta: string | null }>(
+        db,
+        "SELECT source_path, raw_meta FROM session WHERE tool = 'atif' AND source_session_id = ?1",
+        [parentSid],
+      );
+      if (parent == null) {
+        break;
+      }
+      const nextParentSid = parentSessionIdOf(parent.raw_meta);
+      if (nextParentSid == null) {
+        return parent.source_path;
+      }
+      parentSid = nextParentSid;
+    }
+  }
+  for (
+    let idx = row.path.indexOf("#", docPath.length + 1);
+    idx >= 0;
+    idx = row.path.indexOf("#", idx + 1)
+  ) {
+    const candidate = row.path.slice(0, idx);
+    if (existsSync(candidate)) {
+      return candidate;
+    }
+    const existing = queryRow<{
+      session_id: number | null;
+      status: string | null;
+      hash: string | null;
+      raw_meta: string | null;
+    }>(
+      db,
+      `SELECT i.session_id, i.status, i.hash, s.raw_meta
+         FROM ingest_source i
+         LEFT JOIN session s ON s.id = i.session_id
+        WHERE i.tool = 'atif' AND i.path = ?1`,
+      [candidate],
+    );
+    if (
+      existing != null &&
+      (existing.session_id != null
+        ? !isEmbeddedAtifMeta(parseObject(existing.raw_meta))
+        : existing.status === "skipped_deleted" || deletedSha256(existing.hash) != null)
+    ) {
+      return candidate;
+    }
+  }
+  return docPath;
+}
+
 function releaseRemovedAtifSubagents(
   db: Database,
   path: string,
@@ -1978,16 +2049,23 @@ function releaseRemovedAtifSubagents(
        LEFT JOIN session s ON s.id = i.session_id
       WHERE i.tool = 'atif' AND i.path LIKE ?1 ESCAPE '\\'`,
     [`${escaped}%`],
-  ).filter(
-    (row) =>
-      row.path.startsWith(prefix) &&
-      !current.has(row.path) &&
-      (row.session_id != null
-        ? isEmbeddedAtifMeta(parseObject(row.raw_meta))
-        : row.status !== "skipped_deleted" &&
-          deletedSha256(row.hash) == null &&
-          !existsSync(row.path)),
-  );
+  ).filter((row) => {
+    if (!row.path.startsWith(prefix) || current.has(row.path)) {
+      return false;
+    }
+    if (row.session_id == null) {
+      if (
+        row.status === "skipped_deleted" ||
+        deletedSha256(row.hash) != null ||
+        existsSync(row.path)
+      ) {
+        return false;
+      }
+    } else if (!isEmbeddedAtifMeta(parseObject(row.raw_meta))) {
+      return false;
+    }
+    return atifEmbeddedOwnerPath(db, row, path) === path;
+  });
   if (stale.length === 0) {
     return;
   }

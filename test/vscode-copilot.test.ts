@@ -398,7 +398,8 @@ describe("parseVscodeCopilotSession", () => {
     const tie = (id: string, modelId: string) =>
       request(id, modelId, {
         response: [{ value: "ok" }],
-        result: { usage: { promptTokens: 10, completionTokens: 1 } },
+        promptTokens: 10,
+        completionTokens: 1,
       });
     expect(
       parse(

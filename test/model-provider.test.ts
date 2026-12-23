@@ -322,6 +322,52 @@ describe("a session that switches provider", () => {
     closeDb(db);
   });
 
+  test("ignores an unanswered zero-usage error reply for model selection on fresh and incremental sync", () => {
+    const { db, file, config } = archive();
+    const first = jsonl(
+      HEADER,
+      answer(1, undefined, 0, { usage: undefined, model: "gpt-5.6-sol" }),
+      {
+        type: "message",
+        id: "t1",
+        timestamp: at(2),
+        message: {
+          role: "toolResult",
+          toolCallId: "c1",
+          toolName: "read",
+          content: [{ type: "text", text: "ok" }],
+          usage: { input: 100_000, output: 10_000, cacheRead: 0, cacheWrite: 0 },
+        },
+      },
+    );
+    const failedError = jsonl(
+      answer(3, undefined, 0, {
+        model: "gpt-5.4",
+        content: [],
+        errorMessage: "overloaded",
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      }),
+    );
+    writeFileSync(file, first);
+    sync(db, config);
+    const before = listSessions(db)[0];
+    expect(before?.model).toBe("gpt-5.6-sol");
+
+    writeFileSync(file, first + failedError);
+    sync(db, config);
+    expect(listSessions(db)[0]?.model).toBe("gpt-5.6-sol");
+    expect(listSessions(db)[0]?.estimated_cost_usd).toBe(before?.estimated_cost_usd);
+    expect(listSessions(db, { model: "gpt-5.6-sol" })).toHaveLength(1);
+
+    const fresh = archive();
+    writeFileSync(fresh.file, first + failedError);
+    sync(fresh.db, fresh.config);
+    expect(listSessions(fresh.db)[0]?.model).toBe("gpt-5.6-sol");
+    expect(listSessions(fresh.db)[0]?.estimated_cost_usd).toBe(before?.estimated_cost_usd);
+    closeDb(fresh.db);
+    closeDb(db);
+  });
+
   test("keeps providers and routes when the source is emptied, upgraded, and restored", () => {
     const { db, file, config } = archive();
     const written = jsonl(HEADER, answer(1, "openrouter", 100), answer(2, "openai", 300));

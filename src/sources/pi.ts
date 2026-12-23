@@ -222,7 +222,11 @@ export function stepPiLine(
           if (!entryIsCopy) {
             noteRoute(model, provider, usage, message.usage, blocks.length > 0);
           }
-          if (model != null && usage != null) {
+          const hasUsage =
+            usage != null &&
+            usage.input + usage.output + usage.cacheRead + usage.cacheCreation + usage.reasoning >
+              0;
+          if (model != null && usage != null && (hasUsage || blocks.length > 0)) {
             addModelOutput(state.outputByModel, model, usage.output);
           }
           const error = asString(message.errorMessage);

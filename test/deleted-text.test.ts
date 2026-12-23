@@ -471,6 +471,45 @@ describe("deleting a session", () => {
     });
   });
 
+  test.each([
+    ["before", false],
+    ["after", true],
+  ])(
+    "stays away when its Codex log is cut to a torn line and archived %s the delete",
+    (_, late) => {
+      const config = freshConfig();
+      const { path: pathIn, lines } = header.codex as (typeof header)[string];
+      const path = pathIn(config);
+      const archived = path.replace("sessions", "archived_sessions");
+      const torn = `{"broken":"${DELETED.badLine}`;
+      mkdirSync(dirname(config.dbPath), { recursive: true });
+      withArchive(config, (db) => {
+        writeSource(path, lines);
+        sync(db, config);
+        const remove = (): void => {
+          setSessionUserState(db, sessionId(db, "doomed"), "deleted");
+        };
+        const archive = (): void => {
+          mkdirSync(dirname(archived), { recursive: true });
+          renameSync(path, archived);
+        };
+        for (const [step, content] of [
+          [late ? remove : archive, [torn]],
+          [late ? archive : remove, [torn, ""]],
+          [() => {}, lines.slice(1)],
+          [() => {}, lines],
+        ] as const) {
+          writeSource(existsSync(archived) ? archived : path, content);
+          sync(db, config);
+          step();
+          sync(db, config);
+        }
+        expect(leftovers(db)).toEqual({});
+        expect(db.query("SELECT source_session_id FROM session").all()).toEqual([]);
+      });
+    },
+  );
+
   test("stays away when its Codex log is archived and loses its header before a sync", () => {
     const config = freshConfig();
     const { path: pathIn, lines } = header.codex as (typeof header)[string];

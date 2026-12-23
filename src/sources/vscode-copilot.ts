@@ -13,6 +13,7 @@ import {
   summarizeReasoningEfforts,
   type TokenUsage,
 } from "../model.ts";
+import { heaviestModel } from "../model-identity.ts";
 import {
   modelRoutesMeta,
   noteRouteUsage,
@@ -225,7 +226,7 @@ export function parseVscodeCopilotSession(
         { requestId, ...(answered && modelId != null ? { modelId } : {}), response: consumed },
         blocks,
         stamp(timestamp),
-        { model, usage },
+        { model, usage: answered ? usage : null },
       );
       if (answered) {
         noteRouteUsage(routes, { model, provider: vscodeModelVendor(modelId), usage, answered });
@@ -378,7 +379,7 @@ export function parseVscodeCopilotSession(
           : preview(firstUserText.trim(), 120),
     cwd: location.cwd,
     gitBranch: asString(get(root.repoData, "localBranch")),
-    model: sessionModel(modelWeights),
+    model: heaviestModel(modelWeights),
     reasoningEffort: summarizeReasoningEfforts(efforts),
     reasoningEffortLevels: reasoningEffortLevels(efforts),
     cliVersion: null,
@@ -960,20 +961,6 @@ function workspaceLocation(
     return { projectPath: slash > 0 ? file.slice(0, slash) : file, cwd: null };
   }
   return { projectPath: null, cwd: null };
-}
-
-function sessionModel(weights: Map<string, { output: number; messages: number }>): string | null {
-  let best: { model: string; output: number; messages: number } | null = null;
-  for (const [model, weight] of weights) {
-    if (
-      best == null ||
-      weight.output > best.output ||
-      (weight.output === best.output && weight.messages > best.messages)
-    ) {
-      best = { model, ...weight };
-    }
-  }
-  return best?.model ?? null;
 }
 
 function rawMetaFrom(root: JsonObject, storage: Storage, workspace: Json | null): JsonObject {

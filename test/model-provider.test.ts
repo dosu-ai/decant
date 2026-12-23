@@ -213,6 +213,91 @@ describe("a session that switches provider", () => {
     closeDb(db);
   });
 
+  test("prices each request that names no model by its own prompt length", () => {
+    const { db, file, config } = archive();
+    const unnamed = { model: undefined };
+    const large = { input: 120_000, output: 12_000, cacheRead: 0, cacheWrite: 0 };
+    writeFileSync(
+      file,
+      jsonl(
+        HEADER,
+        answer(1, "a", 100, { model: "claude-haiku-5-5" }),
+        answer(2, "b", 90_000, unnamed),
+        answer(3, "b", 90_000, unnamed),
+        {
+          type: "message",
+          id: "t4",
+          timestamp: at(4),
+          message: { role: "toolResult", toolCallId: "c", content: "ok", usage: large },
+        },
+      ),
+    );
+    sync(db, config);
+    const cost = (input: number, output: number) =>
+      estimateCost("claude-haiku-5-5", { ...emptyUsage(), input, output }, defaultPricing());
+    const [row] = byDimension(db, "model");
+    const costs = new Map(
+      row?.recorded_models?.map((entry) => [entry.provider, entry.estimated_cost_usd]),
+    );
+    expect([...costs.keys()]).toEqual([null, "a", "b"]);
+    expect(costs.get("a")).toBeCloseTo(cost(100, 10), 12);
+    expect(costs.get("b")).toBeCloseTo(2 * cost(90_000, 9_000), 12);
+    expect((costs.get(null) ?? 0) / (costs.get("b") ?? 1)).toBeCloseTo(
+      (5 * large.input) / 180_000,
+      6,
+    );
+    closeDb(db);
+  });
+
+  test.each([
+    ["with providers", "openai", "openrouter"],
+    ["without providers", undefined, undefined],
+  ])("lists an ID that only answered without usage, %s", (_, first, second) => {
+    const { db, file, config } = archive();
+    writeFileSync(
+      file,
+      jsonl(
+        HEADER,
+        answer(1, first, 100, { model: "gpt-5.6-sol" }),
+        answer(2, second, 0, { usage: undefined }),
+        answer(3, second, 0, { usage: undefined, model: "gpt-5.4" }),
+      ),
+    );
+    const expected = [
+      { model: "gpt-5.6-sol", provider: first ?? null },
+      { model: MODEL, provider: second ?? null },
+    ];
+    const listed = () => {
+      const rows = byDimension(db, "model");
+      expect(rows).toHaveLength(1);
+      return rows[0]?.recorded_models?.map(({ model, provider }) => ({ model, provider }));
+    };
+    sync(db, config);
+    expect(listSessions(db)[0]?.model_routes).toEqual(expected);
+    expect(listed()).toEqual(expected);
+    appendFileSync(file, jsonl(answer(4, first, 50, { model: "gpt-5.6-sol" })));
+    sync(db, config);
+    expect(listed()).toEqual(expected);
+    closeDb(db);
+  });
+
+  test("picks the session's model by its output across every recorded ID", () => {
+    const { db, file, config } = archive();
+    writeFileSync(
+      file,
+      jsonl(
+        HEADER,
+        answer(1, "a", 1_000, { model: "gpt-5.4" }),
+        answer(2, "a", 600, { model: "gpt-5.6-sol" }),
+        answer(3, "a", 600),
+      ),
+    );
+    sync(db, config);
+    expect(listSessions(db)[0]?.model).toBe("gpt-5.6-sol");
+    expect(listSessions(db, { model: "GPT-5.6 Sol" })).toHaveLength(1);
+    closeDb(db);
+  });
+
   test("shows both routes when one model has two recorded IDs", () => {
     const { db, file, config } = archive();
     writeFileSync(

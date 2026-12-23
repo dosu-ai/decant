@@ -293,7 +293,7 @@ function byModel(db: Database, visible: { sql: string; params: string[] }): DimR
     return added;
   };
   for (const session of sessions) {
-    const routesOf = sessionRoutes(session);
+    const { models: answeredModels, routesOf } = sessionRoutes(session);
     const mainProvider = routesOf(session.model ?? "")[0]?.provider ?? null;
     const add = (
       model: string | null,
@@ -333,7 +333,14 @@ function byModel(db: Database, visible: { sql: string; params: string[] }): DimR
         });
       }
     }
-    for (const model of new Set([session.model ?? "", ...served.map((part) => part.model)])) {
+    const models = new Set([session.model ?? "", ...served.map((part) => part.model)]);
+    const keys = new Set([...models].map(modelKey));
+    for (const model of answeredModels) {
+      if (!models.has(model) && keys.has(modelKey(model))) {
+        models.add(model);
+      }
+    }
+    for (const model of models) {
       for (const route of routesOf(model)) {
         entry(model, route.provider);
       }

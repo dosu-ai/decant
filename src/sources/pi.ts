@@ -13,6 +13,7 @@ import {
   summarizeReasoningEfforts,
   type TokenUsage,
 } from "../model.ts";
+import { heaviestModel } from "../model-identity.ts";
 import { modelRoutesMeta, noteRouteUsage, type RouteUsage } from "../model-provider.ts";
 import { preview } from "../tools.ts";
 import {
@@ -363,7 +364,9 @@ export function piSessionFromState(
       state.name ?? (state.firstUserText == null ? null : preview(state.firstUserText.trim(), 120)),
     cwd: state.cwd,
     gitBranch: null,
-    model: heaviestModel(state.outputByModel) ?? state.currentModel,
+    model:
+      heaviestModel(state.outputByModel.map(([model, output]) => [model, { output }])) ??
+      state.currentModel,
     reasoningEffort: summarizeReasoningEfforts(state.efforts),
     reasoningEffortLevels: reasoningEffortLevels(state.efforts),
     cliVersion: null,
@@ -605,16 +608,6 @@ function addModelOutput(
   } else {
     entry[1] += output;
   }
-}
-
-function heaviestModel(outputByModel: Iterable<[string, number]>): string | null {
-  let best: { model: string; output: number } | null = null;
-  for (const [model, output] of outputByModel) {
-    if (best == null || output > best.output) {
-      best = { model, output };
-    }
-  }
-  return best?.model ?? null;
 }
 
 function recordedProvider(entry: JsonObject): string | null {

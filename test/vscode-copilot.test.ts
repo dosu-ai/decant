@@ -359,6 +359,21 @@ describe("parseVscodeCopilotSession", () => {
     ).toBeUndefined();
   });
 
+  test("records no usage for a canceled request that got no answer", () => {
+    const { session } = parseVscodeCopilotSession(
+      "case",
+      logWith({
+        modelId: "copilot/openrouter/openai/gpt-5.6-sol",
+        isCanceled: true,
+        response: [{ kind: "mcpServersStarting", didStartServerIds: [] }],
+        promptTokens: 0,
+        completionTokens: 0,
+      }),
+    );
+    const replies = session.messages.filter(({ role }) => role === "assistant");
+    expect(replies.map(({ usage }) => usage)).toEqual([null]);
+  });
+
   test("keeps a request that never finished, using its last recorded usage", () => {
     const terminal = (pastTense: string) => ({
       kind: "toolInvocationSerialized",

@@ -170,6 +170,40 @@ export function mostUsedModel(recordsById: Iterable<readonly [string, number]>):
   return best?.spelling ?? null;
 }
 
+/** The recorded ID of the model with the most output, then the most messages.
+ * Spellings of one model count together, and a tie goes to the first seen. */
+export function heaviestModel(
+  weights: Iterable<readonly [model: string, weight: { output: number; messages?: number }]>,
+): string | null {
+  type Weight = { spelling: string; output: number; messages: number };
+  const heavier = (left: Weight | undefined, right: Weight): boolean =>
+    left == null ||
+    right.output > left.output ||
+    (right.output === left.output && right.messages > left.messages);
+  const models = new Map<string, { total: Weight; top: Weight }>();
+  for (const [spelling, { output, messages = 0 }] of weights) {
+    const id = canonicalModelId(spelling);
+    const own = { spelling, output, messages };
+    const model = models.get(id);
+    if (model == null) {
+      models.set(id, { total: { ...own }, top: own });
+      continue;
+    }
+    model.total.output += output;
+    model.total.messages += messages;
+    if (heavier(model.top, own)) {
+      model.top = own;
+    }
+  }
+  let best: { total: Weight; top: Weight } | undefined;
+  for (const model of models.values()) {
+    if (heavier(best?.total, model.total)) {
+      best = model;
+    }
+  }
+  return best?.top.spelling ?? null;
+}
+
 /** Claude Code writes "<synthetic>" on locally generated assistant records,
  * which no model served. */
 export function isRecordedModel(model: string | null): model is string {

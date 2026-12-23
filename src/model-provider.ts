@@ -1,4 +1,4 @@
-import { isPriceTier, type PriceTier, requestPriceTier } from "./cost.ts";
+import { isLongPrompt, isPriceTier, type PriceTier, priceTier, requestPriceTier } from "./cost.ts";
 import { asString, isObject, type JsonObject } from "./json.ts";
 import { MESSAGE_METADATA_SQL } from "./message-storage.ts";
 import { emptyUsage, type Json, type TokenUsage } from "./model.ts";
@@ -8,8 +8,9 @@ import { canonicalModelId, isRecordedModel } from "./model-identity.ts";
 export interface RouteUsage {
   model: string;
   provider: string | null;
-  /** Null when the source names no model, so the tier is not known yet. */
-  tier: PriceTier | null;
+  /** Says only how long the prompt was when `model` is empty. The session's
+   * model then decides the tier. */
+  tier: PriceTier;
   usage: TokenUsage;
   reportedCostUsd: number;
 }
@@ -50,7 +51,8 @@ export function noteRouteUsage(
   if (served.answered !== true && tokens({ usage }) === 0 && reportedCostUsd === 0) {
     return;
   }
-  const tier = served.tier ?? (model === "" ? null : requestPriceTier(model, usage, null));
+  const promptTier = isLongPrompt(usage) ? "long_prompt" : "standard";
+  const tier = served.tier ?? (model === "" ? promptTier : requestPriceTier(model, usage, null));
   let route = routes.find(
     (known) => known.model === model && known.provider === provider && known.tier === tier,
   );
@@ -64,9 +66,11 @@ export function noteRouteUsage(
   route.reportedCostUsd += reportedCostUsd;
 }
 
-/** The `raw_meta` entry a parser adds when its source names providers. */
+/** The `raw_meta` entry a parser adds when its routes say more than its usage
+ * rows: a provider, or a second model that answered without recording usage. */
 export function modelRoutesMeta(routes: readonly RouteUsage[]): JsonObject {
-  return routes.some((route) => route.provider != null)
+  const severalModels = routes.some((route) => route.model !== routes[0]?.model);
+  return routes.some((route) => route.provider != null || (severalModels && tokens(route) === 0))
     ? { [ROUTE_META_KEY]: routes.map((route) => ({ ...route, usage: { ...route.usage } })) }
     : {};
 }
@@ -81,10 +85,16 @@ export function sessionProvider(session: ProviderSession): string | null {
   return recordedRoutes(session).provider;
 }
 
-/** Looks up where a session's requests to a model ran, busiest provider first. */
-export function sessionRoutes(session: ProviderSession): (model: string) => RouteUsage[] {
+export interface SessionRoutes {
+  /** Every ID the routes name. */
+  models: string[];
+  /** Where the requests to a model ran, busiest provider first. */
+  routesOf: (model: string) => RouteUsage[];
+}
+
+export function sessionRoutes(session: ProviderSession): SessionRoutes {
   const { provider, routes } = recordedRoutes(session);
-  return (model) => {
+  const routesOf = (model: string): RouteUsage[] => {
     const own = routes.filter((route) => route.model === model);
     if (own.length === 0) {
       return [unusedRoute(model, coversModel(session, model) ? provider : null)];
@@ -96,6 +106,7 @@ export function sessionRoutes(session: ProviderSession): (model: string) => Rout
     const total = ({ provider: name }: RouteUsage) => served.get(name) ?? 0;
     return own.sort((left, right) => total(right) - total(left));
   };
+  return { models: [...new Set(routes.map((route) => route.model))], routesOf };
 }
 
 /** Every recorded ID and provider behind a session's model, busiest first.
@@ -107,13 +118,13 @@ export function sessionModelRoutes(
   if (!session.model) {
     return [];
   }
+  const { models, routesOf } = sessionRoutes(session);
   const recorded = new Set([
     session.model,
-    ...recordedRoutes(session).routes.map((route) => route.model),
+    ...models,
     ...usedModels.filter((model) => model !== ""),
   ]);
   const id = recorded.size > 1 ? canonicalModelId(session.model) : null;
-  const routesOf = sessionRoutes(session);
   const found = new Map<string, ModelRoute & { tokens: number }>();
   for (const model of recorded) {
     if (model !== session.model && canonicalModelId(model) !== id) {
@@ -190,13 +201,20 @@ function recordedRoutes(session: ProviderSession): {
   routes: RouteUsage[];
 } {
   const [provider, recorded] = JSON.parse(session.providers_json ?? "[]") as Json[];
-  const named = SESSION_PROVIDER_TOOLS.has(session.tool) ? asString(provider) : null;
+  const own = SESSION_PROVIDER_TOOLS.has(session.tool) ? asString(provider) : null;
+  const named = own?.trim() ? own : null;
+  const routes =
+    ROUTE_TOOLS.has(session.tool) && Array.isArray(recorded)
+      ? recorded.flatMap((route) => readRoute(route, session.model ?? ""))
+      : [];
+  const requestsNameNone = routes.every((route) => route.provider == null);
   return {
-    provider: named?.trim() ? named : null,
-    routes:
-      ROUTE_TOOLS.has(session.tool) && Array.isArray(recorded)
-        ? recorded.flatMap((route) => readRoute(route, session.model ?? ""))
-        : [],
+    provider: named,
+    routes: requestsNameNone
+      ? routes.map((route) =>
+          coversModel(session, route.model) ? { ...route, provider: named } : route,
+        )
+      : routes,
   };
 }
 
@@ -205,16 +223,18 @@ function readRoute(value: Json, sessionModel: string): RouteUsage[] {
     return [];
   }
   const model = asString(value.model);
-  const tier = asString(value.tier);
+  const recordedTier = asString(value.tier);
+  const tier = recordedTier != null && isPriceTier(recordedTier) ? recordedTier : "standard";
+  const recorded = isRecordedModel(model);
   const usage = emptyUsage();
   for (const key of USAGE_KEYS) {
     usage[key] = positive(value.usage[key]);
   }
   return [
     {
-      model: isRecordedModel(model) ? model : sessionModel,
+      model: recorded ? model : sessionModel,
       provider: asString(value.provider),
-      tier: tier != null && isPriceTier(tier) ? tier : null,
+      tier: recorded ? tier : priceTier(sessionModel, tier === "long_prompt", null),
       usage,
       reportedCostUsd: positive(value.reportedCostUsd),
     },

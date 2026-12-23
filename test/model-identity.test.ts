@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { defaultPricing, isPriceable } from "../src/cost.ts";
 import {
   canonicalModelId,
+  heaviestModel,
   isFastModeId,
   modelLabel,
   modelRowLabel,
@@ -273,6 +274,35 @@ describe("isFastModeId", () => {
     expect(isFastModeId("claude-opus-4-8[thinking=true,fast=true]")).toBe(true);
     expect(isFastModeId("claude-opus-4-8[thinking=true,fast=false]")).toBe(false);
     expect(isFastModeId("claude-opus-5-5@eu")).toBe(false);
+  });
+});
+
+describe("heaviestModel", () => {
+  test("adds up the spellings of one model and answers with its heaviest", () => {
+    expect(
+      heaviestModel([
+        ["gpt-5.4", { output: 100 }],
+        ["gpt-5.6-sol", { output: 50 }],
+        ["openai/gpt-5.6-sol", { output: 60 }],
+      ]),
+    ).toBe("openai/gpt-5.6-sol");
+  });
+
+  test("breaks a tie by messages, then by which came first", () => {
+    const even = { output: 5, messages: 1 };
+    expect(
+      heaviestModel([
+        ["b", even],
+        ["a", even],
+      ]),
+    ).toBe("b");
+    expect(
+      heaviestModel([
+        ["b", even],
+        ["a", { output: 5, messages: 2 }],
+      ]),
+    ).toBe("a");
+    expect(heaviestModel([])).toBeNull();
   });
 });
 

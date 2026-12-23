@@ -403,7 +403,9 @@ tokens and its cost. Opening a route lists its IDs as recorded. A session that s
 to each one it used. The route is the provider the source recorded, or else a
 gateway or host the ID itself names, such as `openrouter/`. A maker's name
 alone, such as `openai/`, is not a route, because gateways write it too. When
-neither says, the popover reads "Not recorded". Reasoning tokens are recorded
+neither says, the popover reads "Not recorded". Usage that names no model
+counts under the session's recorded ID, so its route comes from that ID alone
+and never from the provider another request named. Reasoning tokens are recorded
 per session and stay with the session's label.
 
 Costs use the current [pricing table](pricing.md). Every sync reconciles

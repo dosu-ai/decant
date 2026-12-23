@@ -217,10 +217,6 @@ export function stepPiLine(
         case "assistant": {
           const model = asString(message.model) ?? state.currentModel;
           const blocks = assistantBlocks(message.content);
-          const error = asString(message.errorMessage);
-          if (error != null && error !== "") {
-            blocks.push(block(blocks.length, "text", { text: error }));
-          }
           const usage = billed(message.usage);
           const provider = providerOf(state, model, message.provider);
           if (!entryIsCopy) {
@@ -228,6 +224,10 @@ export function stepPiLine(
           }
           if (model != null && usage != null) {
             addModelOutput(state.outputByModel, model, usage.output);
+          }
+          const error = asString(message.errorMessage);
+          if (error != null && error !== "") {
+            blocks.push(block(blocks.length, "text", { text: error }));
           }
           collectEffort(state.efforts, message.thinkingLevel);
           return {

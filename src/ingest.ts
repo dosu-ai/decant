@@ -88,9 +88,11 @@ import { regenerate as regenerateRecommendations } from "./recommendations.ts";
 import { resolveProjectRemotes } from "./repo-remote.ts";
 import { purgeDeletedSearchText } from "./search-purge.ts";
 import {
+  atifDocumentPath,
   atifSubagentFiles,
   deletedSha256,
   extendTombstoneToPathIdentity,
+  hashDeletedContent,
   hashDeletedFile,
   inheritDeletedSessionTombstone,
   isDeletedAtifFile,
@@ -1866,22 +1868,17 @@ function syncAtifFile(db: Database, file: SourceFile): SessionSyncOutcome {
   let root: ParsedSession | null = null;
   const rootId = document.sessions.find((session) => session.key == null)?.parsed.session
     .sourceSessionId;
+  const rootHash = withDeletedSha256(changeKey, hashDeletedContent(content));
   const preparedRoot: Prepared = {
     file,
     lineCount: lineCount(content),
     mtime,
     size: stats.size,
-    hash: changeKey,
+    hash: rootHash,
   };
   const rootSession = document.sessions.find((session) => session.key == null)?.parsed.session;
   if (rootSession != null && !tombstoneDeletedAtifId(db, preparedRoot, rootSession)) {
-    const digest = stats.size > 0 ? hashDeletedFile(file.path) : null;
-    writeIngestSource(
-      db,
-      { ...preparedRoot, hash: withDeletedSha256(preparedRoot.hash, digest) },
-      null,
-      "skipped_deleted",
-    );
+    writeIngestSource(db, preparedRoot, null, "skipped_deleted");
     return { kind: "tombstoned" };
   }
   const superseded =
@@ -2991,9 +2988,6 @@ function followDeletedNoRecordsMove(db: Database, prepared: Prepared): string | 
     return null;
   }
   deleteSourceRecords(db, path);
-  for (const extra of origins.slice(1)) {
-    deleteSourceRecords(db, extra.path);
-  }
   runStatement(db, "DELETE FROM ingest_checkpoint WHERE path = ?1", [origin.path]);
   runStatement(db, "UPDATE ingest_source SET path = ?2 WHERE path = ?1", [origin.path, path]);
   runStatement(db, "UPDATE ingest_issue SET source_path = ?2 WHERE source_path = ?1", [
@@ -3121,13 +3115,15 @@ function writeIngestedFileInTx(
         true,
         affectedSessionIds,
       );
+  const regularFile =
+    prepared.file.opencode == null &&
+    prepared.file.hermes == null &&
+    prepared.file.tool !== "cursor" &&
+    (prepared.file.tool !== "atif" || atifDocumentPath(prepared.file.path) === prepared.file.path);
   if (sessionId == null) {
     runStatement(db, "DELETE FROM ingest_issue WHERE source_path = ?1", [prepared.file.path]);
     runStatement(db, "DELETE FROM ingest_checkpoint WHERE path = ?1", [prepared.file.path]);
-    const digest =
-      prepared.size > 0 && !prepared.file.path.includes("#")
-        ? hashDeletedFile(prepared.file.path)
-        : null;
+    const digest = prepared.size > 0 && regularFile ? hashDeletedFile(prepared.file.path) : null;
     writeIngestSource(
       db,
       { ...prepared, hash: withDeletedSha256(prepared.hash, digest) },
@@ -3140,7 +3136,18 @@ function writeIngestedFileInTx(
   runStatement(db, "DELETE FROM ingest_issue WHERE source_path = ?1", [prepared.file.path]);
   insertIngestIssues(db, prepared.file.path, parsed.issues);
   const status = parsed.issues.length === 0 ? "ok" : "ok_with_issues";
-  writeIngestSource(db, prepared, sessionId, status);
+  const livePrepared =
+    regularFile &&
+    prepared.size > 0 &&
+    tool !== "claude_code" &&
+    tool !== "atif" &&
+    sourceSessionId === fallbackSessionId(prepared.file)
+      ? {
+          ...prepared,
+          hash: withDeletedSha256(prepared.hash, hashDeletedFile(prepared.file.path)),
+        }
+      : prepared;
+  writeIngestSource(db, livePrepared, sessionId, status);
   if (checkpointFull != null && artifactOut?.value != null) {
     buildAndPersistCheckpointAfterFullWrite(
       db,

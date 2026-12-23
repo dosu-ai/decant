@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, sep } from "node:path";
 import { releaseBilledRequests } from "./billed-requests.ts";
 import { withImmediateTransaction } from "./db.ts";
@@ -80,6 +80,13 @@ export function hashDeletedFile(path: string): string | null {
   } catch {
     return null;
   }
+}
+
+export function hashDeletedContent(content: string | Uint8Array): string | null {
+  if (content.length === 0) {
+    return null;
+  }
+  return createHash("sha256").update(content).digest("hex");
 }
 
 export function deletedSha256(hash: string | null | undefined): string | null {
@@ -223,14 +230,12 @@ function movedDeletedSourcePath(
   if (digest == null) {
     return null;
   }
-  const matched = vanished.filter((row) => deletedSha256(row.hash) === digest);
-  if (matched.length === 0) {
+  const origin = vanished.find((row) => deletedSha256(row.hash) === digest);
+  if (origin == null) {
     return null;
   }
-  for (const old of matched) {
-    db.query("DELETE FROM ingest_source WHERE path = ?1").run(old.path);
-  }
-  return matched[0]?.path ?? null;
+  db.query("DELETE FROM ingest_source WHERE path = ?1").run(origin.path);
+  return origin.path;
 }
 
 /**
@@ -283,20 +288,6 @@ export function isDeletedAtifFile(db: Database, file: AtifFile): boolean {
   );
 }
 
-function hasDeletedAtifRun(db: Database, path: string): boolean {
-  const runPrefix = `${JSON.stringify(["run", path]).slice(0, -1)},`;
-  return (
-    db
-      .query(
-        `SELECT 1 FROM session_user_state
-          WHERE tool = ?1 AND state = 'deleted'
-            AND source_session_id >= ?2 AND source_session_id < ?2 || char(0x10ffff)
-          LIMIT 1`,
-      )
-      .get(ATIF_FILE_TOMBSTONE_TOOL, runPrefix) != null
-  );
-}
-
 function isDeletedAtifPath(db: Database, path: string): boolean {
   return (
     db
@@ -336,7 +327,7 @@ function deletedAtifPathsWithSameContent(
         matched.push({ path: old.path, contentMatched: true });
       }
     } else if (old.hash === hash) {
-      matched.push({ path: old.path, contentMatched: !hasDeletedAtifRun(db, old.path) });
+      matched.push({ path: old.path, contentMatched: false });
     }
   }
   return matched;
@@ -404,7 +395,7 @@ function isSameTrajectory(named: AtifIds, file: AtifIds): boolean {
 }
 
 /** An embedded trajectory's path is its file's path, `#`, and a key. */
-function atifDocumentPath(sourcePath: string): string {
+export function atifDocumentPath(sourcePath: string): string {
   return /^(.*?\.json)#/s.exec(sourcePath)?.[1] ?? sourcePath;
 }
 
@@ -694,10 +685,16 @@ function clearUnownedSources(db: Database, paths: readonly string[]): void {
   ).run(JSON.stringify(paths));
   const targetRows = db
     .query(
-      `SELECT path, size, hash FROM ingest_source
+      `SELECT path, tool, size, mtime, hash FROM ingest_source
         WHERE session_id IS NULL AND path IN (${deletedPaths})`,
     )
-    .all(JSON.stringify(paths)) as { path: string; size: number; hash: string | null }[];
+    .all(JSON.stringify(paths)) as {
+    path: string;
+    tool: string;
+    size: number;
+    mtime: number | null;
+    hash: string | null;
+  }[];
   const update = db.prepare(
     `UPDATE ingest_source
      SET status = 'skipped_deleted',
@@ -708,12 +705,50 @@ function clearUnownedSources(db: Database, paths: readonly string[]): void {
   );
   try {
     for (const row of targetRows) {
-      const digest =
-        row.size > 0 && atifDocumentPath(row.path) === row.path ? hashDeletedFile(row.path) : null;
-      update.run(row.path, withDeletedSha256(row.hash, digest));
+      let nextHash = row.hash;
+      if (
+        deletedSha256(row.hash) == null &&
+        row.size > 0 &&
+        row.tool !== "opencode" &&
+        row.tool !== "hermes" &&
+        row.tool !== "cursor" &&
+        (row.tool !== "atif" || atifDocumentPath(row.path) === row.path)
+      ) {
+        const digest = hashUnchangedDeletedFile(row);
+        nextHash = withDeletedSha256(row.hash, digest);
+      }
+      update.run(row.path, nextHash);
     }
   } finally {
     update.finalize();
+  }
+}
+
+function hashUnchangedDeletedFile(row: {
+  path: string;
+  tool: string;
+  size: number;
+  mtime: number | null;
+  hash: string | null;
+}): string | null {
+  try {
+    const st = statSync(row.path);
+    if (st.size !== row.size) {
+      return null;
+    }
+    if (row.mtime != null && Math.floor(st.mtimeMs / 1000) !== row.mtime) {
+      return null;
+    }
+    if (
+      row.tool === "atif" &&
+      row.hash?.startsWith("mtime-ms:") === true &&
+      row.hash !== `mtime-ms:${st.mtimeMs}`
+    ) {
+      return null;
+    }
+    return hashDeletedFile(row.path);
+  } catch {
+    return null;
   }
 }
 

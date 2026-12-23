@@ -9,8 +9,10 @@ import {
   openSync,
   type Stats,
 } from "node:fs";
+import { dirname, isAbsolute, join } from "node:path";
 import { getDecantLogger } from "./logging.ts";
 import { formatMcpServer, mcpServerOrigin } from "./mcp-names.ts";
+import { decodeMessageRaw } from "./message-storage.ts";
 import { canonicalModelId } from "./model-identity.ts";
 import schemaSql from "./schema.sql" with { type: "text" };
 import {
@@ -28,7 +30,7 @@ import {
   SYNC_STATE_RECOMMENDATIONS_PENDING,
 } from "./sync-state.ts";
 
-export const LATEST_SCHEMA_VERSION = 42;
+export const LATEST_SCHEMA_VERSION = 43;
 
 const logger = getDecantLogger("db");
 let expectedSchemaManifest: SchemaManifest | null = null;
@@ -1097,6 +1099,23 @@ function migrate(db: Database, current: number): void {
         "INSERT INTO schema_migrations (version, applied_at) VALUES (42, datetime('now'))",
       ).run();
     }
+    if (current < 43) {
+      const backfillColumns: Record<string, string[]> = {
+        session: ["id", "tool", "source_path", "parent_session_id", "raw_meta"],
+        message: ["session_id", "raw"],
+        sync_state: ["key", "value"],
+      };
+      const canBackfillAtif = Object.entries(backfillColumns).every(([table, columns]) =>
+        columns.every((column) => hasColumn(db, table, column)),
+      );
+      if (canBackfillAtif) {
+        backfillAtifSubagentRefIds(db);
+        clearMismatchedAtifParentLinks(db);
+      }
+      db.query(
+        "INSERT INTO schema_migrations (version, applied_at) VALUES (43, datetime('now'))",
+      ).run();
+    }
     assertSchemaMatchesBaseline(db);
     assertContiguousMigrationHistory(db, LATEST_SCHEMA_VERSION);
     db.exec("COMMIT;");
@@ -1344,6 +1363,136 @@ function keepModelSignalOfArchivedSessions(db: Database, before: readonly Stored
     `INSERT OR REPLACE INTO recommendation(${columns.join(", ")})
      VALUES (${columns.map(() => "?").join(", ")})`,
   ).run(...Object.values(kept));
+}
+
+function backfillAtifSubagentRefIds(db: Database): void {
+  const rows = db
+    .query<{ id: number; source_path: string | null; raw_meta: string | null }, []>(
+      "SELECT id, source_path, raw_meta FROM session WHERE tool = 'atif' AND raw_meta IS NOT NULL",
+    )
+    .all();
+  if (rows.length === 0) {
+    return;
+  }
+  const str = (value: unknown): string | null =>
+    typeof value === "string" && value !== "" ? value : null;
+  const obj = (value: unknown): Record<string, unknown> | null =>
+    value != null && typeof value === "object" && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : null;
+  const parse = (raw: string | null): Record<string, unknown> | null => {
+    if (raw == null) {
+      return null;
+    }
+    try {
+      return obj(JSON.parse(raw) as unknown);
+    } catch {
+      return null;
+    }
+  };
+  const docPath = (sourcePath: string): string =>
+    /^(.*?\.json)#/s.exec(sourcePath)?.[1] ?? sourcePath;
+  const resolveRefPath = (refPath: string, sourcePath: string | null): string => {
+    if (sourcePath == null || isAbsolute(refPath) || /^[a-z][a-z0-9+.-]*:\/\//i.test(refPath)) {
+      return refPath;
+    }
+    return join(dirname(docPath(sourcePath)), refPath);
+  };
+  const readMessages = db.prepare("SELECT raw FROM message WHERE session_id = ?1");
+  const updateRawMeta = db.prepare("UPDATE session SET raw_meta = ?2 WHERE id = ?1");
+  try {
+    for (const row of rows) {
+      const meta = parse(row.raw_meta);
+      const refs = meta?.subagentFileRefs;
+      if (meta == null || !Array.isArray(refs) || refs.length === 0) {
+        continue;
+      }
+      const needsBackfill = refs.some((ref) => {
+        const record = obj(ref);
+        return record != null && str(record.trajectoryId) == null && str(record.sessionId) == null;
+      });
+      if (!needsBackfill) {
+        continue;
+      }
+      const extracted = new Map<
+        string,
+        { trajectoryId: string | null; sessionId: string | null }[]
+      >();
+      const messages = readMessages.all(row.id) as { raw: string | Uint8Array | null }[];
+      for (const message of messages) {
+        if (message.raw == null) {
+          continue;
+        }
+        let step: Record<string, unknown> | null = null;
+        try {
+          step = obj(JSON.parse(decodeMessageRaw(message.raw)) as unknown);
+        } catch {
+          continue;
+        }
+        const results = obj(step?.observation)?.results;
+        if (!Array.isArray(results)) {
+          continue;
+        }
+        for (const result of results) {
+          const rawRefs = obj(result)?.subagent_trajectory_ref;
+          const refList = Array.isArray(rawRefs) ? rawRefs : obj(rawRefs) != null ? [rawRefs] : [];
+          for (const rawRef of refList) {
+            const refObj = obj(rawRef);
+            const rawPath = str(refObj?.trajectory_path);
+            if (rawPath == null) {
+              continue;
+            }
+            const resolved = resolveRefPath(rawPath, row.source_path);
+            const entry = {
+              trajectoryId: str(refObj?.trajectory_id),
+              sessionId: str(refObj?.session_id),
+            };
+            const list = extracted.get(resolved);
+            if (list == null) {
+              extracted.set(resolved, [entry]);
+            } else {
+              list.push(entry);
+            }
+          }
+        }
+      }
+      if (extracted.size === 0) {
+        continue;
+      }
+      const seenPerPath = new Map<string, number>();
+      let changed = false;
+      const nextRefs = refs.map((ref) => {
+        const record = obj(ref);
+        if (record == null) {
+          return ref;
+        }
+        const path = str(record.path);
+        if (path == null || str(record.trajectoryId) != null || str(record.sessionId) != null) {
+          return ref;
+        }
+        const list = extracted.get(path);
+        const idx = seenPerPath.get(path) ?? 0;
+        const found = list?.[idx] ?? list?.[0];
+        seenPerPath.set(path, idx + 1);
+        if (found == null || (found.trajectoryId == null && found.sessionId == null)) {
+          return ref;
+        }
+        changed = true;
+        const { ids: _legacyIds, ...rest } = record;
+        return {
+          ...rest,
+          ...(found.trajectoryId != null ? { trajectoryId: found.trajectoryId } : {}),
+          ...(found.sessionId != null ? { sessionId: found.sessionId } : {}),
+        };
+      });
+      if (changed) {
+        updateRawMeta.run(row.id, JSON.stringify({ ...meta, subagentFileRefs: nextRefs }));
+      }
+    }
+  } finally {
+    readMessages.finalize();
+    updateRawMeta.finalize();
+  }
 }
 
 function clearMismatchedAtifParentLinks(db: Database): void {

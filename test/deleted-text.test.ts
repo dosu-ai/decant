@@ -1033,6 +1033,76 @@ describe("deleting a session", () => {
         expect(leftovers(db)).toEqual({});
       });
     });
+
+    test("does not tombstone a same-length replacement ATIF file written before deletion", () => {
+      withAtif(({ db, dir, write, remove, ids, resync }) => {
+        const original = JSON.stringify(
+          trajectory(DELETED.prompt, { trajectory_id: "one", session_id: "run-1" }),
+        );
+        const replacementBase = trajectory("kept-replacement");
+        const pad = Math.max(0, original.length - JSON.stringify(replacementBase).length);
+        const replacement = JSON.stringify(trajectory(`kept-replacement${" ".repeat(pad)}`));
+        expect(replacement.length).toBe(original.length);
+        write("trajectory.json", JSON.parse(original));
+        writeFileSync(join(dir, "trajectory.json"), replacement);
+        remove("one");
+        renameSync(join(dir, "trajectory.json"), join(dir, "replacement.json"));
+        resync();
+        expect(ids()).toHaveLength(1);
+        expect(leftovers(db)).toEqual({});
+      });
+    });
+
+    test("migration 43 backfills ATIF subagent ref IDs from archived messages and detaches mismatched children", () => {
+      const base = freshConfig();
+      const atifDir = base.atifDir ?? join(dirname(base.dbPath), "atif");
+      const config: Config = { ...base, atifDir };
+      mkdirSync(atifDir, { recursive: true });
+      const db = openDb(config.dbPath);
+      writeFileSync(
+        join(atifDir, "gone.json"),
+        JSON.stringify(
+          trajectory(DELETED.prompt, {
+            trajectory_id: "gone",
+            ...refersTo("summary.json", { trajectory_id: "old", session_id: "shared-run" }),
+          }),
+        ),
+      );
+      writeFileSync(
+        join(atifDir, "summary.json"),
+        JSON.stringify(
+          trajectory("kept child", { trajectory_id: "new", session_id: "shared-run" }),
+        ),
+      );
+      sync(db, config);
+      const parentId = sessionId(db, "gone");
+      const childId = sessionId(db, "new");
+      // Simulate a v36 archive whose subagentFileRefs lacked IDs and linked the child by path.
+      db.query(
+        `UPDATE session
+            SET raw_meta = json_set(raw_meta, '$.subagentFileRefs', json(?1))
+          WHERE id = ?2`,
+      ).run(JSON.stringify([{ path: join(atifDir, "summary.json") }]), parentId);
+      db.query("UPDATE session SET is_subagent = 1, parent_session_id = ?1 WHERE id = ?2").run(
+        parentId,
+        childId,
+      );
+      db.exec("DELETE FROM schema_migrations WHERE version >= 42");
+      rmSync(join(atifDir, "gone.json"));
+      closeDb(db);
+
+      const reopened = openDb(config.dbPath);
+      setSessionUserState(reopened, parentId, "deleted");
+      purgeDeletedSearchText(reopened);
+      const remaining = (
+        reopened
+          .query("SELECT source_session_id FROM session ORDER BY source_session_id")
+          .all() as { source_session_id: string }[]
+      ).map((row) => row.source_session_id);
+      expect(remaining).toEqual(["new"]);
+      expect(columnsHolding(reopened, DELETED.prompt)).toEqual([]);
+      closeDb(reopened);
+    });
   });
 
   test("takes a grandchild that was read before its parent", () => {
@@ -2034,6 +2104,86 @@ test("keeps an unrelated same-size same-second Claude, Gemini, or Copilot log af
       source_session_id: string;
     }[];
     expect(rows.map((row) => row.source_session_id)).toEqual([entry.expectedId]);
+    closeDb(db);
+  }
+});
+
+test("stays away when a headerless Copilot file moves before deletion, with duplicates, or under a # folder", () => {
+  const copilotHeaderless = readFileSync(
+    join(import.meta.dir, "../fixtures/copilot/sample/events.jsonl"),
+    "utf8",
+  )
+    .split("\n")
+    .slice(1, 6)
+    .join("\n")
+    .concat("\n")
+    .replace("hello, please fix the greeting in README.md", DELETED.prompt);
+
+  // 1. Move before deletion
+  {
+    const config = freshConfig();
+    mkdirSync(dirname(config.dbPath), { recursive: true });
+    const db = openDb(config.dbPath);
+    const p1 = join(config.copilotDir, "one", "events.jsonl");
+    const p2 = join(config.copilotDir, "two", "events.jsonl");
+    mkdirSync(dirname(p1), { recursive: true });
+    mkdirSync(dirname(p2), { recursive: true });
+    writeFileSync(p1, copilotHeaderless);
+    sync(db, config);
+    renameSync(p1, p2);
+    setSessionUserState(db, nextSession(db) as number, "deleted");
+    sync(db, config);
+    purgeDeletedSearchText(db);
+    expect(columnsHolding(db, DELETED.prompt)).toEqual([]);
+    closeDb(db);
+  }
+
+  // 2. Two identical deleted logs both moved before one sync
+  {
+    const config = freshConfig();
+    mkdirSync(dirname(config.dbPath), { recursive: true });
+    const db = openDb(config.dbPath);
+    const a1 = join(config.copilotDir, "a1", "events.jsonl");
+    const a2 = join(config.copilotDir, "a2", "events.jsonl");
+    const b1 = join(config.copilotDir, "b1", "events.jsonl");
+    const b2 = join(config.copilotDir, "b2", "events.jsonl");
+    for (const p of [a1, a2, b1, b2]) {
+      mkdirSync(dirname(p), { recursive: true });
+    }
+    writeFileSync(a1, copilotHeaderless);
+    writeFileSync(b1, copilotHeaderless);
+    sync(db, config);
+    for (let next = nextSession(db); next != null; next = nextSession(db)) {
+      setSessionUserState(db, next, "deleted");
+    }
+    renameSync(a1, a2);
+    renameSync(b1, b2);
+    sync(db, config);
+    purgeDeletedSearchText(db);
+    expect(columnsHolding(db, DELETED.prompt)).toEqual([]);
+    closeDb(db);
+  }
+
+  // 3. Literal '#' in Copilot source directory name
+  {
+    const base = freshConfig();
+    const config: Config = {
+      ...base,
+      copilotDir: join(dirname(base.dbPath), "copilot#folder"),
+    };
+    mkdirSync(dirname(config.dbPath), { recursive: true });
+    const db = openDb(config.dbPath);
+    const p1 = join(config.copilotDir, "one", "events.jsonl");
+    const p2 = join(config.copilotDir, "two", "events.jsonl");
+    mkdirSync(dirname(p1), { recursive: true });
+    mkdirSync(dirname(p2), { recursive: true });
+    writeFileSync(p1, copilotHeaderless);
+    sync(db, config);
+    setSessionUserState(db, nextSession(db) as number, "deleted");
+    renameSync(p1, p2);
+    sync(db, config);
+    purgeDeletedSearchText(db);
+    expect(columnsHolding(db, DELETED.prompt)).toEqual([]);
     closeDb(db);
   }
 });

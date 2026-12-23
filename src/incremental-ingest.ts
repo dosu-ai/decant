@@ -100,6 +100,7 @@ import {
 } from "./sources/pi.ts";
 import {
   diagnosticRawLine,
+  isRecordLine,
   jsonProblem,
   MAX_RECORD_BYTES,
   nullRecord,
@@ -2343,6 +2344,7 @@ export interface FullParseWithCheckpointResult {
   stepper: ClaudeStepperState | CodexStepperState | PiStepperState;
   prefixHash: string;
   externalKey: string;
+  holdsRecords: boolean;
 }
 
 export type FullParseFromFdResult =
@@ -2352,8 +2354,14 @@ export type FullParseFromFdResult =
 
 function parseFullForCheckpointCore(
   input: Omit<FullParseWithCheckpointInput, "rawBuffer">,
-  readLines: (onLine: (line: string, lineNo: number) => void) => FdScan,
+  scanLines: (onLine: (line: string, lineNo: number) => void) => FdScan,
 ): FullParseFromFdResult {
+  let holdsRecords = false;
+  const readLines = (onLine: (line: string, lineNo: number) => void): FdScan =>
+    scanLines((line, lineNo) => {
+      holdsRecords ||= isRecordLine(line);
+      onLine(line, lineNo);
+    });
   const issues: Issue[] = [];
   const messages: NormalizedMessage[] = [];
   let stepper: ClaudeStepperState | CodexStepperState | PiStepperState;
@@ -2482,6 +2490,7 @@ function parseFullForCheckpointCore(
       stepper,
       prefixHash: scan.prefixHash,
       externalKey,
+      holdsRecords,
     },
   };
 }

@@ -13,7 +13,7 @@ import {
   summarizeReasoningEfforts,
   type TokenUsage,
 } from "../model.ts";
-import { heaviestModel, keepsModelRoutePrefix } from "../model-identity.ts";
+import { heaviestModel, keepsModelRoutePrefix, openRouterRouterId } from "../model-identity.ts";
 import {
   modelRoutesMeta,
   noteRouteUsage,
@@ -670,6 +670,10 @@ export function vscodeModelId(identifier: string | null): string | null {
   }
   if (keepsModelRoutePrefix(trimmed)) {
     return trimmed;
+  }
+  const router = openRouterRouterId(trimmed);
+  if (router != null) {
+    return router;
   }
   return trimmed.slice(trimmed.lastIndexOf("/") + 1) || trimmed;
 }

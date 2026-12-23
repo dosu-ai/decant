@@ -503,21 +503,30 @@ describe("VS Code naming helpers", () => {
     expect(vscodeModelId("vllm/glm-5.4")).toBe("vllm/glm-5.4");
     expect(vscodeModelId("openrouter/~openai/gpt-5.6-sol")).toBe("openrouter/~openai/gpt-5.6-sol");
     expect(vscodeModelId("openrouter/auto")).toBe("openrouter/auto");
+    expect(vscodeModelId("openrouter/openrouter/auto")).toBe("openrouter/auto");
+    expect(vscodeModelId("openrouter/Team/openrouter/auto")).toBe("openrouter/auto");
+    expect(vscodeModelId("openrouter/openrouter/free")).toBe("openrouter/free");
     expect(vscodeModelId("gpt-5.4")).toBe("gpt-5.4");
     expect(vscodeModelId("")).toBeNull();
     expect(vscodeModelId("   ")).toBeNull();
   });
 
-  test("does not treat openrouter/auto as Copilot auto routing", () => {
-    const { session } = parseVscodeCopilotSession(
-      "router",
-      logWith({
-        modelId: "openrouter/auto",
-        response: [{ value: "hello" }],
-        result: { metadata: { resolvedModel: "gpt-5.6-sol" } },
-      }),
-    );
-    expect(session.model).toBe("openrouter/auto");
+  test("does not treat OpenRouter routers as Copilot auto routing", () => {
+    for (const modelId of [
+      "openrouter/auto",
+      "openrouter/openrouter/auto",
+      "openrouter/Team/openrouter/auto",
+    ]) {
+      const { session } = parseVscodeCopilotSession(
+        "router",
+        logWith({
+          modelId,
+          response: [{ value: "hello" }],
+          result: { metadata: { resolvedModel: "gpt-5.6-sol" } },
+        }),
+      );
+      expect(session.model).toBe("openrouter/auto");
+    }
   });
 
   test("turns serialized URIs into paths", () => {
@@ -676,7 +685,7 @@ describe("VS Code Copilot discovery and ingest", () => {
     const root = freshDir();
     const userDir = join(root, "Code", "User");
     const chats = join(userDir, "globalStorage", "emptyWindowChatSessions");
-    const writeSession = (id: string, modelId: string) =>
+    const writeSession = (id: string, modelId: string, extra: Record<string, unknown> = {}) =>
       write(
         join(chats, `${id}.jsonl`),
         logWith({
@@ -685,6 +694,7 @@ describe("VS Code Copilot discovery and ingest", () => {
           promptTokens: 1_000_000,
           completionTokens: 100_000,
           response: [{ value: `answer from ${id}` }],
+          ...extra,
         }).replace('"sessionId":"case-session"', `"sessionId":"${id}"`),
       );
     writeSession("hosted", "copilot/gpt-5.6-sol");
@@ -692,13 +702,19 @@ describe("VS Code Copilot discovery and ingest", () => {
     writeSession("local-lmstudio", "lmstudio/gpt-5.6-sol");
     writeSession("ollama-cloud", "ollama/gpt-5.6-sol:cloud");
     writeSession("moving-alias", "openrouter/~openai/gpt-5.6-sol");
+    writeSession("nested-router-resolved", "openrouter/openrouter/auto", {
+      result: { metadata: { resolvedModel: "gpt-5.6-sol" } },
+    });
+    writeSession("grouped-router-plain", "openrouter/Team/openrouter/auto");
+    writeSession("nested-free-router", "openrouter/openrouter/free");
+    writeSession("copilot-auto", "copilot/auto");
 
     const db = openDb(join(root, "archive.db"));
     try {
       const ingestConfig = config(root, { vscodeCopilotDir: userDir });
       expect(sync(db, ingestConfig)).toMatchObject({
-        scanned: 5,
-        ingested: 5,
+        scanned: 9,
+        ingested: 9,
         issues: 0,
         failed: 0,
       });
@@ -724,8 +740,27 @@ describe("VS Code Copilot discovery and ingest", () => {
         estimated_cost_usd: 0,
         model_routes: [{ model: "openrouter/~openai/gpt-5.6-sol", provider: "openrouter" }],
       });
+      expect(byId.get("nested-router-resolved")).toMatchObject({
+        model: "openrouter/auto",
+        estimated_cost_usd: 0,
+        model_routes: [{ model: "openrouter/auto", provider: "openrouter" }],
+      });
+      expect(byId.get("grouped-router-plain")).toMatchObject({
+        model: "openrouter/auto",
+        estimated_cost_usd: 0,
+        model_routes: [{ model: "openrouter/auto", provider: "openrouter" }],
+      });
+      expect(byId.get("nested-free-router")).toMatchObject({
+        model: "openrouter/free",
+        estimated_cost_usd: 0,
+        model_routes: [{ model: "openrouter/free", provider: "openrouter" }],
+      });
+      expect(byId.get("copilot-auto")).toMatchObject({
+        model: "auto",
+        estimated_cost_usd: 0,
+      });
 
-      // Model filter for hosted GPT-5.6 Sol matches only hosted + ollama:cloud, never local builds or moving aliases.
+      // Model filter for hosted GPT-5.6 Sol matches only hosted + ollama:cloud, never local builds, aliases, or routers.
       expect(
         listSessions(db, { model: "gpt-5.6-sol" })
           .map((s) => s.source_session_id)
@@ -734,16 +769,30 @@ describe("VS Code Copilot discovery and ingest", () => {
       expect(
         listSessions(db, { model: "ollama/gpt-5.6-sol" }).map((s) => s.source_session_id),
       ).toEqual(["local-ollama"]);
+      expect(
+        listSessions(db, { model: "openrouter/auto" })
+          .map((s) => s.source_session_id)
+          .sort(),
+      ).toEqual(["grouped-router-plain", "nested-router-resolved"]);
+      expect(listSessions(db, { model: "auto" }).map((s) => s.source_session_id)).toEqual([
+        "copilot-auto",
+      ]);
 
-      // Breakdown keeps hosted GPT-5.6 Sol, each local build, and the moving alias in distinct rows.
+      // Breakdown keeps hosted GPT-5.6 Sol, local builds, moving aliases, OpenRouter routers, and Copilot auto apart.
       const rows = new Map(byDimension(db, "model").map((row) => [row.key, row]));
       expect([...rows.keys()].sort()).toEqual([
+        "auto",
         "gpt-5.6-sol",
         "lmstudio/gpt-5.6-sol",
         "ollama/gpt-5.6-sol",
+        "openrouter/auto",
+        "openrouter/free",
         "~openai/gpt-5.6-sol",
       ]);
       expect(rows.get("gpt-5.6-sol")?.sessions).toBe(2);
+      expect(rows.get("openrouter/auto")?.sessions).toBe(2);
+      expect(rows.get("openrouter/auto")?.estimated_cost_usd).toBe(0);
+      expect(rows.get("openrouter/free")?.estimated_cost_usd).toBe(0);
       expect(rows.get("ollama/gpt-5.6-sol")?.estimated_cost_usd).toBe(0);
       expect(rows.get("lmstudio/gpt-5.6-sol")?.estimated_cost_usd).toBe(0);
       expect(rows.get("~openai/gpt-5.6-sol")?.estimated_cost_usd).toBe(0);
@@ -753,7 +802,7 @@ describe("VS Code Copilot discovery and ingest", () => {
         "UPDATE session SET model = 'gpt-5.6-sol', estimated_cost_usd = 99 WHERE source_session_id = 'local-ollama'",
       ).run();
       db.query("UPDATE ingest_source SET ingest_revision = ?1").run(INGEST_PIPELINE_REVISION - 1);
-      expect(sync(db, ingestConfig)).toMatchObject({ scanned: 5, ingested: 5, failed: 0 });
+      expect(sync(db, ingestConfig)).toMatchObject({ scanned: 9, ingested: 9, failed: 0 });
       expect(
         listSessions(db, { model: "ollama/gpt-5.6-sol" }).map((s) => ({
           id: s.source_session_id,

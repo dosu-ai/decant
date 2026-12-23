@@ -88,7 +88,6 @@ import { regenerate as regenerateRecommendations } from "./recommendations.ts";
 import { resolveProjectRemotes } from "./repo-remote.ts";
 import { purgeDeletedSearchText } from "./search-purge.ts";
 import {
-  atifDocumentPath,
   atifSubagentFiles,
   deletedSha256,
   extendTombstoneToPathIdentity,
@@ -96,6 +95,7 @@ import {
   hashDeletedFile,
   inheritDeletedSessionTombstone,
   isDeletedAtifFile,
+  isEmbeddedAtifMeta,
   isRenamedDeletedSession,
   tombstoneAtifRun,
   tombstoneUnusedIdentity,
@@ -3119,7 +3119,7 @@ function writeIngestedFileInTx(
     prepared.file.opencode == null &&
     prepared.file.hermes == null &&
     prepared.file.tool !== "cursor" &&
-    (prepared.file.tool !== "atif" || atifDocumentPath(prepared.file.path) === prepared.file.path);
+    !(prepared.file.tool === "atif" && isEmbeddedAtifMeta(parsed.session.rawMeta));
   if (sessionId == null) {
     runStatement(db, "DELETE FROM ingest_issue WHERE source_path = ?1", [prepared.file.path]);
     runStatement(db, "DELETE FROM ingest_checkpoint WHERE path = ?1", [prepared.file.path]);

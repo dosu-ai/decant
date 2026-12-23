@@ -911,6 +911,94 @@ describe("deleting a session", () => {
         expect({ left: leftovers(db), ids: ids() }).toEqual({ left: {}, ids: [] });
       });
     });
+
+    test("stays away when the file moves over an already-indexed blank file", () => {
+      withAtif(({ db, dir, write, remove, ids, resync }) => {
+        writeFileSync(join(dir, "other.atif.json"), "");
+        write("trajectory.json", trajectory(DELETED.prompt, { session_id: "run-a" }));
+        remove("run-a");
+        renameSync(join(dir, "trajectory.json"), join(dir, "other.atif.json"));
+        resync();
+        expect({ left: leftovers(db), ids: ids() }).toEqual({ left: {}, ids: [] });
+      });
+    });
+
+    test("keeps an unrelated ID-less file that matches a removed deleted file's size and mtime", () => {
+      withAtif(({ db, dir, remove, ids, resync }) => {
+        const old = JSON.stringify(
+          trajectory(DELETED.prompt, { trajectory_id: "one", session_id: "unique-run" }),
+        );
+        const freshObj = trajectory("kept");
+        const baseLen = JSON.stringify(freshObj).length;
+        const pad = Math.max(0, old.length - baseLen);
+        const fresh = JSON.stringify(trajectory(`kept${" ".repeat(pad)}`));
+        expect(fresh.length).toBe(old.length);
+        const oldPath = join(dir, "trajectory.json");
+        const freshPath = join(dir, "other.json");
+        writeFileSync(oldPath, old);
+        utimesSync(oldPath, 1_700_000_000, 1_700_000_000);
+        resync();
+        remove("one");
+        rmSync(oldPath);
+        writeFileSync(freshPath, fresh);
+        utimesSync(freshPath, 1_700_000_000, 1_700_000_000);
+        resync();
+        expect(ids()).toHaveLength(1);
+        expect(leftovers(db)).toEqual({});
+      });
+    });
+
+    test("keeps a trajectory whose path another parent named for a different ID", () => {
+      withAtif(({ db, write, remove, ids }) => {
+        write(
+          "gone.json",
+          trajectory(DELETED.prompt, {
+            trajectory_id: "gone",
+            ...refersTo("summary.json", { trajectory_id: "old", session_id: "old-run" }),
+          }),
+        );
+        write(
+          "keeper.json",
+          trajectory("kept", {
+            trajectory_id: "keeper",
+            ...refersTo("summary.json", { trajectory_id: "new", session_id: "new-run" }),
+          }),
+        );
+        write(
+          "summary.json",
+          trajectory("kept child", { trajectory_id: "new", session_id: "new-run" }),
+        );
+        remove("gone");
+        expect({ left: leftovers(db), ids: ids() }).toEqual({
+          left: {},
+          ids: ["keeper", "new"],
+        });
+        const parent = db
+          .query(
+            `SELECT p.source_session_id AS sid
+               FROM session c LEFT JOIN session p ON p.id = c.parent_session_id
+              WHERE c.source_session_id = 'new'`,
+          )
+          .get() as { sid: string | null } | null;
+        expect(parent?.sid).toBe("keeper");
+      });
+    });
+
+    test("a legacy untyped subagent tombstone matches a child by session_id", () => {
+      withAtif(({ db, dir, write, ids, resync }) => {
+        const childPath = join(dir, "summary.json");
+        db.query(
+          `INSERT INTO session_user_state(tool, source_session_id, state, updated_at)
+           VALUES ('__decant_internal_atif_file__', ?1, 'deleted', datetime('now'))`,
+        ).run(JSON.stringify(["subagent", childPath, "old-run"]));
+        write(
+          "summary.json",
+          trajectory(DELETED.childPrompt, { trajectory_id: "new", session_id: "old-run" }),
+        );
+        resync();
+        expect({ left: leftovers(db), ids: ids() }).toEqual({ left: {}, ids: [] });
+      });
+    });
   });
 
   test("takes a grandchild that was read before its parent", () => {
@@ -1736,6 +1824,78 @@ test("no source brings text back when its deleted files are emptied and read aga
   }
   readAgain();
   closeDb(db);
+});
+
+test("stays away when a truncated, emptied, or headerless Gemini or Copilot file moves", () => {
+  const geminiSample = readFileSync(
+    join(import.meta.dir, "../fixtures/gemini/sample.jsonl"),
+    "utf8",
+  ).replace("Inspect the synthetic example.", DELETED.prompt);
+  const copilotSample = readFileSync(
+    join(import.meta.dir, "../fixtures/copilot/sample/events.jsonl"),
+    "utf8",
+  )
+    .split("\n")
+    .slice(0, 6)
+    .join("\n")
+    .concat("\n")
+    .replace("hello, please fix the greeting in README.md", DELETED.prompt);
+
+  const cases = [
+    {
+      name: "gemini",
+      from: (c: Config) => join(c.geminiDir, "prj", "chats", "session-abc.jsonl"),
+      to: (c: Config) => join(c.geminiDir, "other", "chats", "session-abc.jsonl"),
+      content: geminiSample,
+    },
+    {
+      name: "copilot",
+      from: (c: Config) => join(c.copilotDir, "abc", "events.jsonl"),
+      to: (c: Config) => join(c.copilotDir, "xyz", "events.jsonl"),
+      content: copilotSample,
+    },
+  ];
+  for (const entry of cases) {
+    for (const seq of ["truncate-move", "empty-move-strip", "strip-move"] as const) {
+      const config = freshConfig();
+      const db = openDb(config.dbPath);
+      const from = entry.from(config);
+      const to = entry.to(config);
+      mkdirSync(dirname(from), { recursive: true });
+      mkdirSync(dirname(to), { recursive: true });
+      writeFileSync(from, entry.content);
+      sync(db, config);
+      const id = nextSession(db);
+      expect(id).not.toBeNull();
+      setSessionUserState(db, id as number, "deleted");
+      const truncatedLine =
+        (entry.content.split("\n").find((l) => l.includes(DELETED.prompt)) ?? "").split(
+          DELETED.prompt,
+        )[0] + DELETED.prompt;
+      const headerless = entry.content.split("\n").slice(1).join("\n");
+      if (seq === "truncate-move") {
+        writeFileSync(from, truncatedLine);
+        sync(db, config);
+        renameSync(from, to);
+        sync(db, config);
+      } else if (seq === "empty-move-strip") {
+        writeFileSync(from, "");
+        sync(db, config);
+        renameSync(from, to);
+        sync(db, config);
+        writeFileSync(to, headerless);
+        sync(db, config);
+      } else {
+        writeFileSync(from, headerless);
+        sync(db, config);
+        renameSync(from, to);
+        sync(db, config);
+      }
+      purgeDeletedSearchText(db);
+      expect(columnsHolding(db, DELETED.prompt)).toEqual([]);
+      closeDb(db);
+    }
+  }
 });
 
 test("deleting every session clears the text of every source", () => {

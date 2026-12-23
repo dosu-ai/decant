@@ -44,6 +44,7 @@ export interface DeletedSessionLineageContext {
 interface AtifIds {
   trajectoryId: string | null;
   sessionId: string | null;
+  legacyIds?: readonly string[];
 }
 
 /** A file and the IDs that the trajectory naming it gives for its content. */
@@ -136,7 +137,7 @@ function isDeletedSessionIdentity(db: Database, tool: string, sourceSessionId: s
  */
 export function extendTombstoneToPathIdentity(
   db: Database,
-  path: string,
+  file: { path: string; size?: number; mtime?: number | null },
   identity: { tool: string; source_session_id: string },
 ): void {
   const isDeletedSource =
@@ -146,10 +147,33 @@ export function extendTombstoneToPathIdentity(
           WHERE path = ?1 AND session_id IS NULL AND status = 'skipped_deleted'
             AND NOT EXISTS (SELECT 1 FROM session WHERE tool = ?2 AND source_session_id = ?3)`,
       )
-      .get(path, identity.tool, identity.source_session_id) != null;
+      .get(file.path, identity.tool, identity.source_session_id) != null ||
+    movedDeletedSourcePath(db, file, identity) != null;
   if (isDeletedSource) {
     upsertSessionStateIdentities(db, [identity], "deleted");
   }
+}
+
+function movedDeletedSourcePath(
+  db: Database,
+  file: { path: string; size?: number; mtime?: number | null },
+  identity: { tool: string; source_session_id: string },
+): string | null {
+  if (identity.tool === "atif" || file.size == null || file.size <= 0 || file.mtime == null) {
+    return null;
+  }
+  const rows = db
+    .query(
+      `SELECT path FROM ingest_source
+        WHERE tool = ?1 AND session_id IS NULL AND status = 'skipped_deleted'
+          AND size = ?2 AND mtime = ?3 AND path != ?4
+          AND NOT EXISTS (SELECT 1 FROM session WHERE tool = ?1 AND source_session_id = ?5)`,
+    )
+    .all(identity.tool, file.size, file.mtime, file.path, identity.source_session_id) as {
+    path: string;
+  }[];
+  const vanished = rows.map((row) => row.path).filter((path) => !existsSync(path));
+  return vanished.length === 1 ? (vanished[0] ?? null) : null;
 }
 
 /**
@@ -195,10 +219,27 @@ export function isDeletedAtifFile(db: Database, file: AtifFile): boolean {
     isDeletedRunOf(file.path) ||
     (!file.hasOwnId && isDeletedAtifPath(db, file.path)) ||
     deletedAtifPathsWithSameContent(db, file).some((other) =>
-      file.hasOwnId ? isDeletedRunOf(other) : !existsSync(other),
+      file.hasOwnId
+        ? isDeletedRunOf(other)
+        : !existsSync(other) && !deletedAtifPathHadOwnId(db, other),
     ) ||
     (deletedAtifSubagents(db, file.path).some((deleted) => isSameTrajectory(deleted, ids)) &&
       !isNamedAsAtifSubagent(db, file.path, ids))
+  );
+}
+
+function deletedAtifPathHadOwnId(db: Database, path: string): boolean {
+  const runPrefix = `${JSON.stringify(["run", path]).slice(0, -1)},`;
+  return (
+    db
+      .query(
+        `SELECT 1 FROM session_user_state
+          WHERE tool = ?1 AND state = 'deleted'
+            AND (source_session_id = ?2
+              OR (source_session_id >= ?3 AND source_session_id < ?3 || char(0x10ffff)))
+          LIMIT 1`,
+      )
+      .get(ATIF_FILE_TOMBSTONE_TOOL, atifOwnIdKey(path), runPrefix) != null
   );
 }
 
@@ -221,7 +262,8 @@ function deletedAtifPathsWithSameContent(db: Database, { path, size, hash }: Ati
         WHERE session_id IS NULL AND tool = 'atif' AND status = 'skipped_deleted'
           AND size = ?1 AND hash = ?2 AND path != ?3
           AND NOT EXISTS (SELECT 1 FROM ingest_source
-                           WHERE path = ?3 AND session_id IS NOT NULL)`,
+                           WHERE path = ?3 AND session_id IS NOT NULL
+                             AND size = ?1 AND hash = ?2)`,
     )
     .all(size, hash, path) as { path: string }[];
   return deleted.map((old) => old.path).filter((old) => atifDocumentPath(old) === old);
@@ -240,14 +282,27 @@ function isNamedAsAtifSubagent(db: Database, path: string, ids: AtifIds): boolea
     .map(({ ref }) => atifReferenceIds(JSON.parse(ref)))
     .some(
       (named) =>
-        (named.trajectoryId == null && named.sessionId == null) || isSameTrajectory(named, ids),
+        (named.trajectoryId == null &&
+          named.sessionId == null &&
+          (named.legacyIds?.length ?? 0) === 0) ||
+        isSameTrajectory(named, ids),
     );
 }
 
 export function tombstoneAtifRun(db: Database, path: string, rawMeta: unknown): void {
-  const { sessionId } = atifIds(rawMeta);
-  if (sessionId != null && atifDocumentPath(path) === path) {
-    tombstoneAtifKeys(db, [atifRunKey(path, sessionId)]);
+  if (atifDocumentPath(path) !== path) {
+    return;
+  }
+  const { trajectoryId, sessionId } = atifIds(rawMeta);
+  const keys: string[] = [];
+  if (sessionId != null) {
+    keys.push(atifRunKey(path, sessionId));
+  }
+  if (trajectoryId != null || sessionId != null) {
+    keys.push(atifOwnIdKey(path));
+  }
+  if (keys.length > 0) {
+    tombstoneAtifKeys(db, keys);
   }
 }
 
@@ -260,12 +315,26 @@ function atifIds(rawMeta: unknown): AtifIds {
 }
 
 function atifReferenceIds(ref: unknown): AtifIds {
-  const { trajectoryId, sessionId } = recordValue(ref) ?? {};
-  return { trajectoryId: stringValue(trajectoryId), sessionId: stringValue(sessionId) };
+  const record = recordValue(ref);
+  const trajectoryId = stringValue(record?.trajectoryId);
+  const sessionId = stringValue(record?.sessionId);
+  if (trajectoryId != null || sessionId != null) {
+    return { trajectoryId, sessionId };
+  }
+  const rawLegacy = record?.ids;
+  const legacyIds = Array.isArray(rawLegacy)
+    ? rawLegacy.map(stringValue).filter((value): value is string => value != null)
+    : [];
+  return legacyIds.length > 0
+    ? { trajectoryId: null, sessionId: null, legacyIds }
+    : { trajectoryId: null, sessionId: null };
 }
 
 /** Several trajectories can share a `session_id`, so it decides only when one side lacks a `trajectory_id`. */
 function isSameTrajectory(named: AtifIds, file: AtifIds): boolean {
+  if (named.legacyIds != null && named.legacyIds.length > 0) {
+    return named.legacyIds.some((id) => id === file.trajectoryId || id === file.sessionId);
+  }
   return named.trajectoryId != null && file.trajectoryId != null
     ? named.trajectoryId === file.trajectoryId
     : named.sessionId != null && named.sessionId === file.sessionId;
@@ -502,9 +571,12 @@ function tombstoneAtifRuns(db: Database, sessionIds: string): AtifSubagentFile[]
 function tombstoneAtifSubagentFiles(db: Database, files: readonly AtifSubagentFile[]): void {
   tombstoneAtifKeys(
     db,
-    files
-      .filter(({ trajectoryId, sessionId }) => trajectoryId != null || sessionId != null)
-      .map(atifSubagentKey),
+    files.flatMap((file) => {
+      if (file.trajectoryId != null || file.sessionId != null) {
+        return [atifSubagentKey(file)];
+      }
+      return (file.legacyIds ?? []).map((id) => JSON.stringify(["subagent", file.path, id]));
+    }),
   );
 }
 
@@ -530,13 +602,25 @@ function deletedAtifSubagents(db: Database, path: string): AtifIds[] {
     )
     .all(ATIF_FILE_TOMBSTONE_TOOL, prefix) as { key: string }[];
   return keys.map(({ key }) => {
-    const [, , trajectoryId, sessionId] = JSON.parse(key) as (string | null)[];
-    return { trajectoryId: trajectoryId ?? null, sessionId: sessionId ?? null };
+    const parsed = JSON.parse(key) as (string | null)[];
+    if (parsed.length === 3) {
+      const legacy = stringValue(parsed[2]);
+      return {
+        trajectoryId: null,
+        sessionId: null,
+        ...(legacy != null ? { legacyIds: [legacy] } : {}),
+      };
+    }
+    return { trajectoryId: parsed[2] ?? null, sessionId: parsed[3] ?? null };
   });
 }
 
 function atifRunKey(path: string, runId: string): string {
   return JSON.stringify(["run", path, runId]);
+}
+
+function atifOwnIdKey(path: string): string {
+  return JSON.stringify(["own_id", path]);
 }
 
 function clearUnownedSources(db: Database, paths: readonly string[]): void {

@@ -2645,14 +2645,19 @@ function inferSubagent(row: {
 
 type SubagentRow = Parameters<typeof inferSubagent>[0];
 
+interface AtifFileRefParent {
+  parent: string;
+  spawnToolUseId: string | null;
+  trajectoryId: string | null;
+  sessionId: string | null;
+}
+
 /** A subagent stored in its own file (Harbor's Terminus 2 writes each
  * summarization subagent beside the main trajectory) is named only by its
  * parent's `trajectory_path` ref. The parser resolves those refs to paths, so
  * the child is found by the path its own session was read from. */
-function atifFileRefParents(
-  rows: readonly SubagentRow[],
-): Map<string, { parent: string; spawnToolUseId: string | null }> {
-  const parents = new Map<string, { parent: string; spawnToolUseId: string | null }>();
+function atifFileRefParents(rows: readonly SubagentRow[]): Map<string, AtifFileRefParent[]> {
+  const parents = new Map<string, AtifFileRefParent[]>();
   for (const row of rows) {
     if (row.tool !== "atif") {
       continue;
@@ -2663,11 +2668,20 @@ function atifFileRefParents(
     }
     for (const ref of refs) {
       const path = asString(get(ref, "path"));
-      if (path != null && !parents.has(path)) {
-        parents.set(path, {
-          parent: row.source_session_id,
-          spawnToolUseId: asString(get(ref, "spawnToolUseId")),
-        });
+      if (path == null) {
+        continue;
+      }
+      const entry: AtifFileRefParent = {
+        parent: row.source_session_id,
+        spawnToolUseId: asString(get(ref, "spawnToolUseId")),
+        trajectoryId: asString(get(ref, "trajectoryId")),
+        sessionId: asString(get(ref, "sessionId")),
+      };
+      const list = parents.get(path);
+      if (list == null) {
+        parents.set(path, [entry]);
+      } else {
+        list.push(entry);
       }
     }
   }
@@ -2676,11 +2690,19 @@ function atifFileRefParents(
 
 function inferAtifSubagent(
   row: SubagentRow,
-  fileRefs: ReadonlyMap<string, { parent: string; spawnToolUseId: string | null }>,
+  fileRefs: ReadonlyMap<string, readonly AtifFileRefParent[]>,
 ): InferredSubagent {
   const meta = parseObject(row.raw_meta);
   const parent = asString(get(meta, "parentSessionId"));
-  const fileRef = row.source_path == null ? undefined : fileRefs.get(row.source_path);
+  const candidates = row.source_path == null ? undefined : fileRefs.get(row.source_path);
+  const childTrajectoryId = asString(get(meta, "trajectory_id"));
+  const childSessionId = asString(get(meta, "session_id"));
+  const fileRef =
+    candidates?.find((ref) =>
+      ref.trajectoryId != null && childTrajectoryId != null
+        ? ref.trajectoryId === childTrajectoryId
+        : ref.sessionId != null && ref.sessionId === childSessionId,
+    ) ?? candidates?.find((ref) => ref.trajectoryId == null && ref.sessionId == null);
   if (parent == null && fileRef == null) {
     return {
       isSubagent: false,
@@ -2806,7 +2828,7 @@ function keepArchivedSessionInTx(
   parsed: ParsedSession,
 ): KeptOutcome | null {
   const { path, tool } = prepared.file;
-  const movedFrom = followCodexMove(db, prepared.file);
+  const movedFrom = followCodexMove(db, prepared.file) ?? followDeletedNoRecordsMove(db, prepared);
   const source = queryRow<{
     session_id: number | null;
     status: IngestStatus | null;
@@ -2884,6 +2906,46 @@ function followCodexMove(db: Database, file: SourceFile): string | null {
     origin.session_id,
     file.path,
     file.archived ? 1 : 0,
+  ]);
+  return origin.path;
+}
+
+function followDeletedNoRecordsMove(db: Database, prepared: Prepared): string | null {
+  const { path, tool } = prepared.file;
+  const expectedHash = prepared.hash;
+  if (expectedHash == null || !isNoRecordsHash(expectedHash)) {
+    return null;
+  }
+  const target = queryRow<{ session_id: number | null; status: IngestStatus | null }>(
+    db,
+    "SELECT session_id, status FROM ingest_source WHERE path = ?1",
+    [path],
+  );
+  if (target != null && (target.session_id != null || target.status === "skipped_deleted")) {
+    return null;
+  }
+  const origins = queryRows<{ path: string; hash: string | null }>(
+    db,
+    `SELECT path, hash FROM ingest_source
+      WHERE tool = ?1 AND session_id IS NULL AND status = 'skipped_deleted'
+        AND size = ?2 AND path != ?3 AND hash IS NOT NULL`,
+    [tool, prepared.size, path],
+  ).filter(
+    (row) =>
+      (row.hash === expectedHash ||
+        row.hash?.startsWith(`${expectedHash}${MOVED_FROM}`) === true) &&
+      !existsSync(row.path),
+  );
+  const origin = origins[0];
+  if (origin == null || origins.length > 1) {
+    return null;
+  }
+  deleteSourceRecords(db, path);
+  runStatement(db, "DELETE FROM ingest_checkpoint WHERE path = ?1", [origin.path]);
+  runStatement(db, "UPDATE ingest_source SET path = ?2 WHERE path = ?1", [origin.path, path]);
+  runStatement(db, "UPDATE ingest_issue SET source_path = ?2 WHERE source_path = ?1", [
+    origin.path,
+    path,
   ]);
   return origin.path;
 }
@@ -2977,10 +3039,11 @@ function writeIngestedFileInTx(
   }
   const { tool, sourceSessionId } = parsed.session;
   if (sourceSessionId === fallbackSessionId(prepared.file)) {
-    extendTombstoneToPathIdentity(db, prepared.file.path, {
-      tool,
-      source_session_id: sourceSessionId,
-    });
+    extendTombstoneToPathIdentity(
+      db,
+      { path: prepared.file.path, size: prepared.size, mtime: prepared.mtime },
+      { tool, source_session_id: sourceSessionId },
+    );
   }
   const isDeleted = isRenamedDeletedSession(
     db,

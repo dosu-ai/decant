@@ -149,6 +149,7 @@ export function parseVscodeCopilotSession(
   const messages: NormalizedMessage[] = [];
   const efforts: string[] = [];
   const modelWeights = new Map<string, { output: number; messages: number }>();
+  let fallbackModel: string | null = null;
   let firstUserText: string | null = null;
   let seq = 0;
 
@@ -232,10 +233,14 @@ export function parseVscodeCopilotSession(
         noteRouteUsage(routes, { model, provider: vscodeModelVendor(modelId), usage, answered });
       }
       if (model != null) {
-        const weight = modelWeights.get(model) ?? { output: 0, messages: 0 };
-        weight.output += usage?.output ?? 0;
-        weight.messages += answered ? 1 : 0;
-        modelWeights.set(model, weight);
+        if (answered) {
+          const weight = modelWeights.get(model) ?? { output: 0, messages: 0 };
+          weight.output += usage?.output ?? 0;
+          weight.messages += 1;
+          modelWeights.set(model, weight);
+        } else {
+          fallbackModel ??= model;
+        }
       }
       blocks = [];
       consumed = [];
@@ -366,7 +371,7 @@ export function parseVscodeCopilotSession(
     .sort();
   const location = workspaceLocation(context.workspace ?? null, asString(root.workingDirectory));
   const customTitle = asString(root.customTitle) ?? asString(root.computedTitle);
-  const model = heaviestModel(modelWeights);
+  const model = heaviestModel(modelWeights) ?? fallbackModel;
 
   const normalized: NormalizedSession = {
     tool: "vscode_copilot",

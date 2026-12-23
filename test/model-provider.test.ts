@@ -303,6 +303,25 @@ describe("a session that switches provider", () => {
     closeDb(db);
   });
 
+  test("labels a session from an answered reply with no usage and no model_change", () => {
+    const { db, file, config } = archive();
+    writeFileSync(
+      file,
+      jsonl(
+        HEADER,
+        answer(1, undefined, 0, { usage: undefined, model: "openrouter/openai/gpt-5.6-sol" }),
+      ),
+    );
+    sync(db, config);
+    expect(listSessions(db)[0]).toMatchObject({
+      model: "openrouter/openai/gpt-5.6-sol",
+      model_routes: [{ model: "openrouter/openai/gpt-5.6-sol", provider: null }],
+    });
+    expect(listSessions(db, { model: "gpt-5.6-sol" })).toHaveLength(1);
+    expect(byDimension(db, "model")[0]?.key).toBe("gpt-5.6-sol");
+    closeDb(db);
+  });
+
   test("keeps providers and routes when the source is emptied, upgraded, and restored", () => {
     const { db, file, config } = archive();
     const written = jsonl(HEADER, answer(1, "openrouter", 100), answer(2, "openai", 300));

@@ -395,6 +395,18 @@ describe("parseVscodeCopilotSession", () => {
     const answered = request("r1", "copilot/gpt-5.4", { response: [{ value: "Hello" }] });
     expect(parse(...twice, answered)).toBe("gpt-5.4");
     expect(parse(...twice)).toBe("openrouter/openai/gpt-5.6-sol");
+    const tie = (id: string, modelId: string) =>
+      request(id, modelId, {
+        response: [{ value: "ok" }],
+        result: { usage: { promptTokens: 10, completionTokens: 1 } },
+      });
+    expect(
+      parse(
+        request("c1", "copilot/openrouter/openai/gpt-5.6-sol", canceled),
+        tie("r1", "copilot/gpt-5.4"),
+        tie("r2", "copilot/gpt-5.6-sol"),
+      ),
+    ).toBe("gpt-5.4");
   });
 
   test("keeps a request that never finished, using its last recorded usage", () => {

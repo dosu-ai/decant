@@ -15,6 +15,7 @@ import { createPortal } from "react-dom";
 import { dialogFocusTargets } from "./focus.ts";
 import { clampNumber, costDisplay } from "./format.ts";
 import { Icon } from "./icons.tsx";
+import { type PopoverSide, placePopover } from "./popover-placement.ts";
 import type { BadgeTone, IconName } from "./types.ts";
 
 export function PrivacyReviewLists({
@@ -63,13 +64,17 @@ export type TooltipTriggerProps = {
   "aria-describedby"?: string;
 };
 
-function useFloating(closeDelay: number, align: "center" | "start") {
+function useFloating(closeDelay: number, kind: "popover" | "tooltip") {
   const triggerRef = useRef<HTMLElement | null>(null);
   const floatingRef = useRef<HTMLDivElement | null>(null);
   const timer = useRef<number | null>(null);
   const [open, setOpen] = useState(false);
-  const [position, setPosition] = useState<{ left: number; top: number } | null>(null);
-  const placed = useRef<{ top: number; triggerTop: number } | null>(null);
+  const [position, setPosition] = useState<{
+    left: number;
+    maxHeight?: number;
+    top: number;
+  } | null>(null);
+  const placed = useRef<{ side: PopoverSide; triggerTop: number } | null>(null);
 
   const clearTimer = useCallback(() => {
     if (timer.current != null) {
@@ -100,7 +105,7 @@ function useFloating(closeDelay: number, align: "center" | "start") {
     const padding = 12;
     const maxLeft = Math.max(padding, window.innerWidth - width - padding);
     const left = clampNumber(
-      align === "start" ? triggerRect.left : triggerRect.left + triggerRect.width / 2 - width / 2,
+      kind === "popover" ? triggerRect.left : triggerRect.left + triggerRect.width / 2 - width / 2,
       padding,
       maxLeft,
     );
@@ -108,16 +113,26 @@ function useFloating(closeDelay: number, align: "center" | "start") {
     if (top < padding) {
       top = triggerRect.bottom + 8;
     }
-    if (placed.current?.triggerTop === triggerRect.top) {
-      top = placed.current.top;
-    } else {
-      placed.current = { top, triggerTop: triggerRect.top };
-    }
     top = clampNumber(top, padding, Math.max(padding, window.innerHeight - height - padding));
+    let maxHeight: number | undefined;
+    const floating = floatingRef.current;
+    if (kind === "popover" && floating != null) {
+      const unmoved = placed.current?.triggerTop === triggerRect.top;
+      const placement = placePopover({
+        height: floating.scrollHeight + floating.offsetHeight - floating.clientHeight,
+        side: unmoved ? (placed.current?.side ?? null) : null,
+        trigger: triggerRect,
+        windowHeight: window.innerHeight,
+      });
+      placed.current = { side: placement.side, triggerTop: triggerRect.top };
+      ({ maxHeight, top } = placement);
+    }
     setPosition((current) =>
-      current != null && current.left === left && current.top === top ? current : { left, top },
+      current?.left === left && current.top === top && current.maxHeight === maxHeight
+        ? current
+        : { left, maxHeight, top },
     );
-  }, [align]);
+  }, [kind]);
 
   useLayoutEffect(() => {
     if (open) {
@@ -164,9 +179,7 @@ function useFloating(closeDelay: number, align: "center" | "start") {
   );
 
   const style: CSSProperties =
-    position == null
-      ? { left: 0, top: 0, visibility: "hidden" }
-      : { left: position.left, top: position.top };
+    position == null ? { left: 0, top: 0, visibility: "hidden" } : position;
   return { clearTimer, closeSoon, floatingRef, open, openNow, setOpen, style, timer, triggerRef };
 }
 
@@ -180,7 +193,7 @@ export function Tooltip({
   const id = useId();
   const { closeSoon, floatingRef, open, openNow, setOpen, style, triggerRef } = useFloating(
     80,
-    "center",
+    "tooltip",
   );
 
   const triggerProps: TooltipTriggerProps = {
@@ -267,7 +280,7 @@ export function Popover({
 }) {
   const id = useId();
   const { clearTimer, closeSoon, floatingRef, open, openNow, setOpen, style, timer, triggerRef } =
-    useFloating(160, "start");
+    useFloating(160, "popover");
   const pinned = useRef(false);
   const returningFocus = useRef(false);
 

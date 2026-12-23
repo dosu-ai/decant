@@ -282,6 +282,57 @@ describe("a session that switches provider", () => {
     closeDb(db);
   });
 
+  test("lists the ID that answered beside the ID the session selected", () => {
+    const { db, file, config } = archive();
+    writeFileSync(
+      file,
+      jsonl(
+        HEADER,
+        { type: "model_change", id: "m1", timestamp: at(1), modelId: "gpt-5.6-sol" },
+        answer(2, undefined, 0, { usage: undefined, model: "openrouter/openai/gpt-5.6-sol" }),
+      ),
+    );
+    sync(db, config);
+    const ids = ["gpt-5.6-sol", "openrouter/openai/gpt-5.6-sol"];
+    expect(
+      listSessions(db)[0]
+        ?.model_routes.map(({ model }) => model)
+        .sort(),
+    ).toEqual(ids);
+    expect(byDimension(db, "model")[0]?.recorded_models?.map(({ model }) => model)).toEqual(ids);
+    closeDb(db);
+  });
+
+  test("keeps providers and routes when the source is emptied, upgraded, and restored", () => {
+    const { db, file, config } = archive();
+    const written = jsonl(HEADER, answer(1, "openrouter", 100), answer(2, "openai", 300));
+    writeFileSync(file, written);
+    sync(db, config);
+    const read = () => ({
+      messages: messages(db),
+      routes: listSessions(db)[0]?.model_routes,
+      rows: byDimension(db, "model"),
+    });
+    const before = read();
+    expect(before.messages).toEqual(["openrouter", "openai"]);
+
+    writeFileSync(file, "");
+    expect(sync(db, config).failed).toBe(0);
+    expect(read()).toEqual(before);
+    db.exec("UPDATE ingest_source SET ingest_revision = ingest_revision - 1");
+    expect(sync(db, config).failed).toBe(0);
+    expect(read()).toEqual(before);
+
+    writeFileSync(file, written + jsonl(answer(3, "openai", 50)));
+    expect(sync(db, config).ingested).toBe(1);
+    expect(messages(db)).toEqual(["openrouter", "openai", "openai"]);
+    expect(breakdown(db)).toEqual([
+      ["openai", 1, 350, 35],
+      ["openrouter", 0, 100, 10],
+    ]);
+    closeDb(db);
+  });
+
   test("picks the session's model by its output across every recorded ID", () => {
     const { db, file, config } = archive();
     writeFileSync(
@@ -468,8 +519,8 @@ describe("recorded provider metadata", () => {
         ["b", null, 10],
       ],
     );
-    expect(modelRoutesMeta([])).toEqual({});
-    expect(modelRoutesMeta(routes.slice(2))).toEqual({});
+    expect(modelRoutesMeta([], "a")).toEqual({});
+    expect(modelRoutesMeta(routes.slice(2), "a")).toEqual({});
   });
 
   test("keeps a provider that answered without usage, and leaves out one that did not", () => {

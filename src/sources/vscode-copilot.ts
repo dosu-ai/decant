@@ -234,7 +234,7 @@ export function parseVscodeCopilotSession(
       if (model != null) {
         const weight = modelWeights.get(model) ?? { output: 0, messages: 0 };
         weight.output += usage?.output ?? 0;
-        weight.messages += 1;
+        weight.messages += answered ? 1 : 0;
         modelWeights.set(model, weight);
       }
       blocks = [];
@@ -366,6 +366,7 @@ export function parseVscodeCopilotSession(
     .sort();
   const location = workspaceLocation(context.workspace ?? null, asString(root.workingDirectory));
   const customTitle = asString(root.customTitle) ?? asString(root.computedTitle);
+  const model = heaviestModel(modelWeights);
 
   const normalized: NormalizedSession = {
     tool: "vscode_copilot",
@@ -379,7 +380,7 @@ export function parseVscodeCopilotSession(
           : preview(firstUserText.trim(), 120),
     cwd: location.cwd,
     gitBranch: asString(get(root.repoData, "localBranch")),
-    model: heaviestModel(modelWeights),
+    model,
     reasoningEffort: summarizeReasoningEfforts(efforts),
     reasoningEffortLevels: reasoningEffortLevels(efforts),
     cliVersion: null,
@@ -394,7 +395,7 @@ export function parseVscodeCopilotSession(
     spawnDepth: null,
     rawMeta: {
       ...rawMetaFrom(root, storage, context.workspace ?? null),
-      ...modelRoutesMeta(routes),
+      ...modelRoutesMeta(routes, model),
     },
     totals,
     estReasoningTokens: 0,

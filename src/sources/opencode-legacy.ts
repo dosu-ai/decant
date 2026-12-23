@@ -377,7 +377,7 @@ export function parseOpenCodeLegacySession(
     agent: row.agent,
     model: sessionModelJson ?? null,
     model_provider: providerId,
-    ...modelRoutesMeta(routes),
+    ...modelRoutesMeta(routes, modelId),
     model_variant: model?.variant ?? null,
     cost: row.cost,
     tokens: {

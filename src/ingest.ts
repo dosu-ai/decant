@@ -168,7 +168,7 @@ export interface IngestConfig {
   sourcePaths?: string[];
 }
 
-export const INGEST_PIPELINE_REVISION = 29;
+export const INGEST_PIPELINE_REVISION = 31;
 
 export interface SyncReport {
   repriced?: number;

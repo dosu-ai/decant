@@ -214,7 +214,7 @@ export function parseHermesSession(
   const rawMeta: JsonObject = {
     session: sessionMeta(row),
     hermesModelUsage: modelUsageRows.map((entry) => ({ ...entry })),
-    ...modelRoutesMeta(usage.routes),
+    ...modelRoutesMeta(usage.routes, model),
   };
   if (usage.modelUsage.length > 0) {
     rawMeta.modelUsage = usage.modelUsage.map((entry) => ({ ...entry }));

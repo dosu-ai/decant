@@ -356,6 +356,9 @@ export function piSessionFromState(
   messages: NormalizedMessage[] = [],
   isArchived = false,
 ): NormalizedSession {
+  const model =
+    heaviestModel(state.outputByModel.map(([id, output]) => [id, { output }])) ??
+    state.currentModel;
   return {
     tool: "pi",
     sourceSessionId: state.sourceSessionId ?? state.fallbackId,
@@ -364,9 +367,7 @@ export function piSessionFromState(
       state.name ?? (state.firstUserText == null ? null : preview(state.firstUserText.trim(), 120)),
     cwd: state.cwd,
     gitBranch: null,
-    model:
-      heaviestModel(state.outputByModel.map(([model, output]) => [model, { output }])) ??
-      state.currentModel,
+    model,
     reasoningEffort: summarizeReasoningEfforts(state.efforts),
     reasoningEffortLevels: reasoningEffortLevels(state.efforts),
     cliVersion: null,
@@ -379,7 +380,7 @@ export function piSessionFromState(
     agentId: null,
     agentType: null,
     spawnDepth: null,
-    rawMeta: rawMetaFrom(state),
+    rawMeta: rawMetaFrom(state, model),
     totals: state.totals,
     estReasoningTokens: 0,
     reasoningSource: state.reasoningReported ? "reported" : "none",
@@ -622,8 +623,11 @@ function providerOf(
   return asString(recorded) ?? (model === state.currentModel ? state.currentProvider : null);
 }
 
-function rawMetaFrom({ headerRecord: header, copiedEntries, routes }: PiStepperState): Json {
-  const meta: JsonObject = modelRoutesMeta(routes);
+function rawMetaFrom(
+  { headerRecord: header, copiedEntries, routes }: PiStepperState,
+  model: string | null,
+): Json {
+  const meta: JsonObject = modelRoutesMeta(routes, model);
   if (header != null) {
     meta.header = header;
   }

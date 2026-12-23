@@ -374,6 +374,29 @@ describe("parseVscodeCopilotSession", () => {
     expect(replies.map(({ usage }) => usage)).toEqual([null]);
   });
 
+  test("does not let canceled requests pick the session's model", () => {
+    const request = (id: string, modelId: string, fields: object) => ({
+      requestId: id,
+      timestamp: 1_790_000_000_000,
+      message: { text: "hi", parts: [] },
+      modelId,
+      ...fields,
+    });
+    const canceled = { isCanceled: true, promptTokens: 0, completionTokens: 0, response: [] };
+    const parse = (...requests: object[]) =>
+      parseVscodeCopilotSession(
+        "case",
+        JSON.stringify({ version: 3, sessionId: "s", creationDate: 1_790_000_000_000, requests }),
+      ).session.model;
+    const twice = [
+      request("r2", "copilot/openrouter/openai/gpt-5.6-sol", canceled),
+      request("r3", "copilot/gpt-5.6-sol", canceled),
+    ];
+    const answered = request("r1", "copilot/gpt-5.4", { response: [{ value: "Hello" }] });
+    expect(parse(...twice, answered)).toBe("gpt-5.4");
+    expect(parse(...twice)).toBe("openrouter/openai/gpt-5.6-sol");
+  });
+
   test("keeps a request that never finished, using its last recorded usage", () => {
     const terminal = (pastTense: string) => ({
       kind: "toolInvocationSerialized",

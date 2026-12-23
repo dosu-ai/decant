@@ -67,10 +67,15 @@ export function noteRouteUsage(
 }
 
 /** The `raw_meta` entry a parser adds when its routes say more than its usage
- * rows: a provider, or a second model that answered without recording usage. */
-export function modelRoutesMeta(routes: readonly RouteUsage[]): JsonObject {
-  const severalModels = routes.some((route) => route.model !== routes[0]?.model);
-  return routes.some((route) => route.provider != null || (severalModels && tokens(route) === 0))
+ * rows: a provider, or an ID that answered without recording usage. */
+export function modelRoutesMeta(
+  routes: readonly RouteUsage[],
+  sessionModel: string | null,
+): JsonObject {
+  const known = new Set(["", sessionModel]);
+  return routes.some(
+    (route) => route.provider != null || (tokens(route) === 0 && !known.has(route.model)),
+  )
     ? { [ROUTE_META_KEY]: routes.map((route) => ({ ...route, usage: { ...route.usage } })) }
     : {};
 }

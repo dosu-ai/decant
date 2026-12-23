@@ -1965,11 +1965,29 @@ function releaseRemovedAtifSubagents(
   const prefix = `${path}#`;
   const escaped = prefix.replace(/[\\%_]/g, (char) => `\\${char}`);
   // LIKE ignores ASCII case, so the prefix is checked again exactly.
-  const stale = queryRows<{ path: string; session_id: number | null }>(
+  const stale = queryRows<{
+    path: string;
+    session_id: number | null;
+    status: string | null;
+    hash: string | null;
+    raw_meta: string | null;
+  }>(
     db,
-    "SELECT path, session_id FROM ingest_source WHERE tool = 'atif' AND path LIKE ?1 ESCAPE '\\'",
+    `SELECT i.path, i.session_id, i.status, i.hash, s.raw_meta
+       FROM ingest_source i
+       LEFT JOIN session s ON s.id = i.session_id
+      WHERE i.tool = 'atif' AND i.path LIKE ?1 ESCAPE '\\'`,
     [`${escaped}%`],
-  ).filter((row) => row.path.startsWith(prefix) && !current.has(row.path));
+  ).filter(
+    (row) =>
+      row.path.startsWith(prefix) &&
+      !current.has(row.path) &&
+      (row.session_id != null
+        ? isEmbeddedAtifMeta(parseObject(row.raw_meta))
+        : row.status !== "skipped_deleted" &&
+          deletedSha256(row.hash) == null &&
+          !existsSync(row.path)),
+  );
   if (stale.length === 0) {
     return;
   }

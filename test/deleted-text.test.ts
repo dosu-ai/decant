@@ -1376,6 +1376,10 @@ describe("deleting a session", () => {
         writeFileSync(from, JSON.stringify(trajectory(DELETED.prompt, { session_id: "run-hash" })));
         sync(db, config);
         setSessionUserState(db, sessionId(db, "run-hash/file.json#1"), "deleted");
+        writeFileSync(
+          join(atifDir, "file.json"),
+          JSON.stringify(trajectory("kept sibling updated", { trajectory_id: "sibling" })),
+        );
         db.exec(
           "UPDATE ingest_source SET hash = substr(hash, 1, instr(hash, '|') - 1) WHERE instr(hash, '|') > 0",
         );

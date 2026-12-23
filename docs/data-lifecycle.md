@@ -714,7 +714,9 @@ renamed, or is rewritten in place and gives another session ID, for example
 because it lost the header that named it. A Claude Code log copied to a new
 file while the original still exists counts as a new session and is imported.
 A deleted log that is both moved to a new path and edited so it loses its
-session ID between two syncs can also be imported as new.
+session ID between two syncs can also be imported as new. So can a Claude Code
+log, or an ATIF file without a `trajectory_id`, that you deleted with Decant
+0.19.0 or earlier and that was renamed before the first sync after you upgrade.
 
 ATIF files are different, because a new run can write to the same file. Decant
 recognizes a deleted trajectory by its IDs or content digest. It stays deleted

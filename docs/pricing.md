@@ -384,10 +384,11 @@ model's rate by exact match. The route does not change either answer, so
 ID name a route or a setting, not a model:
 
 - Spaces and capital letters, so `Claude Opus 5.6` is `claude-opus-5-6`.
-- Path prefixes such as `openrouter/`, `openai/`, `azure/`, and `z-ai/`, and
-  the Amazon Bedrock, Databricks, Google Vertex AI, Oracle Cloud, and GitLab
-  Duo forms of an ID. A provider's name joined with a dash counts too, as in
-  `anthropic-claude-opus-4.8` or `anthropic--claude-4.6-opus`.
+- Path prefixes such as `openrouter/`, `openai/`, `azure/`, and `z-ai/` on IDs
+  that name a specific hosted model, and the Amazon Bedrock, Databricks, Google
+  Vertex AI, Oracle Cloud, and GitLab Duo forms of an ID. A provider's name
+  joined with a dash counts too, as in `anthropic-claude-opus-4.8` or
+  `anthropic--claude-4.6-opus`.
 - A dash in place of the version's dot, so `gpt-5-6-sol` is `gpt-5.6-sol`.
 - Hosted routing suffixes, such as OpenRouter's `:nitro`, `:free`, and `:batch`,
   Requesty's `:flex`, Infer's `:low-cost`, Ollama's `:cloud`, and a region such
@@ -453,6 +454,13 @@ earlier builds record no usage, and Decant shows their tokens and cost as
 unavailable, not free. These costs are rough API list-price estimates, not
 Copilot premium requests or credits. See
 [token and cost totals](analytics-methodology.md#token-and-cost-totals).
+
+For VS Code sessions, Decant keeps local runtime prefixes such as `ollama/` and
+`lmstudio/`, and keeps IDs such as `openrouter/~openai/gpt-5.6-sol` and
+`openrouter/auto` intact. Local builds and moving aliases stay unpriced rather
+than taking the hosted model's rate, and `openrouter/auto` is not Copilot's
+`auto`. An Ollama ID ending in `:cloud` still uses the hosted model's rate
+when one is available.
 
 ## Scope and historical behavior
 

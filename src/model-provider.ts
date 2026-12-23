@@ -194,7 +194,12 @@ function messageProvider(tool: string, recordedJson: string | null): string | nu
 
 /** VS Code writes a model as `vendor/id`. */
 export function vscodeModelVendor(identifier: string | null): string | null {
-  return identifier?.includes("/") ? identifier.slice(0, identifier.indexOf("/")) : null;
+  const trimmed = identifier?.trim();
+  if (trimmed == null || !trimmed.includes("/")) {
+    return null;
+  }
+  const vendor = trimmed.slice(0, trimmed.indexOf("/"));
+  return vendor === "" ? null : vendor;
 }
 
 export function tokens({ usage }: { usage: TokenUsage }): number {

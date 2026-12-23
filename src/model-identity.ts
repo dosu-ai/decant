@@ -69,6 +69,21 @@ const ROUTE_SEGMENTS: ReadonlySet<string> = new Set([
   "vertex_ai",
 ]);
 
+/** Whether a model ID's leading segments change what it names — a local
+ * runtime or a moving OpenRouter alias — so a parser must not strip them down
+ * to the last path segment. */
+export function keepsModelRoutePrefix(recorded: string): boolean {
+  const lower = withoutSettings(recorded.trim()).toLowerCase();
+  return LOCAL_RUNTIME.test(lower) || MOVING_ALIAS.test(lower);
+}
+
+/** The terminal `openrouter/<router>` segment when an identifier names an
+ * OpenRouter router (such as `openrouter/auto` or `openrouter/free`), even
+ * behind a VS Code `<vendor>/<group>/` prefix. */
+export function openRouterRouterId(recorded: string): string | null {
+  return NESTED_OPENROUTER_ROUTER.exec(recorded.trim())?.[1] ?? null;
+}
+
 /** The model a recorded ID names, without the route it was reached through.
  * An ID that names no model Decant can identify keeps its recorded form, so it
  * never merges with another model. */
@@ -326,6 +341,7 @@ function labModelId(name: string): string | null {
 
 // `openrouter/auto` and similar two-part IDs name OpenRouter's own routers.
 const OPENROUTER_ROUTER = /^openrouter\/[^/]+$/i;
+const NESTED_OPENROUTER_ROUTER = /(?:^|\/)(openrouter\/[^/]+)$/i;
 
 // Bedrock's cross-region inference profiles, such as `us.amazon.nova-pro-v1:0`.
 const BEDROCK_PROFILE = /^(?:us|us-gov|eu|apac|ap|global|au|ca|in|jp|sa|me)\.(?=[a-z0-9]+\.)/i;

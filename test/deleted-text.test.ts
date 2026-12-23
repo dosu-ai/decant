@@ -1654,6 +1654,362 @@ describe("deleting a session", () => {
         ).toEqual(["hash-root", "hash-root:nested", "plain-root"]);
         closeDb(db);
       }
+
+      // 9. Duplicate embedded keys (X, X, X#2 -> X#2#2 deleted) never delete unrelated external X#2
+      {
+        const base = freshConfig();
+        const atifDir = base.atifDir ?? join(dirname(base.dbPath), "atif");
+        const config: Config = { ...base, atifDir };
+        mkdirSync(atifDir, { recursive: true });
+        const db = openDb(config.dbPath);
+        writeFileSync(
+          join(atifDir, "root.json"),
+          JSON.stringify({
+            schema_version: "ATIF-v1.8",
+            trajectory_id: "root",
+            steps: [
+              { step_id: 1, source: "user", message: DELETED.prompt },
+              {
+                step_id: 2,
+                source: "agent",
+                message: "",
+                observation: {
+                  results: [
+                    {
+                      content: "embedded X#2",
+                      subagent_trajectory_ref: [
+                        { trajectory_path: "summary.json", trajectory_id: "X#2" },
+                      ],
+                    },
+                    {
+                      subagent_trajectory_ref: [
+                        { trajectory_path: "summary.json", trajectory_id: "missing-ext" },
+                      ],
+                    },
+                  ],
+                },
+              },
+            ],
+            subagent_trajectories: [
+              {
+                schema_version: "ATIF-v1.8",
+                trajectory_id: "X",
+                steps: [{ step_id: 1, source: "user", message: "first X" }],
+              },
+              {
+                schema_version: "ATIF-v1.8",
+                trajectory_id: "X",
+                steps: [{ step_id: 1, source: "user", message: "second X" }],
+              },
+              {
+                schema_version: "ATIF-v1.8",
+                trajectory_id: "X#2",
+                steps: [{ step_id: 1, source: "user", message: "third X#2" }],
+              },
+            ],
+          }),
+        );
+        writeFileSync(
+          join(atifDir, "summary.json"),
+          JSON.stringify(trajectory("unrelated kept X#2", { trajectory_id: "X#2" })),
+        );
+        sync(db, config);
+        const rootId = sessionId(db, "root");
+        const externalId = sessionId(db, "X#2");
+        setSessionUserState(db, sessionId(db, "root:X#2#2"), "deleted");
+        db.query(
+          `UPDATE session
+              SET raw_meta = json_set(raw_meta, '$.subagentFileRefs', json(?1))
+            WHERE id = ?2`,
+        ).run(JSON.stringify([{ path: join(atifDir, "summary.json") }]), rootId);
+        db.query("UPDATE session SET is_subagent = 1, parent_session_id = ?1 WHERE id = ?2").run(
+          rootId,
+          externalId,
+        );
+        db.exec("DELETE FROM schema_migrations WHERE version >= 43");
+        rmSync(join(atifDir, "root.json"));
+        closeDb(db);
+
+        const reopened = openDb(config.dbPath);
+        setSessionUserState(reopened, rootId, "deleted");
+        purgeDeletedSearchText(reopened);
+        expect(
+          (
+            reopened
+              .query("SELECT source_session_id FROM session ORDER BY source_session_id")
+              .all() as { source_session_id: string }[]
+          ).map((r) => r.source_session_id),
+        ).toEqual(["X#2"]);
+        closeDb(reopened);
+      }
+
+      // 10. Deleting duplicate embedded X (tombstone #X#2) preserves verified external child X#2
+      {
+        const base = freshConfig();
+        const atifDir = base.atifDir ?? join(dirname(base.dbPath), "atif");
+        const config: Config = { ...base, atifDir };
+        mkdirSync(atifDir, { recursive: true });
+        const db = openDb(config.dbPath);
+        writeFileSync(
+          join(atifDir, "root.json"),
+          JSON.stringify({
+            schema_version: "ATIF-v1.8",
+            trajectory_id: "root",
+            steps: [
+              { step_id: 1, source: "user", message: DELETED.prompt },
+              {
+                step_id: 2,
+                source: "agent",
+                message: "",
+                observation: {
+                  results: [
+                    {
+                      source_call_id: "call-ext",
+                      subagent_trajectory_ref: [
+                        { trajectory_path: "ext.json", trajectory_id: "X#2" },
+                      ],
+                    },
+                  ],
+                },
+              },
+            ],
+            subagent_trajectories: [
+              {
+                schema_version: "ATIF-v1.8",
+                trajectory_id: "X",
+                steps: [{ step_id: 1, source: "user", message: "first X" }],
+              },
+              {
+                schema_version: "ATIF-v1.8",
+                trajectory_id: "X",
+                steps: [{ step_id: 1, source: "user", message: "second X" }],
+              },
+            ],
+          }),
+        );
+        writeFileSync(
+          join(atifDir, "ext.json"),
+          JSON.stringify(trajectory(DELETED.childPrompt, { trajectory_id: "X#2" })),
+        );
+        sync(db, config);
+        const rootId = sessionId(db, "root");
+        setSessionUserState(db, sessionId(db, "root:X#2"), "deleted");
+        db.query(
+          `UPDATE session
+              SET raw_meta = json_set(raw_meta, '$.subagentFileRefs', json(?1))
+            WHERE id = ?2`,
+        ).run(
+          JSON.stringify([{ path: join(atifDir, "ext.json"), spawnToolUseId: "call-ext" }]),
+          rootId,
+        );
+        db.exec("DELETE FROM schema_migrations WHERE version >= 43");
+        rmSync(join(atifDir, "root.json"));
+        closeDb(db);
+
+        const reopened = openDb(config.dbPath);
+        setSessionUserState(reopened, rootId, "deleted");
+        purgeDeletedSearchText(reopened);
+        expect(reopened.query("SELECT id FROM session").all()).toEqual([]);
+        expect(columnsHolding(reopened, DELETED.childPrompt)).toEqual([]);
+        closeDb(reopened);
+      }
+
+      // 11. Intermediate v43/v48 upgrades repair/recover refs and re-link children immediately
+      {
+        const base = freshConfig();
+        const atifDir = base.atifDir ?? join(dirname(base.dbPath), "atif");
+        const config: Config = { ...base, atifDir };
+        mkdirSync(atifDir, { recursive: true });
+        const db = openDb(config.dbPath);
+        writeFileSync(
+          join(atifDir, "root.json"),
+          JSON.stringify({
+            schema_version: "ATIF-v1.8",
+            trajectory_id: "root",
+            steps: [
+              { step_id: 1, source: "user", message: DELETED.prompt },
+              {
+                step_id: 2,
+                source: "agent",
+                message: "",
+                observation: {
+                  results: [
+                    {
+                      content: "external child result",
+                      subagent_trajectory_ref: [
+                        { trajectory_path: "ext.json", session_id: "ext-sess" },
+                      ],
+                    },
+                  ],
+                },
+              },
+            ],
+            subagent_trajectories: [
+              {
+                schema_version: "ATIF-v1.8",
+                trajectory_id: "mid",
+                steps: [{ step_id: 1, source: "user", message: "mid prompt" }],
+                subagent_trajectories: [
+                  {
+                    schema_version: "ATIF-v1.8",
+                    trajectory_id: "grand",
+                    steps: [{ step_id: 1, source: "user", message: "grand prompt" }],
+                  },
+                ],
+              },
+            ],
+          }),
+        );
+        writeFileSync(
+          join(atifDir, "ext.json"),
+          JSON.stringify(trajectory(DELETED.childPrompt, { session_id: "ext-sess" })),
+        );
+        sync(db, config);
+        const rootId = sessionId(db, "root");
+        const childId = sessionId(db, "ext-sess/ext");
+        setSessionUserState(db, sessionId(db, "root:grand"), "deleted");
+        db.query(
+          "UPDATE session SET raw_meta = json_remove(raw_meta, '$.subagentFileRefs') WHERE id = ?1",
+        ).run(rootId);
+        db.query(
+          "UPDATE session SET is_subagent = 0, parent_session_id = NULL, spawn_depth = NULL WHERE id = ?1",
+        ).run(childId);
+        db.exec("DELETE FROM schema_migrations WHERE version >= 49");
+        rmSync(join(atifDir, "root.json"));
+        closeDb(db);
+
+        const reopened = openDb(config.dbPath);
+        setSessionUserState(reopened, rootId, "deleted");
+        purgeDeletedSearchText(reopened);
+        expect(reopened.query("SELECT id FROM session").all()).toEqual([]);
+        expect(columnsHolding(reopened, DELETED.childPrompt)).toEqual([]);
+        closeDb(reopened);
+      }
+
+      // 11b. Intermediate v43 archive with polluted embedded ref repairs and re-links child before sync
+      {
+        const base = freshConfig();
+        const atifDir = base.atifDir ?? join(dirname(base.dbPath), "atif");
+        const config: Config = { ...base, atifDir };
+        mkdirSync(atifDir, { recursive: true });
+        const db = openDb(config.dbPath);
+        writeFileSync(
+          join(atifDir, "root.json"),
+          JSON.stringify({
+            schema_version: "ATIF-v1.8",
+            trajectory_id: "root",
+            steps: [
+              { step_id: 1, source: "user", message: DELETED.prompt },
+              {
+                step_id: 2,
+                source: "agent",
+                message: "",
+                observation: {
+                  results: [
+                    {
+                      source_call_id: "call-1",
+                      subagent_trajectory_ref: [
+                        { trajectory_path: "ext.json", trajectory_id: "emb" },
+                        { trajectory_path: "ext.json", trajectory_id: "real-ext" },
+                      ],
+                    },
+                  ],
+                },
+              },
+            ],
+            subagent_trajectories: [
+              {
+                schema_version: "ATIF-v1.8",
+                trajectory_id: "emb",
+                steps: [{ step_id: 1, source: "user", message: "embedded prompt" }],
+              },
+            ],
+          }),
+        );
+        writeFileSync(
+          join(atifDir, "ext.json"),
+          JSON.stringify(trajectory(DELETED.childPrompt, { trajectory_id: "real-ext" })),
+        );
+        sync(db, config);
+        const rootId = sessionId(db, "root");
+        const childId = sessionId(db, "real-ext");
+        db.query(
+          `UPDATE session
+              SET raw_meta = json_set(raw_meta, '$.subagentFileRefs', json(?1))
+            WHERE id = ?2`,
+        ).run(
+          JSON.stringify([
+            {
+              path: join(atifDir, "ext.json"),
+              spawnToolUseId: "call-1",
+              trajectoryId: "emb",
+              sessionId: null,
+            },
+          ]),
+          rootId,
+        );
+        db.query(
+          "UPDATE session SET is_subagent = 0, parent_session_id = NULL, spawn_depth = NULL WHERE id = ?1",
+        ).run(childId);
+        db.exec("DELETE FROM schema_migrations WHERE version >= 44");
+        rmSync(join(atifDir, "root.json"));
+        closeDb(db);
+
+        const reopened = openDb(config.dbPath);
+        setSessionUserState(reopened, rootId, "deleted");
+        purgeDeletedSearchText(reopened);
+        expect(reopened.query("SELECT id FROM session").all()).toEqual([]);
+        expect(columnsHolding(reopened, DELETED.childPrompt)).toEqual([]);
+        closeDb(reopened);
+      }
+
+      // 12. Deleting an ATIF root cascades recursively to grandchildren synced before child and rewritten root
+      {
+        const base = freshConfig();
+        const atifDir = base.atifDir ?? join(dirname(base.dbPath), "atif");
+        const config: Config = { ...base, atifDir };
+        mkdirSync(atifDir, { recursive: true });
+        const db = openDb(config.dbPath);
+        const rootPath = join(atifDir, "z-root.json");
+        const childPath = join(atifDir, "m-child.json");
+        const grandPath = join(atifDir, "a-grand.json");
+        writeFileSync(
+          rootPath,
+          JSON.stringify(trajectory(DELETED.prompt, { trajectory_id: "root-a" })),
+        );
+        sync(db, config);
+        setSessionUserState(db, sessionId(db, "root-a"), "deleted");
+        // Sync discovers alphabetically: a-grand.json, m-child.json, z-root.json
+        writeFileSync(
+          grandPath,
+          JSON.stringify(trajectory(DELETED.reply, { trajectory_id: "grand-c" })),
+        );
+        writeFileSync(
+          childPath,
+          JSON.stringify(
+            trajectory(DELETED.childPrompt, {
+              trajectory_id: "child-b",
+              ...refersTo("a-grand.json", { trajectory_id: "grand-c" }),
+            }),
+          ),
+        );
+        writeFileSync(
+          rootPath,
+          JSON.stringify(
+            trajectory(`${DELETED.prompt} rewritten`, {
+              trajectory_id: "root-a",
+              ...refersTo("m-child.json", { trajectory_id: "child-b" }),
+            }),
+          ),
+        );
+        sync(db, config);
+        sync(db, config);
+        purgeDeletedSearchText(db);
+        expect(db.query("SELECT id FROM session").all()).toEqual([]);
+        expect(columnsHolding(db, DELETED.reply)).toEqual([]);
+        expect(columnsHolding(db, DELETED.childPrompt)).toEqual([]);
+        closeDb(db);
+      }
     });
 
     test("stays away when a session-ID ATIF file with a legacy metadata-only hash moves before sync", () => {

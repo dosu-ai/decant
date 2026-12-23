@@ -809,6 +809,9 @@ function providerLineageDescendants(
   const byProviderParent = new Map<string, ProviderLineageSessionIdentity[]>();
   const bySessionParent = new Map<number, ProviderLineageSessionIdentity[]>();
   const byClaudeSpawnTombstone = new Map<string, ProviderLineageSessionIdentity[]>();
+  const byAtifSourcePath = new Map<string, ProviderLineageSessionIdentity[]>();
+  const parsedMetaByRowId = new Map<number, unknown>();
+  const allAtifRefsByRowId = new Map<number, { path: string; ids: AtifIds }[]>();
   for (const row of rows) {
     const providerParent = providerParentSourceSessionId(row);
     if (providerParent != null) {
@@ -824,6 +827,26 @@ function providerLineageDescendants(
         row,
       );
     }
+    if (row.tool === "atif" && row.raw_meta != null) {
+      const meta = JSON.parse(row.raw_meta) as unknown;
+      parsedMetaByRowId.set(row.id, meta);
+      if (row.parent_session_id == null && row.source_path != null) {
+        appendMapValue(byAtifSourcePath, row.source_path, row);
+      }
+      const rawRefs = recordValue(meta)?.subagentFileRefs;
+      if (Array.isArray(rawRefs) && rawRefs.length > 0) {
+        const parsedRefs: { path: string; ids: AtifIds }[] = [];
+        for (const rawRef of rawRefs) {
+          const refPath = stringValue(recordValue(rawRef)?.path);
+          if (refPath != null) {
+            parsedRefs.push({ path: refPath, ids: atifReferenceIds(rawRef) });
+          }
+        }
+        if (parsedRefs.length > 0) {
+          allAtifRefsByRowId.set(row.id, parsedRefs);
+        }
+      }
+    }
   }
   const ownedClaudeSpawnIds =
     tool === "claude_code" ? claudeSpawnToolUseIdsBySession(db) : new Map<number, string[]>();
@@ -837,6 +860,7 @@ function providerLineageDescendants(
     boundary.claudeRootSourceSessionId,
     boundary.claudeSpawnToolUseIds,
   );
+  const collectedAtifRefs: AtifSubagentFile[] = [...boundary.atifSubagentFiles];
   const add = (row: ProviderLineageSessionIdentity): void => {
     if (seenIds.has(row.id)) {
       return;
@@ -850,43 +874,82 @@ function providerLineageDescendants(
     pendingClaudeSpawnTombstones.push(
       ...claudeSpawnTombstoneKeys(rootSourceSessionId, ownedClaudeSpawnIds.get(row.id) ?? []),
     );
+    if (row.tool === "atif" && row.source_path != null && row.raw_meta != null) {
+      collectedAtifRefs.push(...atifSubagentFiles(parsedMetaByRowId.get(row.id), row.source_path));
+    }
   };
   const idsOf = (row: ProviderLineageSessionIdentity): AtifIds =>
-    atifIds(JSON.parse(row.raw_meta ?? "null"));
-  const isUnlinkedSubagentFile = (row: ProviderLineageSessionIdentity): boolean =>
-    row.parent_session_id == null &&
-    row.raw_meta != null &&
-    boundary.atifSubagentFiles.some(
-      (named) => named.path === row.source_path && isSameTrajectory(named, idsOf(row)),
-    ) &&
-    !isNamedAsAtifSubagent(db, row.source_path ?? "", idsOf(row));
+    atifIds(parsedMetaByRowId.get(row.id) ?? null);
+  const isNamedBySurvivingAtifParent = (child: ProviderLineageSessionIdentity): boolean => {
+    if (child.source_path == null) {
+      return false;
+    }
+    const childIds = idsOf(child);
+    for (const [ownerId, refs] of allAtifRefsByRowId) {
+      if (seenIds.has(ownerId) || ownerId === child.id) {
+        continue;
+      }
+      for (const ref of refs) {
+        if (ref.path !== child.source_path) {
+          continue;
+        }
+        if (
+          (ref.ids.trajectoryId == null &&
+            ref.ids.sessionId == null &&
+            (ref.ids.legacyIds?.length ?? 0) === 0) ||
+          isSameTrajectory(ref.ids, childIds)
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
   for (const row of rows) {
-    if (row.source_session_id === sourceSessionId || isUnlinkedSubagentFile(row)) {
+    if (row.source_session_id === sourceSessionId) {
       add(row);
     }
   }
-  while (
-    pendingSources.length > 0 ||
-    pendingIds.length > 0 ||
-    pendingClaudeSpawnTombstones.length > 0
-  ) {
-    const parentSource = pendingSources.shift();
-    if (parentSource != null) {
-      for (const child of byProviderParent.get(parentSource) ?? []) {
-        add(child);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    while (
+      pendingSources.length > 0 ||
+      pendingIds.length > 0 ||
+      pendingClaudeSpawnTombstones.length > 0
+    ) {
+      const parentSource = pendingSources.shift();
+      if (parentSource != null) {
+        for (const child of byProviderParent.get(parentSource) ?? []) {
+          add(child);
+        }
+      }
+      const parentId = pendingIds.shift();
+      if (parentId != null) {
+        for (const child of bySessionParent.get(parentId) ?? []) {
+          add(child);
+        }
+      }
+      const spawnTombstone = pendingClaudeSpawnTombstones.shift();
+      if (spawnTombstone != null && !seenClaudeSpawnTombstones.has(spawnTombstone)) {
+        seenClaudeSpawnTombstones.add(spawnTombstone);
+        for (const child of byClaudeSpawnTombstone.get(spawnTombstone) ?? []) {
+          add(child);
+        }
       }
     }
-    const parentId = pendingIds.shift();
-    if (parentId != null) {
-      for (const child of bySessionParent.get(parentId) ?? []) {
-        add(child);
-      }
-    }
-    const spawnTombstone = pendingClaudeSpawnTombstones.shift();
-    if (spawnTombstone != null && !seenClaudeSpawnTombstones.has(spawnTombstone)) {
-      seenClaudeSpawnTombstones.add(spawnTombstone);
-      for (const child of byClaudeSpawnTombstone.get(spawnTombstone) ?? []) {
-        add(child);
+    if (tool === "atif" && collectedAtifRefs.length > 0) {
+      for (const named of [...collectedAtifRefs]) {
+        for (const child of byAtifSourcePath.get(named.path) ?? []) {
+          if (
+            !seenIds.has(child.id) &&
+            isSameTrajectory(named, idsOf(child)) &&
+            !isNamedBySurvivingAtifParent(child)
+          ) {
+            add(child);
+            changed = true;
+          }
+        }
       }
     }
   }

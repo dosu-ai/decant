@@ -13,6 +13,8 @@ import {
   summarizeReasoningEfforts,
   type TokenUsage,
 } from "../model.ts";
+import { heaviestModel } from "../model-identity.ts";
+import { modelRoutesMeta, noteRouteUsage, type RouteUsage } from "../model-provider.ts";
 import { preview } from "../tools.ts";
 import {
   block,
@@ -43,10 +45,12 @@ export interface PiStepperState {
   name: string | null;
   firstUserText: string | null;
   currentModel: string | null;
+  currentProvider: string | null;
   startedAt: string | null;
   endedAt: string | null;
   efforts: string[];
   outputByModel: [model: string, output: number][];
+  routes: RouteUsage[];
   totals: TokenUsage;
   reasoningReported: boolean;
   copiedEntries: number;
@@ -72,10 +76,12 @@ export function createPiStepper(fallbackId: string): PiStepperState {
     name: null,
     firstUserText: null,
     currentModel: null,
+    currentProvider: null,
     startedAt: null,
     endedAt: null,
     efforts: [],
     outputByModel: [],
+    routes: [],
     totals: emptyUsage(),
     reasoningReported: false,
     copiedEntries: 0,
@@ -123,8 +129,14 @@ export function stepPiLine(
   const makeMessage = (
     role: Role,
     blocks: NormalizedBlock[],
-    fields: { model?: string | null; usage?: TokenUsage | null; stopReason?: string | null } = {},
+    fields: {
+      model?: string | null;
+      usage?: TokenUsage | null;
+      stopReason?: string | null;
+      provider?: string | null;
+    } = {},
   ): NormalizedMessage => {
+    const provider = recordedProvider(entry) == null ? fields.provider : null;
     const message: NormalizedMessage = {
       seq: state.seq,
       sourceUuid: asString(entry.id),
@@ -134,7 +146,7 @@ export function stepPiLine(
       stopReason: fields.stopReason ?? null,
       timestamp: entryTimestamp(entry),
       usage: fields.usage ?? null,
-      raw: entry,
+      raw: provider == null ? entry : { ...entry, provider },
       blocks,
     };
     state.seq += 1;
@@ -154,6 +166,21 @@ export function stepPiLine(
     state.reasoningReported ||= converted.reasoning > 0;
     return converted;
   };
+
+  const noteRoute = (
+    model: string | null,
+    provider: string | null,
+    usage: TokenUsage | null,
+    recorded: Json | undefined,
+    answered = false,
+  ): void =>
+    noteRouteUsage(state.routes, {
+      answered,
+      model,
+      provider,
+      usage,
+      reportedCostUsd: get(get(recorded, "cost"), "total"),
+    });
 
   switch (typ) {
     case "session": {
@@ -191,7 +218,15 @@ export function stepPiLine(
           const model = asString(message.model) ?? state.currentModel;
           const blocks = assistantBlocks(message.content);
           const usage = billed(message.usage);
-          if (model != null && usage != null) {
+          const provider = providerOf(state, model, message.provider);
+          if (!entryIsCopy) {
+            noteRoute(model, provider, usage, message.usage, blocks.length > 0);
+          }
+          const hasUsage =
+            usage != null &&
+            usage.input + usage.output + usage.cacheRead + usage.cacheCreation + usage.reasoning >
+              0;
+          if (model != null && usage != null && (hasUsage || blocks.length > 0)) {
             addModelOutput(state.outputByModel, model, usage.output);
           }
           const error = asString(message.errorMessage);
@@ -204,6 +239,7 @@ export function stepPiLine(
               model,
               usage,
               stopReason: asString(message.stopReason),
+              provider,
             }),
           };
         }
@@ -215,9 +251,13 @@ export function stepPiLine(
             toolResult: resultText(message.content),
             isError: message.isError === true,
           });
+          const usage = billed(message.usage);
+          if (usage != null) {
+            noteRoute(null, null, usage, message.usage);
+          }
           const inner = toolCallId == null ? [] : nestedToolCalls(message.nestedCalls, toolCallId);
           return {
-            message: makeMessage("tool", [result], { usage: billed(message.usage) }),
+            message: makeMessage("tool", [result], { usage }),
             ...(toolCallId != null && inner.length > 0
               ? { nestedCalls: { toolCallId, inner } }
               : {}),
@@ -257,6 +297,7 @@ export function stepPiLine(
     }
     case "model_change": {
       state.currentModel = asString(entry.modelId) ?? state.currentModel;
+      state.currentProvider = asString(entry.provider);
       return {};
     }
     case "thinking_level_change": {
@@ -269,23 +310,30 @@ export function stepPiLine(
       if (usage == null) {
         return {};
       }
+      const provider = providerOf(state, model, entry.provider);
+      noteRoute(model, provider, usage, entry.usage);
       if (model != null) {
         addModelOutput(state.outputByModel, model, usage.output);
       }
-      return { message: makeMessage("other", [], { model, usage }) };
+      return { message: makeMessage("other", [], { model, usage, provider }) };
     }
     case "compaction":
     case "branch_summary": {
       // Pi writes the summary with the session's selected model and records
       // usage without naming it.
       const summary = asString(entry.summary) ?? "";
+      const usage = billed(entry.usage);
+      if (usage != null) {
+        noteRoute(state.currentModel, state.currentProvider, usage, entry.usage);
+      }
       return {
         message: makeMessage(
           "system",
           summary === "" ? [] : [block(0, "text", { text: summary })],
           {
             model: state.currentModel,
-            usage: billed(entry.usage),
+            usage,
+            provider: state.currentProvider,
           },
         ),
       };
@@ -312,6 +360,11 @@ export function piSessionFromState(
   messages: NormalizedMessage[] = [],
   isArchived = false,
 ): NormalizedSession {
+  const model =
+    heaviestModel(state.outputByModel.map(([id, output]) => [id, { output }])) ??
+    state.currentModel ??
+    state.routes.find((route) => route.model !== "")?.model ??
+    null;
   return {
     tool: "pi",
     sourceSessionId: state.sourceSessionId ?? state.fallbackId,
@@ -320,7 +373,7 @@ export function piSessionFromState(
       state.name ?? (state.firstUserText == null ? null : preview(state.firstUserText.trim(), 120)),
     cwd: state.cwd,
     gitBranch: null,
-    model: heaviestModel(state.outputByModel) ?? state.currentModel,
+    model,
     reasoningEffort: summarizeReasoningEfforts(state.efforts),
     reasoningEffortLevels: reasoningEffortLevels(state.efforts),
     cliVersion: null,
@@ -333,7 +386,7 @@ export function piSessionFromState(
     agentId: null,
     agentType: null,
     spawnDepth: null,
-    rawMeta: rawMetaFrom(state.headerRecord, state.copiedEntries),
+    rawMeta: rawMetaFrom(state, model),
     totals: state.totals,
     estReasoningTokens: 0,
     reasoningSource: state.reasoningReported ? "reported" : "none",
@@ -564,18 +617,23 @@ function addModelOutput(
   }
 }
 
-function heaviestModel(outputByModel: Iterable<[string, number]>): string | null {
-  let best: { model: string; output: number } | null = null;
-  for (const [model, output] of outputByModel) {
-    if (best == null || output > best.output) {
-      best = { model, output };
-    }
-  }
-  return best?.model ?? null;
+function recordedProvider(entry: JsonObject): string | null {
+  return asString(get(entry.message, "provider")) ?? asString(entry.provider);
 }
 
-function rawMetaFrom(header: JsonObject | null, copiedEntries: number): Json {
-  const meta: JsonObject = {};
+function providerOf(
+  state: PiStepperState,
+  model: string | null,
+  recorded: Json | undefined,
+): string | null {
+  return asString(recorded) ?? (model === state.currentModel ? state.currentProvider : null);
+}
+
+function rawMetaFrom(
+  { headerRecord: header, copiedEntries, routes }: PiStepperState,
+  model: string | null,
+): Json {
+  const meta: JsonObject = modelRoutesMeta(routes, model);
   if (header != null) {
     meta.header = header;
   }

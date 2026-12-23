@@ -99,10 +99,11 @@ export interface MessageRawMeta {
   compactPreTokens: number | null;
 }
 
-export const MESSAGE_RAW_META_SQL = `json_extract(${MESSAGE_METADATA_SQL}, '$.isSidechain', '$.subtype',
+export const MESSAGE_RAW_META_SQL = `CASE WHEN json_valid(${MESSAGE_METADATA_SQL}) THEN
+  json_extract(${MESSAGE_METADATA_SQL}, '$.isSidechain', '$.subtype',
   '$.type', '$.isCompactSummary', '$.compactMetadata.trigger', '$.compactMetadata.preTokens',
   '$.agentId', '$.data.preCompactionTokens', '$.extra.context_management.type',
-  '$._compressed_summary', '$.tokensBefore')`;
+  '$._compressed_summary', '$.tokensBefore') END`;
 
 export function parseMessageRawMeta(value: string | null, tool?: string): MessageRawMeta {
   const none: MessageRawMeta = {

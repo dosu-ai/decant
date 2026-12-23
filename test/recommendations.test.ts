@@ -185,7 +185,7 @@ describe("recommendations", () => {
       impact_label: "250 calls",
     });
     expect(rows.find((row) => row.key === "signal:cost-concentration")).toMatchObject({
-      title: '83% of spend is on "claude-opus-4-7"',
+      title: '83% of spend is on "Claude Opus 4.7"',
       detail: "$10.00 of $12.00 total.",
       tone: "warning",
       impact_label: "83% of spend",
@@ -574,7 +574,7 @@ describe("recommendations", () => {
     expect(keys(rows)).not.toContain("signal:heavy-server:old-svc");
     expect(keys(rows)).not.toContain("signal:heavy-tool:OldBuiltin");
     expect(rows.find((row) => row.key === "signal:cost-concentration")?.title).toBe(
-      '83% of spend is on "claude-opus-4-7"',
+      '83% of spend is on "Claude Opus 4.7"',
     );
     db.close();
   });

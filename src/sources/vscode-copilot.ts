@@ -13,6 +13,14 @@ import {
   summarizeReasoningEfforts,
   type TokenUsage,
 } from "../model.ts";
+import { heaviestModel } from "../model-identity.ts";
+import {
+  modelRoutesMeta,
+  noteRouteUsage,
+  type RouteUsage,
+  tokens,
+  vscodeModelVendor,
+} from "../model-provider.ts";
 import { preview } from "../tools.ts";
 import {
   block,
@@ -141,6 +149,7 @@ export function parseVscodeCopilotSession(
   const messages: NormalizedMessage[] = [];
   const efforts: string[] = [];
   const modelWeights = new Map<string, { output: number; messages: number }>();
+  let fallbackModel: string | null = null;
   let firstUserText: string | null = null;
   let seq = 0;
 
@@ -166,6 +175,7 @@ export function parseVscodeCopilotSession(
     seq += 1;
   };
 
+  const routes: RouteUsage[] = [];
   for (const request of requests) {
     if (!isObject(request)) {
       continue;
@@ -175,6 +185,7 @@ export function parseVscodeCopilotSession(
     const endTime = responseEndTime(request) ?? requestTime;
     const parts = responseParts(request.response);
     const model = turnModel(request, parts);
+    const modelId = asString(request.modelId);
     const effort = asString(get(request.modelConfiguration, "reasoningEffort"));
     if (effort != null) {
       efforts.push(effort);
@@ -210,15 +221,26 @@ export function parseVscodeCopilotSession(
       text = "";
     };
     const emitAssistant = (timestamp: string | null, usage: TokenUsage | null = null): void => {
-      push("assistant", { requestId, response: consumed }, blocks, stamp(timestamp), {
-        model,
-        usage,
-      });
+      const answered = blocks.length > 0 || (usage != null && tokens({ usage }) > 0);
+      push(
+        "assistant",
+        { requestId, ...(answered && modelId != null ? { modelId } : {}), response: consumed },
+        blocks,
+        stamp(timestamp),
+        { model, usage: answered ? usage : null },
+      );
+      if (answered) {
+        noteRouteUsage(routes, { model, provider: vscodeModelVendor(modelId), usage, answered });
+      }
       if (model != null) {
-        const weight = modelWeights.get(model) ?? { output: 0, messages: 0 };
-        weight.output += usage?.output ?? 0;
-        weight.messages += 1;
-        modelWeights.set(model, weight);
+        if (answered) {
+          const weight = modelWeights.get(model) ?? { output: 0, messages: 0 };
+          weight.output += usage?.output ?? 0;
+          weight.messages += 1;
+          modelWeights.set(model, weight);
+        } else {
+          fallbackModel ??= model;
+        }
       }
       blocks = [];
       consumed = [];
@@ -349,6 +371,7 @@ export function parseVscodeCopilotSession(
     .sort();
   const location = workspaceLocation(context.workspace ?? null, asString(root.workingDirectory));
   const customTitle = asString(root.customTitle) ?? asString(root.computedTitle);
+  const model = heaviestModel(modelWeights) ?? fallbackModel;
 
   const normalized: NormalizedSession = {
     tool: "vscode_copilot",
@@ -362,7 +385,7 @@ export function parseVscodeCopilotSession(
           : preview(firstUserText.trim(), 120),
     cwd: location.cwd,
     gitBranch: asString(get(root.repoData, "localBranch")),
-    model: sessionModel(modelWeights),
+    model,
     reasoningEffort: summarizeReasoningEfforts(efforts),
     reasoningEffortLevels: reasoningEffortLevels(efforts),
     cliVersion: null,
@@ -375,7 +398,10 @@ export function parseVscodeCopilotSession(
     agentId: null,
     agentType: null,
     spawnDepth: null,
-    rawMeta: rawMetaFrom(root, storage, context.workspace ?? null),
+    rawMeta: {
+      ...rawMetaFrom(root, storage, context.workspace ?? null),
+      ...modelRoutesMeta(routes, model),
+    },
     totals,
     estReasoningTokens: 0,
     reasoningSource: "none",
@@ -943,21 +969,7 @@ function workspaceLocation(
   return { projectPath: null, cwd: null };
 }
 
-function sessionModel(weights: Map<string, { output: number; messages: number }>): string | null {
-  let best: { model: string; output: number; messages: number } | null = null;
-  for (const [model, weight] of weights) {
-    if (
-      best == null ||
-      weight.output > best.output ||
-      (weight.output === best.output && weight.messages > best.messages)
-    ) {
-      best = { model, ...weight };
-    }
-  }
-  return best?.model ?? null;
-}
-
-function rawMetaFrom(root: JsonObject, storage: Storage, workspace: Json | null): Json {
+function rawMetaFrom(root: JsonObject, storage: Storage, workspace: Json | null): JsonObject {
   const meta: JsonObject = { storage };
   for (const key of [
     "version",

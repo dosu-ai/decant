@@ -9,6 +9,15 @@ import { dayRangePredicate, sessionDatePredicate } from "./date-filter.ts";
 import { CONFIRMED_DOSU_SERVER_IDS } from "./dosu.ts";
 import { decodeBlockToolResult, MESSAGE_METADATA_SQL } from "./message-storage.ts";
 import type { CostSource, Tool } from "./model.ts";
+import { canonicalModelId } from "./model-identity.ts";
+import {
+  MESSAGE_PROVIDERS_SQL,
+  type ModelRoute,
+  messageProviders,
+  sessionModelRoutes,
+  sessionProvider,
+  sessionProvidersSql,
+} from "./model-provider.ts";
 import { costSourceFor } from "./model-usage.ts";
 import { cachedRead, statementKey } from "./read-cache.ts";
 import {
@@ -47,6 +56,9 @@ export interface SessionSummary {
   estimated_cost_usd: number;
   cost_source: CostSource;
   model_provider: string | null;
+  /** Every provider the source recorded for `model`, busiest first. Null stands
+   * for requests that named none beside others that did. */
+  model_routes: ModelRoute[];
   user_state: SessionUserState | null;
   is_user_archived: boolean;
   is_archived: boolean;
@@ -101,6 +113,8 @@ interface SessionSummaryRow
     | "reasoning_effort_levels"
     | "subagents"
     | "cost_source"
+    | "model_provider"
+    | "model_routes"
     | "usage_available"
   > {
   is_archived: number;
@@ -109,6 +123,7 @@ interface SessionSummaryRow
   usage_available: number;
   reasoning_effort_levels_json: string | null;
   cost_usage_json: string;
+  providers_json: string | null;
 }
 
 function sessionSummarySelect(subagentVisibility: string): string {
@@ -123,10 +138,11 @@ function sessionSummarySelect(subagentVisibility: string): string {
          (SELECT json_object(
                    'reported', json_group_array(u.model)
                                  FILTER (WHERE u.reported_cost_usd IS NOT NULL),
-                   'other', COUNT(*) FILTER (WHERE u.reported_cost_usd IS NULL))
+                   'other', COUNT(*) FILTER (WHERE u.reported_cost_usd IS NULL),
+                   'models', json_group_array(u.model))
             FROM session_model_usage u
            WHERE u.session_id = s.id) AS cost_usage_json,
-         json_extract(s.raw_meta, '$.model_provider') AS model_provider,
+         ${sessionProvidersSql("s")} AS providers_json,
          ${directSessionUserStateExpression("s")} AS user_state,
          ${sessionIsUserArchivedExpression("s")} AS is_user_archived,
          s.is_archived, s.is_subagent, s.parent_session_id, s.spawn_tool_use_id,
@@ -157,6 +173,17 @@ function sessionSummarySelect(subagentVisibility: string): string {
   ) sa ON sa.parent_session_id = s.id`;
 }
 
+function recordedModelsMatching(db: Database, wanted: string): string[] {
+  if (wanted.trim() === "") {
+    return [""];
+  }
+  const id = canonicalModelId(wanted);
+  const rows = db
+    .query("SELECT DISTINCT model FROM session WHERE model IS NOT NULL AND model <> ''")
+    .all() as { model: string }[];
+  return rows.map((row) => row.model).filter((model) => canonicalModelId(model) === id);
+}
+
 export function listSessions(db: Database, filter: ListFilter = {}): SessionSummary[] {
   const limit = normalizeLimit(filter.limit, 50);
   const offset = normalizeOffset(filter.offset);
@@ -168,8 +195,9 @@ export function listSessions(db: Database, filter: ListFilter = {}): SessionSumm
     params.push(filter.tool);
   }
   if (filter.model != null) {
-    clauses.push("COALESCE(s.model, '') = ?");
-    params.push(filter.model);
+    const recorded = recordedModelsMatching(db, filter.model);
+    clauses.push(`COALESCE(s.model, '') IN (${recorded.map(() => "?").join(", ")})`);
+    params.push(...recorded);
   }
   if (filter.project != null) {
     clauses.push("COALESCE(p.path, '') = ?");
@@ -612,6 +640,8 @@ export interface MessageView {
   role: string;
   timestamp: string | null;
   model: string | null;
+  /** The provider the source recorded for this message, when it says. */
+  model_provider: string | null;
   context_tokens: number | null;
   output_tokens: number | null;
   is_sidechain: boolean;
@@ -674,6 +704,7 @@ interface MessageBlockRow {
   role: string | null;
   timestamp: string | null;
   model: string | null;
+  providers_json: string | null;
   input_tokens: number | null;
   output_tokens: number | null;
   cache_read_tokens: number | null;
@@ -786,6 +817,7 @@ export function getSession(
     return null;
   }
 
+  const providerOf = messageProviders(summaryRow);
   const messages: MessageView[] = [];
   const messageLimit =
     options.messageLimit != null && options.messageLimit > 0 ? options.messageLimit : null;
@@ -797,6 +829,7 @@ export function getSession(
             `SELECT m.id AS message_id, m.seq, m.role, m.timestamp, m.model,
                     m.input_tokens, m.output_tokens, m.cache_read_tokens, m.cache_creation_tokens,
                     ${MESSAGE_RAW_META_SQL} AS raw_meta,
+                    ${MESSAGE_PROVIDERS_SQL} AS providers_json,
                     b.ordinal AS block_ordinal, b.type AS block_type, b.text,
                     ${RESOLVED_BLOCK_TOOL_NAME_SQL} AS tool_name,
                     b.tool_use_id, b.tool_input, b.tool_result, b.tool_result_bytes
@@ -818,6 +851,7 @@ export function getSession(
              SELECT m.id AS message_id, m.seq, m.role, m.timestamp, m.model,
                     m.input_tokens, m.output_tokens, m.cache_read_tokens, m.cache_creation_tokens,
                     ${MESSAGE_RAW_META_SQL} AS raw_meta,
+                    ${MESSAGE_PROVIDERS_SQL} AS providers_json,
                     b.ordinal AS block_ordinal, b.type AS block_type, b.text,
                     ${RESOLVED_BLOCK_TOOL_NAME_SQL} AS tool_name,
                     b.tool_use_id, b.tool_input, b.tool_result, b.tool_result_bytes
@@ -838,6 +872,7 @@ export function getSession(
         role: row.role ?? "unknown",
         timestamp: row.timestamp,
         model: row.model,
+        model_provider: providerOf(row.model, row.providers_json),
         context_tokens: contextTokensFromUsage(row),
         output_tokens: row.output_tokens,
         is_sidechain: rawMeta.isSidechain,
@@ -1093,11 +1128,18 @@ export function listProjects(db: Database): ProjectSummary[] {
 }
 
 function mapSessionSummary(row: SessionSummaryRow): SessionSummary {
-  const { reasoning_effort_levels_json: levelsJson, cost_usage_json: costUsage, ...summary } = row;
-  const usage = JSON.parse(costUsage) as { reported: string[]; other: number };
+  const {
+    reasoning_effort_levels_json: levelsJson,
+    cost_usage_json: costUsage,
+    providers_json: _providers,
+    ...summary
+  } = row;
+  const usage = JSON.parse(costUsage) as { reported: string[]; other: number; models: string[] };
   return {
     ...summary,
     cost_source: costSourceFor(usage.reported, usage.other),
+    model_provider: sessionProvider(row),
+    model_routes: sessionModelRoutes(row, usage.models),
     reasoning_effort_levels: parseReasoningEffortLevels(levelsJson),
     usage_available: row.usage_available !== 0,
     is_user_archived: row.is_user_archived !== 0,

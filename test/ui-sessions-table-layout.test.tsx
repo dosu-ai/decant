@@ -61,6 +61,7 @@ const session: SessionSummary = {
   estimated_cost_usd: 1124.88,
   cost_source: "decant",
   model_provider: null,
+  model_routes: [],
   user_state: null,
   is_user_archived: false,
   is_subagent: false,
@@ -86,6 +87,19 @@ describe("sessions table layout", () => {
     for (const query of ["GPT-6.3 Astra", "openai/gpt-6.3-astra", "6.3 Astra"]) {
       expect(filterSessions([session, astra], query)).toEqual([astra]);
     }
+  });
+
+  test("any recorded ID of a model finds every session that used it", () => {
+    const hosted = [
+      "gpt-5.6-sol",
+      "openai/gpt-5.6-sol",
+      "openrouter/openai/gpt-5.6-sol",
+      "gpt-5.6-sol:nitro",
+    ].map((model, index) => ({ ...session, id: 100 + index, model }));
+    const local = { ...session, id: 200, model: "gpt-5.6-sol:q4_K_M" };
+    const all = [session, ...hosted, local];
+    expect(filterSessions(all, "openrouter/openai/gpt-5.6-sol")).toEqual(hosted);
+    expect(filterSessions(all, "gpt-5.6-sol:q4_K_M")).toEqual([local]);
   });
 
   test("the session filter accepts the tool label and source ID", () => {

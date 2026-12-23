@@ -13,6 +13,7 @@ import {
   summarizeReasoningEfforts,
   type TokenUsage,
 } from "../model.ts";
+import { modelRoutesMeta, noteRouteUsage, type RouteUsage } from "../model-provider.ts";
 import { preview } from "../tools.ts";
 import {
   isoFromMillis,
@@ -117,6 +118,7 @@ export function parseOpenCodeLegacySession(
   let totals = emptyUsage();
   let sawUsage = false;
   let lastModel: OpenCodeModelRef | null = null;
+  const routes: RouteUsage[] = [];
   let lastUserAgent: string | null = null;
   let firstUserText: string | null = null;
 
@@ -211,6 +213,15 @@ export function parseOpenCodeLegacySession(
     }
   };
 
+  const noteRoute = ({ info }: Decoded, usage: TokenUsage | null, answered = false): void =>
+    noteRouteUsage(routes, {
+      model: asString(info.modelID),
+      provider: asString(info.providerID),
+      usage,
+      answered,
+      reportedCostUsd: info.cost,
+    });
+
   const emitCompaction = (request: Decoded | null, summary: Decoded | null): void => {
     const anchor = request ?? summary;
     if (anchor == null) {
@@ -219,6 +230,9 @@ export function parseOpenCodeLegacySession(
     const usage =
       summary == null ? null : legacyAssistantUsage(summary.info, partData(summary), row.version);
     addToTotals(usage);
+    if (summary != null && usage != null) {
+      noteRoute(summary, usage);
+    }
     const text = (summary?.parts ?? [])
       .filter((part) => part.data.type === "text")
       .map((part) => asString(part.data.text) ?? "")
@@ -311,6 +325,7 @@ export function parseOpenCodeLegacySession(
         raw.reasoning_tokens = usage.reasoning;
       }
       const { blocks, results } = assistantContent(entry, servers);
+      noteRoute(entry, usage, blocks.length > 0);
       const generated = isoFromMillis(messageGenerationEnd(entry)) ?? entry.timestamp;
       emit(
         "assistant",
@@ -362,6 +377,7 @@ export function parseOpenCodeLegacySession(
     agent: row.agent,
     model: sessionModelJson ?? null,
     model_provider: providerId,
+    ...modelRoutesMeta(routes, modelId),
     model_variant: model?.variant ?? null,
     cost: row.cost,
     tokens: {

@@ -136,6 +136,7 @@ describe("parseOpenCodeSession", () => {
     });
     expect(session.rawMeta).toMatchObject({
       model_provider: "opencode-go",
+      model_routes: [{ model: "glm-5.3-flash", provider: "opencode-go", tier: "standard" }],
       model_variant: "max",
       model_context_window: 1_000_000,
       cost: 0.0000794,

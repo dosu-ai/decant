@@ -10,7 +10,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { getJson } from "./api.ts";
-import { formatModelId } from "./badges.tsx";
+import { displayModelLabel } from "./badges.tsx";
 import {
   buildCommandPaletteGroups,
   type CommandPaletteItem,
@@ -478,7 +478,7 @@ export function commandPaletteTextMatches(query: string, text: string): boolean 
 }
 
 export function paletteSessionDetail(row: SessionSearchIndexRow): string {
-  return [row.project, row.tool, row.model && formatModelId(row.model)]
+  return [row.project, row.tool, displayModelLabel(row.model)]
     .filter((value) => value != null && value !== "")
     .join(" · ");
 }
@@ -493,7 +493,7 @@ export function PaletteSessionMeta({
   const values = [
     { field: "project" as const, value: row.project },
     { field: "tool" as const, value: row.tool },
-    { field: "model" as const, value: row.model && formatModelId(row.model) },
+    { field: "model" as const, value: displayModelLabel(row.model) },
   ].filter(
     (entry): entry is { field: "project" | "tool" | "model"; value: string } =>
       entry.value != null && entry.value !== "",
@@ -501,7 +501,10 @@ export function PaletteSessionMeta({
   return (
     <span>
       {values.map((entry, index) => (
-        <span key={entry.field}>
+        <span
+          key={entry.field}
+          title={entry.field === "model" ? (row.model ?? undefined) : undefined}
+        >
           {index > 0 ? " · " : null}
           <PaletteHighlightedText ranges={highlights?.[entry.field]} text={entry.value} />
         </span>

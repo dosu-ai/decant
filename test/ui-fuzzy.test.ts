@@ -97,6 +97,24 @@ describe("session fuzzy search", () => {
     ).toEqual([41, 43]);
   });
 
+  test("finds a session by its model's name and by the ID as recorded", () => {
+    const index = createSessionSearchIndex([
+      {
+        id: 7,
+        title: null,
+        project: null,
+        tool: "opencode",
+        model: "openrouter/openai/gpt-5.6-sol",
+        started_at: null,
+      },
+    ]);
+
+    expect(index.search("sol")).toEqual([{ id: 7, highlights: { model: [[8, 11]] } }]);
+    expect(index.search("GPT-5.6 Sol").map((match) => match.id)).toEqual([7]);
+    expect(index.search("openrouter")).toEqual([{ id: 7, highlights: {} }]);
+    expect(index.search("openrouter/openai/gpt-5.6-sol").map((match) => match.id)).toEqual([7]);
+  });
+
   test("handles nullable fields without indexing placeholder markup", () => {
     const index = createSessionSearchIndex([
       {

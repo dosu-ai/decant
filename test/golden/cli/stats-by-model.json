@@ -7,27 +7,89 @@
     "output_tokens": 1225,
     "reasoning_tokens": 280,
     "est_reasoning_tokens": 0,
-    "estimated_cost_usd": 0.10537500000000001
+    "estimated_cost_usd": 0.10537500000000001,
+    "recorded_models": [
+      {
+        "model": "gpt-5.4",
+        "provider": null,
+        "sessions": 0,
+        "input_tokens": 4000,
+        "output_tokens": 70,
+        "estimated_cost_usd": 0.013050000000000003
+      },
+      {
+        "model": "gpt-5.4",
+        "provider": "copilot",
+        "sessions": 2,
+        "input_tokens": 15500,
+        "output_tokens": 160,
+        "estimated_cost_usd": 0.041150000000000006
+      },
+      {
+        "model": "gpt-5.4",
+        "provider": "openai",
+        "sessions": 5,
+        "input_tokens": 14400,
+        "output_tokens": 995,
+        "estimated_cost_usd": 0.051175
+      }
+    ]
   },
   {
     "key": "claude-opus-4-7",
-    "sessions": 5,
-    "usage_sessions": 5,
-    "input_tokens": 10920,
-    "output_tokens": 1870,
-    "reasoning_tokens": 100,
+    "sessions": 6,
+    "usage_sessions": 6,
+    "input_tokens": 11770,
+    "output_tokens": 2032,
+    "reasoning_tokens": 120,
     "est_reasoning_tokens": 494,
-    "estimated_cost_usd": 0.129125
+    "estimated_cost_usd": 0.13927499999999998,
+    "recorded_models": [
+      {
+        "model": "anthropic/claude-opus-4-7",
+        "provider": null,
+        "sessions": 1,
+        "input_tokens": 850,
+        "output_tokens": 162,
+        "estimated_cost_usd": 0.01015
+      },
+      {
+        "model": "claude-opus-4-7",
+        "provider": null,
+        "sessions": 5,
+        "input_tokens": 10920,
+        "output_tokens": 1870,
+        "estimated_cost_usd": 0.129125
+      }
+    ]
   },
   {
-    "key": "claude-sonnet-4.5",
+    "key": "claude-sonnet-4-5",
     "sessions": 2,
     "usage_sessions": 2,
     "input_tokens": 20000,
     "output_tokens": 1055,
     "reasoning_tokens": 30,
     "est_reasoning_tokens": 0,
-    "estimated_cost_usd": 0.092325
+    "estimated_cost_usd": 0.092325,
+    "recorded_models": [
+      {
+        "model": "claude-sonnet-4.5",
+        "provider": null,
+        "sessions": 1,
+        "input_tokens": 8000,
+        "output_tokens": 155,
+        "estimated_cost_usd": 0.042825
+      },
+      {
+        "model": "claude-sonnet-4.5",
+        "provider": "copilot",
+        "sessions": 1,
+        "input_tokens": 12000,
+        "output_tokens": 900,
+        "estimated_cost_usd": 0.0495
+      }
+    ]
   },
   {
     "key": "example-model",
@@ -37,7 +99,17 @@
     "output_tokens": 40,
     "reasoning_tokens": 2,
     "est_reasoning_tokens": 0,
-    "estimated_cost_usd": 0.0042
+    "estimated_cost_usd": 0.0042,
+    "recorded_models": [
+      {
+        "model": "example-model",
+        "provider": null,
+        "sessions": 2,
+        "input_tokens": 418,
+        "output_tokens": 40,
+        "estimated_cost_usd": 0.0042
+      }
+    ]
   },
   {
     "key": "glm-5.3-flash",
@@ -47,37 +119,37 @@
     "output_tokens": 109,
     "reasoning_tokens": 20,
     "est_reasoning_tokens": 0,
-    "estimated_cost_usd": 0.00016880000000000004
+    "estimated_cost_usd": 0.00016880000000000004,
+    "recorded_models": [
+      {
+        "model": "glm-5.3-flash",
+        "provider": "opencode-go",
+        "sessions": 2,
+        "input_tokens": 690,
+        "output_tokens": 109,
+        "estimated_cost_usd": 0.00016880000000000004
+      }
+    ]
   },
   {
-    "key": "anthropic/claude-opus-4-7",
-    "sessions": 1,
-    "usage_sessions": 1,
-    "input_tokens": 850,
-    "output_tokens": 162,
-    "reasoning_tokens": 20,
-    "est_reasoning_tokens": 0,
-    "estimated_cost_usd": 0.01015
-  },
-  {
-    "key": "anthropic/claude-sonnet-5-5",
-    "sessions": 1,
-    "usage_sessions": 1,
-    "input_tokens": 900,
-    "output_tokens": 240,
-    "reasoning_tokens": 60,
-    "est_reasoning_tokens": 0,
-    "estimated_cost_usd": 0.0055
-  },
-  {
-    "key": "claude-haiku-4.5",
+    "key": "claude-haiku-4-5",
     "sessions": 1,
     "usage_sessions": 1,
     "input_tokens": 3000,
     "output_tokens": 49,
     "reasoning_tokens": 0,
     "est_reasoning_tokens": 0,
-    "estimated_cost_usd": 0.003495
+    "estimated_cost_usd": 0.003495,
+    "recorded_models": [
+      {
+        "model": "claude-haiku-4.5",
+        "provider": null,
+        "sessions": 1,
+        "input_tokens": 3000,
+        "output_tokens": 49,
+        "estimated_cost_usd": 0.003495
+      }
+    ]
   },
   {
     "key": "claude-sonnet-5",
@@ -87,7 +159,37 @@
     "output_tokens": 272,
     "reasoning_tokens": 0,
     "est_reasoning_tokens": 0,
-    "estimated_cost_usd": 0.02152
+    "estimated_cost_usd": 0.02152,
+    "recorded_models": [
+      {
+        "model": "claude-sonnet-5",
+        "provider": "anthropic",
+        "sessions": 1,
+        "input_tokens": 2200,
+        "output_tokens": 272,
+        "estimated_cost_usd": 0.02152
+      }
+    ]
+  },
+  {
+    "key": "claude-sonnet-5-5",
+    "sessions": 1,
+    "usage_sessions": 1,
+    "input_tokens": 900,
+    "output_tokens": 240,
+    "reasoning_tokens": 60,
+    "est_reasoning_tokens": 0,
+    "estimated_cost_usd": 0.0055,
+    "recorded_models": [
+      {
+        "model": "anthropic/claude-sonnet-5-5",
+        "provider": "openrouter",
+        "sessions": 1,
+        "input_tokens": 900,
+        "output_tokens": 240,
+        "estimated_cost_usd": 0.0055
+      }
+    ]
   },
   {
     "key": "cursor-test-model",
@@ -97,17 +199,37 @@
     "output_tokens": 0,
     "reasoning_tokens": 0,
     "est_reasoning_tokens": 0,
-    "estimated_cost_usd": 0
+    "estimated_cost_usd": 0,
+    "recorded_models": [
+      {
+        "model": "cursor-test-model",
+        "provider": null,
+        "sessions": 1,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "estimated_cost_usd": 0
+      }
+    ]
   },
   {
-    "key": "meta/muse-wonder",
+    "key": "muse-wonder-1.0",
     "sessions": 1,
     "usage_sessions": 1,
     "input_tokens": 2200,
     "output_tokens": 95,
     "reasoning_tokens": 25,
     "est_reasoning_tokens": 0,
-    "estimated_cost_usd": 0.0108
+    "estimated_cost_usd": 0.0108,
+    "recorded_models": [
+      {
+        "model": "meta/muse-wonder",
+        "provider": "openrouter",
+        "sessions": 1,
+        "input_tokens": 2200,
+        "output_tokens": 95,
+        "estimated_cost_usd": 0.0108
+      }
+    ]
   },
   {
     "key": "gpt-5.4-mini",
@@ -117,6 +239,16 @@
     "output_tokens": 42,
     "reasoning_tokens": 0,
     "est_reasoning_tokens": 0,
-    "estimated_cost_usd": 0.0005939999999999999
+    "estimated_cost_usd": 0.0005939999999999999,
+    "recorded_models": [
+      {
+        "model": "gpt-5.4-mini",
+        "provider": "openrouter",
+        "sessions": 0,
+        "input_tokens": 520,
+        "output_tokens": 42,
+        "estimated_cost_usd": 0.0005939999999999999
+      }
+    ]
   }
 ]

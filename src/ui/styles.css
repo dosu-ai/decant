@@ -3039,6 +3039,157 @@ td .model-label {
   opacity: 0.85;
 }
 
+.model-badge {
+  max-width: 100%;
+  min-width: 0;
+  color: inherit;
+  text-align: left;
+}
+
+.model-badge.has-routes .model-label {
+  text-decoration: underline dotted color-mix(in srgb, currentColor 45%, transparent);
+  text-underline-offset: 3px;
+}
+
+.model-route {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 12px;
+}
+
+.recorded-ids {
+  display: grid;
+  min-width: 0;
+}
+
+.recorded-id {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 4px;
+  color: var(--muted);
+  font-size: var(--text-micro-size);
+  font-weight: var(--font-weight-regular);
+}
+
+.recorded-id code {
+  min-width: 0;
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.recorded-id button {
+  display: grid;
+  width: 24px;
+  height: 24px;
+  flex: 0 0 auto;
+  place-items: center;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  padding: 0;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .recorded-id button {
+    width: 20px;
+    height: 20px;
+  }
+
+  .recorded-id:not(:hover) button:not(:focus-visible) {
+    opacity: 0;
+  }
+}
+
+.recorded-id button:hover {
+  background: var(--bg-components-ghost-ghost-hover);
+  color: var(--fg);
+}
+
+.recorded-id button svg {
+  width: 12px;
+  height: 12px;
+}
+
+.model-routes {
+  width: auto;
+  min-width: 0;
+  border-collapse: collapse;
+}
+
+.model-routes :where(th, td) {
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  padding: 2px 0 2px 16px;
+  text-align: right;
+  text-transform: none;
+  letter-spacing: 0;
+  vertical-align: middle;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.model-routes :where(th, td):first-child {
+  padding-left: 0;
+  text-align: left;
+  white-space: normal;
+}
+
+.model-routes tbody tr:hover {
+  background: transparent;
+}
+
+.model-routes thead th {
+  color: var(--faint);
+}
+
+.model-routes thead th:first-child,
+.model-routes td .recorded-ids {
+  padding-left: 18px;
+}
+
+.route-toggle {
+  display: inline-flex;
+  min-height: 24px;
+  align-items: center;
+  gap: 4px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+  padding: 0 6px 0 0;
+  text-align: left;
+}
+
+.route-toggle + .recorded-ids {
+  padding-left: 18px;
+}
+
+.route-toggle:hover {
+  background: var(--bg-components-ghost-ghost-hover);
+}
+
+.route-toggle svg {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 auto;
+  color: var(--muted);
+}
+
+@media (pointer: coarse) {
+  .route-toggle {
+    min-height: 36px;
+  }
+}
+
 .brand-mark {
   fill: currentColor;
 }
@@ -3151,9 +3302,7 @@ td .model-label {
     box-shadow var(--duration-hover) ease;
 }
 
-.badge.model-astra .model-label,
-.badge.model-sol .model-label,
-.badge.model-luna .model-label {
+.badge:is(.model-astra, .model-sol, .model-luna) > :is(.brand-mark, .model-label) {
   position: relative;
   z-index: 1;
 }
@@ -4261,6 +4410,12 @@ mark {
   padding: 8px 10px;
   pointer-events: auto;
   white-space: normal;
+}
+
+.floating-popover {
+  max-height: calc(100dvh - 24px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .activity-swatch {

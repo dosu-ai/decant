@@ -771,12 +771,7 @@ export function SessionDetailView({
           </div>
           <div className="thread-badges">
             <ToolBadge tool={detail.summary.tool} />
-            <ModelBadge model={detail.summary.model} />
-            {detail.summary.model_provider != null ? (
-              <Badge mono title={`Served through the ${detail.summary.model_provider} provider`}>
-                {detail.summary.model_provider}
-              </Badge>
-            ) : null}
+            <ModelBadge model={detail.summary.model} recorded={detail.summary.model_routes} />
             <DosuProvenanceBadge session={detail.summary} />
             <ReasoningBadge
               effort={detail.summary.reasoning_effort}

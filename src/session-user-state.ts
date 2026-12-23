@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { dirname, sep } from "node:path";
+import { basename, dirname, sep } from "node:path";
 import { releaseBilledRequests } from "./billed-requests.ts";
 import { withImmediateTransaction } from "./db.ts";
 import { requestSearchPurge } from "./search-purge.ts";
@@ -304,6 +304,7 @@ function deletedAtifPathsWithSameContent(
   db: Database,
   { path, size, hash }: AtifFile,
 ): { path: string; contentMatched: boolean }[] {
+  const baseHash = hash.split("|")[0] ?? hash;
   const deleted = db
     .query(
       `SELECT path, hash FROM ingest_source
@@ -311,9 +312,9 @@ function deletedAtifPathsWithSameContent(
           AND size = ?1 AND path != ?2
           AND NOT EXISTS (SELECT 1 FROM ingest_source
                            WHERE path = ?2 AND session_id IS NOT NULL
-                             AND size = ?1 AND hash = ?3)`,
+                             AND size = ?1 AND (hash = ?3 OR hash = ?4))`,
     )
-    .all(size, path, hash) as { path: string; hash: string | null }[];
+    .all(size, path, hash, baseHash) as { path: string; hash: string | null }[];
   const docs = deleted.filter((old) => atifDocumentPath(old.path) === old.path);
   if (docs.length === 0) {
     return [];
@@ -326,7 +327,7 @@ function deletedAtifPathsWithSameContent(
       if (digest != null && oldDigest === digest) {
         matched.push({ path: old.path, contentMatched: true });
       }
-    } else if (old.hash === hash) {
+    } else if (old.hash === baseHash) {
       matched.push({ path: old.path, contentMatched: false });
     }
   }
@@ -396,7 +397,12 @@ function isSameTrajectory(named: AtifIds, file: AtifIds): boolean {
 
 /** An embedded trajectory's path is its file's path, `#`, and a key. */
 export function atifDocumentPath(sourcePath: string): string {
-  return /^(.*?\.json)#/s.exec(sourcePath)?.[1] ?? sourcePath;
+  const base = basename(sourcePath);
+  if (base.toLowerCase().endsWith(".json") && !base.includes("#")) {
+    return sourcePath;
+  }
+  const index = sourcePath.toLowerCase().lastIndexOf(".json#");
+  return index >= 0 ? sourcePath.slice(0, index + 5) : sourcePath;
 }
 
 /** Returns false, and changes nothing, when a session in the archive has the ID. */

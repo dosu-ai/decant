@@ -1103,6 +1103,102 @@ describe("deleting a session", () => {
       expect(columnsHolding(reopened, DELETED.prompt)).toEqual([]);
       closeDb(reopened);
     });
+
+    test("stays away when an ATIF file moves inside a directory containing .json#", () => {
+      const base = freshConfig();
+      const atifDir = join(dirname(base.dbPath), "dir.json#folder");
+      const config: Config = { ...base, atifDir };
+      mkdirSync(atifDir, { recursive: true });
+      const db = openDb(config.dbPath);
+      const from = join(atifDir, "trajectory.json");
+      const to = join(atifDir, "moved.json");
+      writeFileSync(from, JSON.stringify(trajectory(DELETED.prompt, { session_id: "run-hash" })));
+      sync(db, config);
+      setSessionUserState(db, nextSession(db) as number, "deleted");
+      renameSync(from, to);
+      sync(db, config);
+      purgeDeletedSearchText(db);
+      expect(columnsHolding(db, DELETED.prompt)).toEqual([]);
+      closeDb(db);
+    });
+
+    test("stays away when a session-ID ATIF file with a legacy metadata-only hash moves before sync", () => {
+      withAtif(({ db, dir, write, remove, ids, resync }) => {
+        write("trajectory.json", trajectory(DELETED.prompt, { session_id: "run-legacy" }));
+        remove("run-legacy");
+        // Strip the digest suffix to simulate an archive written by an earlier commit.
+        db.exec(
+          "UPDATE ingest_source SET hash = substr(hash, 1, instr(hash, '|') - 1) WHERE instr(hash, '|') > 0",
+        );
+        renameSync(join(dir, "trajectory.json"), join(dir, "moved-legacy.json"));
+        resync();
+        expect({ left: leftovers(db), ids: ids() }).toEqual({ left: {}, ids: [] });
+      });
+    });
+
+    test("migration 44 drops unverified legacy subagentFileRefs with no archived observation message", () => {
+      const base = freshConfig();
+      const atifDir = base.atifDir ?? join(dirname(base.dbPath), "atif");
+      const config: Config = { ...base, atifDir };
+      mkdirSync(atifDir, { recursive: true });
+      const db = openDb(config.dbPath);
+      writeFileSync(
+        join(atifDir, "gone.json"),
+        JSON.stringify({
+          schema_version: "ATIF-v1.8",
+          trajectory_id: "gone",
+          steps: [
+            { step_id: 1, source: "user", message: DELETED.prompt },
+            {
+              step_id: 2,
+              source: "agent",
+              message: "",
+              observation: {
+                results: [
+                  {
+                    subagent_trajectory_ref: [
+                      { trajectory_path: "summary.json", trajectory_id: "old" },
+                    ],
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+      );
+      writeFileSync(
+        join(atifDir, "summary.json"),
+        JSON.stringify(trajectory("kept child", { trajectory_id: "new" })),
+      );
+      sync(db, config);
+      const parentId = sessionId(db, "gone");
+      const childId = sessionId(db, "new");
+      db.query(
+        `UPDATE session
+            SET raw_meta = json_set(raw_meta, '$.subagentFileRefs', json(?1))
+          WHERE id = ?2`,
+      ).run(JSON.stringify([{ path: join(atifDir, "summary.json") }]), parentId);
+      db.query("UPDATE session SET is_subagent = 1, parent_session_id = ?1 WHERE id = ?2").run(
+        parentId,
+        childId,
+      );
+      db.exec("DELETE FROM schema_migrations WHERE version >= 44");
+      rmSync(join(atifDir, "gone.json"));
+      closeDb(db);
+
+      const reopened = openDb(config.dbPath);
+      sync(reopened, config);
+      setSessionUserState(reopened, parentId, "deleted");
+      purgeDeletedSearchText(reopened);
+      const remaining = (
+        reopened
+          .query("SELECT source_session_id FROM session ORDER BY source_session_id")
+          .all() as { source_session_id: string }[]
+      ).map((row) => row.source_session_id);
+      expect(remaining).toEqual(["new"]);
+      expect(columnsHolding(reopened, DELETED.prompt)).toEqual([]);
+      closeDb(reopened);
+    });
   });
 
   test("takes a grandchild that was read before its parent", () => {

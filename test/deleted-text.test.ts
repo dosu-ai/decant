@@ -1277,6 +1277,110 @@ describe("deleting a session", () => {
         expect(columnsHolding(reopened, DELETED.prompt)).toEqual([]);
         closeDb(reopened);
       }
+
+      // 3. v36 archive with deleted embedded child and two untyped refs where second matches by call ID
+      {
+        const base = freshConfig();
+        const atifDir = base.atifDir ?? join(dirname(base.dbPath), "atif");
+        const config: Config = { ...base, atifDir };
+        mkdirSync(atifDir, { recursive: true });
+        const db = openDb(config.dbPath);
+        writeFileSync(
+          join(atifDir, "gone.json"),
+          JSON.stringify({
+            schema_version: "ATIF-v1.8",
+            trajectory_id: "gone",
+            steps: [
+              { step_id: 1, source: "user", message: DELETED.prompt },
+              {
+                step_id: 2,
+                source: "agent",
+                message: "",
+                observation: {
+                  results: [
+                    {
+                      subagent_trajectory_ref: [
+                        { trajectory_path: "summary.json", trajectory_id: "first" },
+                      ],
+                    },
+                  ],
+                },
+              },
+              {
+                step_id: 3,
+                source: "agent",
+                message: "call second",
+                tool_calls: [{ tool_call_id: "c2", function_name: "run", arguments: {} }],
+                observation: {
+                  results: [
+                    {
+                      source_call_id: "c2",
+                      content: "done",
+                      subagent_trajectory_ref: [
+                        { trajectory_path: "summary.json", trajectory_id: "second" },
+                      ],
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+        );
+        writeFileSync(
+          join(atifDir, "summary.json"),
+          JSON.stringify(trajectory(DELETED.childPrompt, { trajectory_id: "second" })),
+        );
+        sync(db, config);
+        const parentId = sessionId(db, "gone");
+        const childId = sessionId(db, "second");
+        db.query(
+          `UPDATE session
+              SET raw_meta = json_set(raw_meta, '$.subagentFileRefs', json(?1))
+            WHERE id = ?2`,
+        ).run(
+          JSON.stringify([
+            { path: join(atifDir, "summary.json"), spawnToolUseId: null },
+            { path: join(atifDir, "summary.json"), spawnToolUseId: "c2" },
+          ]),
+          parentId,
+        );
+        db.query("UPDATE session SET is_subagent = 1, parent_session_id = ?1 WHERE id = ?2").run(
+          parentId,
+          childId,
+        );
+        db.exec("DELETE FROM schema_migrations WHERE version >= 42");
+        rmSync(join(atifDir, "gone.json"));
+        closeDb(db);
+
+        const reopened = openDb(config.dbPath);
+        setSessionUserState(reopened, parentId, "deleted");
+        purgeDeletedSearchText(reopened);
+        expect(reopened.query("SELECT id FROM session").all()).toEqual([]);
+        expect(columnsHolding(reopened, DELETED.childPrompt)).toEqual([]);
+        closeDb(reopened);
+      }
+
+      // 4. Legacy metadata-only hash on file.json#1.json moved before upgraded sync
+      {
+        const base = freshConfig();
+        const atifDir = base.atifDir ?? join(dirname(base.dbPath), "atif");
+        const config: Config = { ...base, atifDir };
+        mkdirSync(atifDir, { recursive: true });
+        const db = openDb(config.dbPath);
+        const from = join(atifDir, "file.json#1.json");
+        const to = join(atifDir, "moved.json");
+        writeFileSync(from, JSON.stringify(trajectory(DELETED.prompt, { session_id: "run-hash" })));
+        sync(db, config);
+        setSessionUserState(db, nextSession(db) as number, "deleted");
+        db.exec(
+          "UPDATE ingest_source SET hash = substr(hash, 1, instr(hash, '|') - 1) WHERE instr(hash, '|') > 0",
+        );
+        renameSync(from, to);
+        sync(db, config);
+        purgeDeletedSearchText(db);
+        expect(columnsHolding(db, DELETED.prompt)).toEqual([]);
+        closeDb(db);
+      }
     });
 
     test("stays away when a session-ID ATIF file with a legacy metadata-only hash moves before sync", () => {

@@ -705,22 +705,25 @@ time and about 7 seconds for each later delete. If it is interrupted, the next
 sync, server start, or `db vacuum` continues it.
 
 These stay, so that a later sync can recognize and skip the session: its source
-log path, its session ID, the IDs of the tool calls that started its subagents,
-the paths of the ATIF files it names as its subagents', and the time you deleted
-it.
+log path, its session ID, the SHA-256 digest of its file when needed to follow
+a move, the IDs of the tool calls that started its subagents, the paths of the
+ATIF files it names as its subagents', and the time you deleted it.
 
-A deleted session's log stays deleted when it grows, is emptied, or is rewritten
-and gives another session ID, for example because it lost the header that named
-it. A Claude Code log that was copied or renamed to a new file name counts as a
-new session and is imported.
+A deleted session's log stays deleted when it grows, is emptied, is moved or
+renamed, or is rewritten in place and gives another session ID, for example
+because it lost the header that named it. A Claude Code log copied to a new
+file while the original still exists counts as a new session and is imported.
+A deleted log that is both moved to a new path and edited so it loses its
+session ID between two syncs can also be imported as new.
 
 ATIF files are different, because a new run can write to the same file. Decant
-recognizes a deleted trajectory by its IDs. It stays deleted when:
+recognizes a deleted trajectory by its IDs or content digest. It stays deleted
+when:
 
 - the file keeps its `trajectory_id`, or keeps its `session_id` at the same path
 - the file loses both IDs at the same path
-- the file is moved or renamed, keeps its modification time, and no other file
-  takes its old path before the next sync
+- the unchanged file is moved or renamed, and no other file takes its old path
+  before the next sync
 
 A subagent stored in its own file stays deleted with the session that started
 it, even if the file arrives later. This needs both files to be in the same

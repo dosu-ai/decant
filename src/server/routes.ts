@@ -31,6 +31,7 @@ import {
   compileRoutePath,
   type RouteMatcher,
 } from "../route-paths.ts";
+import { purgeDeletedSearchText } from "../search-purge.ts";
 import { DEFAULT_SERVE_PORT } from "../serve-defaults.ts";
 import {
   installService,
@@ -72,6 +73,7 @@ import { integerParam, isNonNegativeInteger, isValidSessionId, usageLimit } from
 import { isLoopbackPeer } from "./peers.ts";
 import { readOutputResponse, runRead } from "./read.ts";
 import type { ReadOpArgs, ReadOpName } from "./read-ops.ts";
+import { warnSearchPurgeFailed } from "./search-purge.ts";
 import { eventStream, publishServerEvent } from "./sse.ts";
 import { syncNow, syncStatus, syncStatusBody } from "./sync.ts";
 
@@ -530,6 +532,15 @@ function sessionStateRoute({ config, context, params }: RouteContext, rawBody: u
     context.economics?.invalidate();
     publishServerEvent({ type: "archive_updated", reason: "session_state" });
     if (state === "deleted") {
+      if (context.purgeDeletedText == null) {
+        try {
+          purgeDeletedSearchText(db);
+        } catch (error) {
+          warnSearchPurgeFailed(context.logger, error);
+        }
+      } else {
+        context.purgeDeletedText();
+      }
       return json({ ok: true, id, state });
     }
     const summary = getSessionSummary(db, id);

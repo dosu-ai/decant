@@ -1,6 +1,8 @@
 import { statSync } from "node:fs";
 import { compactBlockToolResultStorage, compactMessageStorage } from "../../message-storage.ts";
-import type { Archive, CliContext } from "../context.ts";
+import { purgeDeletedSearchText } from "../../search-purge.ts";
+import { clearTextOfForgottenSessions } from "../../session-user-state.ts";
+import type { Archive, CliContext, Io } from "../context.ts";
 
 interface DbInfo {
   path: string;
@@ -109,7 +111,7 @@ export function registerDbCommands(ctx: CliContext): void {
               lastProgress = Date.now();
             });
             io.writeErr("vacuuming archive to reclaim free pages\n");
-            archive.db.exec("VACUUM;");
+            vacuum(archive, io);
             const result = {
               ...messages,
               tool_results_scanned: toolResults.scanned,
@@ -132,11 +134,24 @@ export function registerDbCommands(ctx: CliContext): void {
     .action(() =>
       ctx.run(() =>
         ctx.withArchive((archive) => {
-          archive.db.exec("VACUUM;");
+          vacuum(archive, io);
           io.writeErr(`vacuumed ${archive.config.dbPath}\n`);
         }),
       ),
     );
+}
+
+function vacuum(archive: Archive, io: Io): void {
+  clearTextOfForgottenSessions(archive.db);
+  purgeDeletedSearchText(archive.db);
+  archive.db.exec("VACUUM;");
+  const { busy } = archive.db.query("PRAGMA wal_checkpoint(TRUNCATE)").get() as { busy: number };
+  if (busy !== 0) {
+    io.writeErr(
+      `warning: another process is using the archive, so ${archive.config.dbPath}-wal may still ` +
+        "hold deleted text. Close that process and run `decant db vacuum` again.\n",
+    );
+  }
 }
 
 function dbInfo(archive: Archive, options: { includeFullScanTotals?: boolean } = {}): DbInfo {

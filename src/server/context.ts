@@ -25,6 +25,7 @@ export interface RequestContext {
   boundPort?: number;
   service?: ServiceOptions;
   requestShutdown?: () => void;
+  purgeDeletedText?: () => void;
 }
 
 const metadataHydrated = new WeakSet<Db>();

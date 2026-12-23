@@ -1,7 +1,8 @@
 import type { Command } from "commander";
 import { listSessions } from "../../query.ts";
+import { purgeDeletedSearchText } from "../../search-purge.ts";
 import { setSessionUserState } from "../../session-user-state.ts";
-import type { CliContext } from "../context.ts";
+import type { Archive, CliContext, Io } from "../context.ts";
 import {
   fieldsParser,
   outputRows,
@@ -159,6 +160,7 @@ export function registerSessionCommands(ctx: CliContext): void {
             if (!deleted) {
               return reportMiss();
             }
+            finishDelete(archive, io);
             if (json) {
               ctx.writeJson({ deleted: true, session_id: id, descendants });
             } else if (!ctx.globals().quiet) {
@@ -179,4 +181,16 @@ export function registerSessionCommands(ctx: CliContext): void {
   addRm(session.command("rm"));
   addLs(program.command("ls"));
   addShow(program.command("show"));
+}
+
+function finishDelete(archive: Archive, io: Io): void {
+  try {
+    purgeDeletedSearchText(archive.db);
+  } catch (error) {
+    io.writeErr(
+      "warning: the session is deleted, but its words are still in the search index " +
+        `(${error instanceof Error ? error.message : String(error)}). ` +
+        "Run `decant db vacuum` to remove them.\n",
+    );
+  }
 }

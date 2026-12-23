@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import type { Config } from "./config.ts";
 import { closeDb, openDb } from "./db.ts";
 import { type SyncOptions, type SyncProgress, sync } from "./ingest.ts";
+import { purgeDeletedSearchText } from "./search-purge.ts";
 import { committedEconomicsWrites } from "./sync-state.ts";
 
 export interface SyncWorkerSyncOptions {
@@ -19,6 +20,7 @@ type SyncWorkerRequest =
       options?: SyncWorkerSyncOptions;
     }
   | { type: "close" }
+  | { type: "purge"; config: Config; cancelBuffer: SharedArrayBuffer }
   | {
       type?: undefined;
       config: Config;
@@ -38,6 +40,7 @@ type SyncWorkerMessage =
       ownEconomicsWrites: number;
       recommendationsRefreshed: boolean;
     }
+  | { type: "purged" }
   | { type: "complete"; id?: number; ok: false; error: string };
 
 let persistentDb: Database | null = null;
@@ -166,7 +169,12 @@ self.addEventListener("message", function onMessage(event) {
   let result: SyncWorkerMessage;
   try {
     db = openDb(request.config.dbPath);
-    result = runSyncOnDb(db, request.config, request.cancelBuffer, request.options);
+    if (request.type === "purge") {
+      purgeDeletedSearchText(db, makeCancel(request.cancelBuffer));
+      result = { type: "purged" };
+    } else {
+      result = runSyncOnDb(db, request.config, request.cancelBuffer, request.options);
+    }
   } catch (error) {
     result = {
       type: "complete",

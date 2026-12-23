@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
-import { existsSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, sep } from "node:path";
 import { releaseBilledRequests } from "./billed-requests.ts";
 import { withImmediateTransaction } from "./db.ts";
@@ -67,6 +68,47 @@ export interface SessionUserStateMutationOptions {
 
 const CLAUDE_SPAWN_TOMBSTONE_TOOL = "__decant_internal_claude_spawn__";
 const ATIF_FILE_TOMBSTONE_TOOL = "__decant_internal_atif_file__";
+const DELETED_SHA256_TAG = "sha256:";
+
+export function hashDeletedFile(path: string): string | null {
+  try {
+    const content = readFileSync(path);
+    if (content.byteLength === 0) {
+      return null;
+    }
+    return createHash("sha256").update(content).digest("hex");
+  } catch {
+    return null;
+  }
+}
+
+export function deletedSha256(hash: string | null | undefined): string | null {
+  if (hash == null) {
+    return null;
+  }
+  const index = hash.indexOf(DELETED_SHA256_TAG);
+  if (index < 0) {
+    return null;
+  }
+  const hex = hash.slice(index + DELETED_SHA256_TAG.length, index + DELETED_SHA256_TAG.length + 64);
+  return /^[0-9a-f]{64}$/.test(hex) ? hex : null;
+}
+
+export function withDeletedSha256(
+  baseHash: string | null | undefined,
+  digest: string | null,
+): string | null {
+  if (digest == null) {
+    return baseHash ?? null;
+  }
+  if (baseHash == null || baseHash === "") {
+    return `${DELETED_SHA256_TAG}${digest}`;
+  }
+  if (deletedSha256(baseHash) === digest) {
+    return baseHash;
+  }
+  return `${baseHash}|${DELETED_SHA256_TAG}${digest}`;
+}
 
 function stateLineageIds(states: string): string {
   return `WITH RECURSIVE state_lineage(id) AS (
@@ -159,21 +201,36 @@ function movedDeletedSourcePath(
   file: { path: string; size?: number; mtime?: number | null },
   identity: { tool: string; source_session_id: string },
 ): string | null {
-  if (identity.tool === "atif" || file.size == null || file.size <= 0 || file.mtime == null) {
+  if (identity.tool === "atif" || file.size == null || file.size <= 0) {
     return null;
   }
   const rows = db
     .query(
-      `SELECT path FROM ingest_source
+      `SELECT path, hash FROM ingest_source
         WHERE tool = ?1 AND session_id IS NULL AND status = 'skipped_deleted'
-          AND size = ?2 AND mtime = ?3 AND path != ?4
-          AND NOT EXISTS (SELECT 1 FROM session WHERE tool = ?1 AND source_session_id = ?5)`,
+          AND size = ?2 AND path != ?3 AND hash IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM session WHERE tool = ?1 AND source_session_id = ?4)`,
     )
-    .all(identity.tool, file.size, file.mtime, file.path, identity.source_session_id) as {
+    .all(identity.tool, file.size, file.path, identity.source_session_id) as {
     path: string;
+    hash: string | null;
   }[];
-  const vanished = rows.map((row) => row.path).filter((path) => !existsSync(path));
-  return vanished.length === 1 ? (vanished[0] ?? null) : null;
+  const vanished = rows.filter((row) => deletedSha256(row.hash) != null && !existsSync(row.path));
+  if (vanished.length === 0) {
+    return null;
+  }
+  const digest = hashDeletedFile(file.path);
+  if (digest == null) {
+    return null;
+  }
+  const matched = vanished.filter((row) => deletedSha256(row.hash) === digest);
+  if (matched.length === 0) {
+    return null;
+  }
+  for (const old of matched) {
+    db.query("DELETE FROM ingest_source WHERE path = ?1").run(old.path);
+  }
+  return matched[0]?.path ?? null;
 }
 
 /**
@@ -219,27 +276,24 @@ export function isDeletedAtifFile(db: Database, file: AtifFile): boolean {
     isDeletedRunOf(file.path) ||
     (!file.hasOwnId && isDeletedAtifPath(db, file.path)) ||
     deletedAtifPathsWithSameContent(db, file).some((other) =>
-      file.hasOwnId
-        ? isDeletedRunOf(other)
-        : !existsSync(other) && !deletedAtifPathHadOwnId(db, other),
+      file.hasOwnId ? isDeletedRunOf(other.path) : !existsSync(other.path) && other.contentMatched,
     ) ||
     (deletedAtifSubagents(db, file.path).some((deleted) => isSameTrajectory(deleted, ids)) &&
       !isNamedAsAtifSubagent(db, file.path, ids))
   );
 }
 
-function deletedAtifPathHadOwnId(db: Database, path: string): boolean {
+function hasDeletedAtifRun(db: Database, path: string): boolean {
   const runPrefix = `${JSON.stringify(["run", path]).slice(0, -1)},`;
   return (
     db
       .query(
         `SELECT 1 FROM session_user_state
           WHERE tool = ?1 AND state = 'deleted'
-            AND (source_session_id = ?2
-              OR (source_session_id >= ?3 AND source_session_id < ?3 || char(0x10ffff)))
+            AND source_session_id >= ?2 AND source_session_id < ?2 || char(0x10ffff)
           LIMIT 1`,
       )
-      .get(ATIF_FILE_TOMBSTONE_TOOL, atifOwnIdKey(path), runPrefix) != null
+      .get(ATIF_FILE_TOMBSTONE_TOOL, runPrefix) != null
   );
 }
 
@@ -254,19 +308,38 @@ function isDeletedAtifPath(db: Database, path: string): boolean {
   );
 }
 
-/** The other paths where a deleted file had this one's size and modification time. */
-function deletedAtifPathsWithSameContent(db: Database, { path, size, hash }: AtifFile): string[] {
+/** The other paths where a deleted file had this one's content. */
+function deletedAtifPathsWithSameContent(
+  db: Database,
+  { path, size, hash }: AtifFile,
+): { path: string; contentMatched: boolean }[] {
   const deleted = db
     .query(
-      `SELECT path FROM ingest_source
+      `SELECT path, hash FROM ingest_source
         WHERE session_id IS NULL AND tool = 'atif' AND status = 'skipped_deleted'
-          AND size = ?1 AND hash = ?2 AND path != ?3
+          AND size = ?1 AND path != ?2
           AND NOT EXISTS (SELECT 1 FROM ingest_source
-                           WHERE path = ?3 AND session_id IS NOT NULL
-                             AND size = ?1 AND hash = ?2)`,
+                           WHERE path = ?2 AND session_id IS NOT NULL
+                             AND size = ?1 AND hash = ?3)`,
     )
-    .all(size, hash, path) as { path: string }[];
-  return deleted.map((old) => old.path).filter((old) => atifDocumentPath(old) === old);
+    .all(size, path, hash) as { path: string; hash: string | null }[];
+  const docs = deleted.filter((old) => atifDocumentPath(old.path) === old.path);
+  if (docs.length === 0) {
+    return [];
+  }
+  const digest = size > 0 ? hashDeletedFile(path) : null;
+  const matched: { path: string; contentMatched: boolean }[] = [];
+  for (const old of docs) {
+    const oldDigest = deletedSha256(old.hash);
+    if (oldDigest != null) {
+      if (digest != null && oldDigest === digest) {
+        matched.push({ path: old.path, contentMatched: true });
+      }
+    } else if (old.hash === hash) {
+      matched.push({ path: old.path, contentMatched: !hasDeletedAtifRun(db, old.path) });
+    }
+  }
+  return matched;
 }
 
 /** A reference that gives no IDs names whichever file is at its path. */
@@ -290,19 +363,9 @@ function isNamedAsAtifSubagent(db: Database, path: string, ids: AtifIds): boolea
 }
 
 export function tombstoneAtifRun(db: Database, path: string, rawMeta: unknown): void {
-  if (atifDocumentPath(path) !== path) {
-    return;
-  }
-  const { trajectoryId, sessionId } = atifIds(rawMeta);
-  const keys: string[] = [];
-  if (sessionId != null) {
-    keys.push(atifRunKey(path, sessionId));
-  }
-  if (trajectoryId != null || sessionId != null) {
-    keys.push(atifOwnIdKey(path));
-  }
-  if (keys.length > 0) {
-    tombstoneAtifKeys(db, keys);
+  const { sessionId } = atifIds(rawMeta);
+  if (sessionId != null && atifDocumentPath(path) === path) {
+    tombstoneAtifKeys(db, [atifRunKey(path, sessionId)]);
   }
 }
 
@@ -619,10 +682,6 @@ function atifRunKey(path: string, runId: string): string {
   return JSON.stringify(["run", path, runId]);
 }
 
-function atifOwnIdKey(path: string): string {
-  return JSON.stringify(["own_id", path]);
-}
-
 function clearUnownedSources(db: Database, paths: readonly string[]): void {
   const unowned = "SELECT path FROM ingest_source WHERE session_id IS NULL";
   db.query(`DELETE FROM ingest_checkpoint WHERE path IN (${unowned})`).run();
@@ -633,13 +692,29 @@ function clearUnownedSources(db: Database, paths: readonly string[]): void {
      WHERE source_path IN (${deletedPaths})
        AND source_path NOT IN (SELECT path FROM ingest_source)`,
   ).run(JSON.stringify(paths));
-  db.query(
+  const targetRows = db
+    .query(
+      `SELECT path, size, hash FROM ingest_source
+        WHERE session_id IS NULL AND path IN (${deletedPaths})`,
+    )
+    .all(JSON.stringify(paths)) as { path: string; size: number; hash: string | null }[];
+  const update = db.prepare(
     `UPDATE ingest_source
      SET status = 'skipped_deleted',
          error = NULL,
+         hash = ?2,
          last_ingested_at = datetime('now')
-     WHERE session_id IS NULL AND path IN (${deletedPaths})`,
-  ).run(JSON.stringify(paths));
+     WHERE path = ?1`,
+  );
+  try {
+    for (const row of targetRows) {
+      const digest =
+        row.size > 0 && atifDocumentPath(row.path) === row.path ? hashDeletedFile(row.path) : null;
+      update.run(row.path, withDeletedSha256(row.hash, digest));
+    }
+  } finally {
+    update.finalize();
+  }
 }
 
 function deleteEmptyProjects(db: Database): void {

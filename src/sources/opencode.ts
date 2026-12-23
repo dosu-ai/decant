@@ -14,6 +14,7 @@ import {
   summarizeReasoningEfforts,
   type TokenUsage,
 } from "../model.ts";
+import { modelRoutesMeta, noteRouteUsage, type RouteUsage } from "../model-provider.ts";
 import { compareCodePoints } from "../order.ts";
 import { preview } from "../tools.ts";
 import type { OpenCodeLegacyMessageRow, OpenCodeLegacyPartRow } from "./opencode-legacy.ts";
@@ -133,6 +134,7 @@ export function parseOpenCodeSession(
   let totals = emptyUsage();
   let sawUsage = false;
   let lastModel: OpenCodeModelRef | null = null;
+  const routes: RouteUsage[] = [];
   let firstUserText: string | null = null;
   let forkRowsSkipped = 0;
   let seq = 0;
@@ -208,6 +210,13 @@ export function parseOpenCodeSession(
         raw.reasoning_tokens = usage.reasoning;
       }
       const { blocks, results } = assistantContent(data.content, servers);
+      noteRouteUsage(routes, {
+        model: model.id,
+        provider: model.providerID,
+        usage,
+        answered: blocks.length > 0,
+        reportedCostUsd: data.cost,
+      });
       const generated = isoFromMillis(stepGenerationEnd(data)) ?? timestamp;
       emit(
         "assistant",
@@ -227,6 +236,10 @@ export function parseOpenCodeSession(
     } else if (typ === "compaction") {
       const model = modelRef(data.model);
       const answer = migrated?.compactions.get(message.id);
+      const servedBy = model.id == null && answer != null ? answer : null;
+      if (servedBy?.providerId != null) {
+        raw.providerID = servedBy.providerId;
+      }
       if (answer != null) {
         migratedRows += 1;
         if (data.cost == null && answer.cost != null) {
@@ -237,6 +250,12 @@ export function parseOpenCodeSession(
       if (usage != null) {
         totals = addTokenUsage(totals, usage);
         sawUsage = true;
+        noteRouteUsage(routes, {
+          model: servedBy?.modelId ?? model.id,
+          provider: servedBy?.providerId ?? model.providerID,
+          usage,
+          reportedCostUsd: raw.cost,
+        });
       }
       const status = asString(data.status);
       const summary = asString(data.summary) ?? "";
@@ -315,6 +334,7 @@ export function parseOpenCodeSession(
     agent: row.agent,
     model: parseModelJson(row.model) ?? null,
     model_provider: providerId,
+    ...modelRoutesMeta(routes, modelId),
     model_variant: model?.variant ?? null,
     cost: row.cost,
     tokens: {

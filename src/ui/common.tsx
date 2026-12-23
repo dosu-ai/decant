@@ -1,5 +1,8 @@
 import {
+  type CSSProperties,
+  type FocusEvent as ReactFocusEvent,
   type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
   type ReactNode,
   useCallback,
   useEffect,
@@ -9,8 +12,10 @@ import {
   useState,
 } from "react";
 import { createPortal } from "react-dom";
+import { dialogFocusTargets } from "./focus.ts";
 import { clampNumber, costDisplay } from "./format.ts";
 import { Icon } from "./icons.tsx";
+import { type PopoverSide, placePopover } from "./popover-placement.ts";
 import type { BadgeTone, IconName } from "./types.ts";
 
 export function PrivacyReviewLists({
@@ -59,35 +64,33 @@ export type TooltipTriggerProps = {
   "aria-describedby"?: string;
 };
 
-export function Tooltip({
-  children,
-  content,
-}: {
-  children: (props: TooltipTriggerProps) => ReactNode;
-  content: ReactNode;
-}) {
-  const id = useId();
+function useFloating(closeDelay: number, kind: "popover" | "tooltip") {
   const triggerRef = useRef<HTMLElement | null>(null);
-  const tooltipRef = useRef<HTMLDivElement | null>(null);
-  const closeTimer = useRef<number | null>(null);
+  const floatingRef = useRef<HTMLDivElement | null>(null);
+  const timer = useRef<number | null>(null);
   const [open, setOpen] = useState(false);
-  const [position, setPosition] = useState<{ left: number; top: number } | null>(null);
+  const [position, setPosition] = useState<{
+    left: number;
+    maxHeight?: number;
+    top: number;
+  } | null>(null);
+  const placed = useRef<{ side: PopoverSide; triggerTop: number } | null>(null);
 
-  const clearCloseTimer = useCallback(() => {
-    if (closeTimer.current != null) {
-      window.clearTimeout(closeTimer.current);
-      closeTimer.current = null;
+  const clearTimer = useCallback(() => {
+    if (timer.current != null) {
+      window.clearTimeout(timer.current);
+      timer.current = null;
     }
   }, []);
 
-  const openTooltip = () => {
-    clearCloseTimer();
+  const openNow = () => {
+    clearTimer();
     setOpen(true);
   };
 
-  const closeTooltip = () => {
-    clearCloseTimer();
-    closeTimer.current = window.setTimeout(() => setOpen(false), 80);
+  const closeSoon = () => {
+    clearTimer();
+    timer.current = window.setTimeout(() => setOpen(false), closeDelay);
   };
 
   const updatePosition = useCallback(() => {
@@ -96,13 +99,13 @@ export function Tooltip({
       return;
     }
     const triggerRect = trigger.getBoundingClientRect();
-    const tooltipRect = tooltipRef.current?.getBoundingClientRect();
-    const width = tooltipRect?.width ?? 320;
-    const height = tooltipRect?.height ?? 44;
+    const floatingRect = floatingRef.current?.getBoundingClientRect();
+    const width = floatingRect?.width ?? 320;
+    const height = floatingRect?.height ?? 44;
     const padding = 12;
     const maxLeft = Math.max(padding, window.innerWidth - width - padding);
     const left = clampNumber(
-      triggerRect.left + triggerRect.width / 2 - width / 2,
+      kind === "popover" ? triggerRect.left : triggerRect.left + triggerRect.width / 2 - width / 2,
       padding,
       maxLeft,
     );
@@ -111,10 +114,25 @@ export function Tooltip({
       top = triggerRect.bottom + 8;
     }
     top = clampNumber(top, padding, Math.max(padding, window.innerHeight - height - padding));
+    let maxHeight: number | undefined;
+    const floating = floatingRef.current;
+    if (kind === "popover" && floating != null) {
+      const unmoved = placed.current?.triggerTop === triggerRect.top;
+      const placement = placePopover({
+        height: floating.scrollHeight + floating.offsetHeight - floating.clientHeight,
+        side: unmoved ? (placed.current?.side ?? null) : null,
+        trigger: triggerRect,
+        windowHeight: window.innerHeight,
+      });
+      placed.current = { side: placement.side, triggerTop: triggerRect.top };
+      ({ maxHeight, top } = placement);
+    }
     setPosition((current) =>
-      current != null && current.left === left && current.top === top ? current : { left, top },
+      current?.left === left && current.top === top && current.maxHeight === maxHeight
+        ? current
+        : { left, maxHeight, top },
     );
-  }, []);
+  }, [kind]);
 
   useLayoutEffect(() => {
     if (open) {
@@ -124,15 +142,20 @@ export function Tooltip({
 
   useEffect(() => {
     if (!open) {
+      placed.current = null;
       return;
     }
     const onScrollOrResize = () => updatePosition();
+    const grown = new ResizeObserver(onScrollOrResize);
+    if (floatingRef.current != null) {
+      grown.observe(floatingRef.current);
+    }
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target;
       if (!(target instanceof Node)) {
         return;
       }
-      if (triggerRef.current?.contains(target) === true || tooltipRef.current?.contains(target)) {
+      if (triggerRef.current?.contains(target) === true || floatingRef.current?.contains(target)) {
         return;
       }
       setOpen(false);
@@ -141,6 +164,7 @@ export function Tooltip({
     window.addEventListener("scroll", onScrollOrResize, true);
     document.addEventListener("pointerdown", onPointerDown, true);
     return () => {
+      grown.disconnect();
       window.removeEventListener("resize", onScrollOrResize);
       window.removeEventListener("scroll", onScrollOrResize, true);
       document.removeEventListener("pointerdown", onPointerDown, true);
@@ -149,24 +173,42 @@ export function Tooltip({
 
   useEffect(
     () => () => {
-      clearCloseTimer();
+      clearTimer();
     },
-    [clearCloseTimer],
+    [clearTimer],
+  );
+
+  const style: CSSProperties =
+    position == null ? { left: 0, top: 0, visibility: "hidden" } : position;
+  return { clearTimer, closeSoon, floatingRef, open, openNow, setOpen, style, timer, triggerRef };
+}
+
+export function Tooltip({
+  children,
+  content,
+}: {
+  children: (props: TooltipTriggerProps) => ReactNode;
+  content: ReactNode;
+}) {
+  const id = useId();
+  const { closeSoon, floatingRef, open, openNow, setOpen, style, triggerRef } = useFloating(
+    80,
+    "tooltip",
   );
 
   const triggerProps: TooltipTriggerProps = {
     ref: (node) => {
       triggerRef.current = node;
     },
-    onBlur: closeTooltip,
-    onFocus: openTooltip,
+    onBlur: closeSoon,
+    onFocus: openNow,
     onKeyDown: (event) => {
       if (event.key === "Escape") {
         setOpen(false);
       }
     },
-    onMouseEnter: openTooltip,
-    onMouseLeave: closeTooltip,
+    onMouseEnter: openNow,
+    onMouseLeave: closeSoon,
     tabIndex: 0,
     "aria-describedby": open ? id : undefined,
   };
@@ -179,15 +221,219 @@ export function Tooltip({
             <div
               className="floating-tooltip"
               id={id}
-              onMouseEnter={openTooltip}
-              onMouseLeave={closeTooltip}
-              ref={tooltipRef}
+              onMouseEnter={openNow}
+              onMouseLeave={closeSoon}
+              ref={floatingRef}
               role="tooltip"
-              style={
-                position == null
-                  ? { left: 0, top: 0, visibility: "hidden" }
-                  : { left: position.left, top: position.top }
-              }
+              style={style}
+            >
+              {content}
+            </div>,
+            document.body,
+          )
+        : null}
+    </>
+  );
+}
+
+export type PopoverTriggerProps = {
+  ref: (node: HTMLElement | null) => void;
+  onBlur: (event: ReactFocusEvent<HTMLElement>) => void;
+  onClick: (event: ReactMouseEvent<HTMLElement>) => void;
+  onFocus: () => void;
+  onMouseEnter: () => void;
+  onMouseLeave: () => void;
+  "aria-controls"?: string;
+  "aria-expanded": boolean;
+  "aria-haspopup": "dialog";
+};
+
+const POPOVER_HOVER_DELAY = 150;
+
+/** Set by Escape until the pointer moves, so the badge that a closing popover
+ * uncovers does not open its own. */
+let hoverPaused = false;
+
+function pauseHover(): void {
+  hoverPaused = true;
+  document.addEventListener(
+    "mousemove",
+    () => {
+      hoverPaused = false;
+    },
+    { capture: true, once: true },
+  );
+}
+
+let openPopover: { close: () => void; inUse: () => boolean } | null = null;
+
+/** A `Tooltip` whose content can be used. Hover and keyboard focus show it, a
+ * click or tap keeps it open, and Enter moves focus into it. */
+export function Popover({
+  children,
+  content,
+  label,
+}: {
+  children: (props: PopoverTriggerProps) => ReactNode;
+  content: ReactNode;
+  label: string;
+}) {
+  const id = useId();
+  const { clearTimer, closeSoon, floatingRef, open, openNow, setOpen, style, timer, triggerRef } =
+    useFloating(160, "popover");
+  const pinned = useRef(false);
+  const returningFocus = useRef(false);
+
+  const close = useCallback(() => {
+    clearTimer();
+    setOpen(false);
+  }, [clearTimer, setOpen]);
+
+  const holdsFocus = () => {
+    const active = document.activeElement;
+    return (
+      floatingRef.current?.contains(active) === true ||
+      (active === triggerRef.current && active?.matches(":focus-visible") === true)
+    );
+  };
+
+  const leave = () => {
+    if (!pinned.current && !holdsFocus()) {
+      closeSoon();
+    }
+  };
+
+  const blur = (event: ReactFocusEvent<HTMLElement>) => {
+    const next = event.relatedTarget;
+    const own = [triggerRef.current, floatingRef.current];
+    if (next == null) {
+      if (!pinned.current && !own.some((element) => element?.matches(":hover"))) {
+        closeSoon();
+      }
+    } else if (!own.some((element) => element?.contains(next))) {
+      close();
+    }
+  };
+
+  const holdsFocusRef = useRef(holdsFocus);
+  holdsFocusRef.current = holdsFocus;
+
+  useLayoutEffect(() => {
+    if (!open) {
+      return;
+    }
+    const self = { close, inUse: () => pinned.current || holdsFocusRef.current() };
+    openPopover?.close();
+    openPopover = self;
+    return () => {
+      if (openPopover === self) {
+        openPopover = null;
+      }
+    };
+  }, [close, open]);
+
+  useEffect(() => {
+    if (!open) {
+      pinned.current = false;
+      return;
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      if (floatingRef.current?.contains(document.activeElement)) {
+        returningFocus.current = true;
+        triggerRef.current?.focus();
+        returningFocus.current = false;
+      }
+      pauseHover();
+      close();
+    };
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => document.removeEventListener("keydown", onKeyDown, true);
+  }, [close, floatingRef, open, triggerRef]);
+
+  const leaveByTab = (event: ReactKeyboardEvent<HTMLElement>) => {
+    if (event.key !== "Tab") {
+      return;
+    }
+    const targets = dialogFocusTargets(floatingRef.current);
+    const edge = event.shiftKey ? targets[0] : targets.at(-1);
+    if (document.activeElement !== edge) {
+      return;
+    }
+    // The portal sits at the end of the page. From the trigger, the browser
+    // moves on to the control that follows it.
+    triggerRef.current?.focus();
+    if (event.shiftKey) {
+      event.preventDefault();
+    }
+  };
+
+  const triggerProps: PopoverTriggerProps = {
+    ref: (node) => {
+      triggerRef.current = node;
+    },
+    onBlur: blur,
+    onClick: (event) => {
+      if (open && pinned.current) {
+        close();
+        return;
+      }
+      pinned.current = true;
+      openNow();
+      if (event.detail === 0) {
+        window.requestAnimationFrame(() => dialogFocusTargets(floatingRef.current)[0]?.focus());
+      }
+    },
+    onFocus: () => {
+      if (!returningFocus.current && triggerRef.current?.matches(":focus-visible") === true) {
+        openNow();
+      }
+    },
+    onMouseEnter: () => {
+      clearTimer();
+      if (!hoverPaused) {
+        timer.current = window.setTimeout(() => {
+          if (open || openPopover?.inUse() !== true) {
+            setOpen(true);
+          }
+        }, POPOVER_HOVER_DELAY);
+      }
+    },
+    onMouseLeave: () => {
+      if (open) {
+        leave();
+      } else {
+        clearTimer();
+      }
+    },
+    "aria-controls": open ? id : undefined,
+    "aria-expanded": open,
+    "aria-haspopup": "dialog",
+  };
+
+  return (
+    <>
+      {children(triggerProps)}
+      {open
+        ? createPortal(
+            <div
+              aria-label={label}
+              className="floating-tooltip floating-popover"
+              id={id}
+              onBlur={blur}
+              onKeyDown={leaveByTab}
+              onMouseEnter={clearTimer}
+              onMouseLeave={leave}
+              onPointerDown={() => {
+                pinned.current = true;
+              }}
+              ref={floatingRef}
+              role="dialog"
+              style={style}
             >
               {content}
             </div>,

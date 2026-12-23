@@ -28,7 +28,7 @@ import {
   SYNC_STATE_RECOMMENDATIONS_PENDING,
 } from "./sync-state.ts";
 
-export const LATEST_SCHEMA_VERSION = 41;
+export const LATEST_SCHEMA_VERSION = 42;
 
 const logger = getDecantLogger("db");
 let expectedSchemaManifest: SchemaManifest | null = null;
@@ -1082,6 +1082,21 @@ function migrate(db: Database, current: number): void {
         "INSERT INTO schema_migrations (version, applied_at) VALUES (41, datetime('now'))",
       ).run();
     }
+    if (current < 42) {
+      const relinkColumns: Record<string, string[]> = {
+        session: ["id", "tool", "source_path", "parent_session_id", "raw_meta"],
+        sync_state: ["key", "value"],
+      };
+      const canRelinkAtif = Object.entries(relinkColumns).every(([table, columns]) =>
+        columns.every((column) => hasColumn(db, table, column)),
+      );
+      if (canRelinkAtif) {
+        clearMismatchedAtifParentLinks(db);
+      }
+      db.query(
+        "INSERT INTO schema_migrations (version, applied_at) VALUES (42, datetime('now'))",
+      ).run();
+    }
     assertSchemaMatchesBaseline(db);
     assertContiguousMigrationHistory(db, LATEST_SCHEMA_VERSION);
     db.exec("COMMIT;");
@@ -1329,6 +1344,95 @@ function keepModelSignalOfArchivedSessions(db: Database, before: readonly Stored
     `INSERT OR REPLACE INTO recommendation(${columns.join(", ")})
      VALUES (${columns.map(() => "?").join(", ")})`,
   ).run(...Object.values(kept));
+}
+
+function clearMismatchedAtifParentLinks(db: Database): void {
+  const rows = db
+    .query<
+      {
+        id: number;
+        source_path: string | null;
+        parent_session_id: number | null;
+        raw_meta: string | null;
+      },
+      []
+    >("SELECT id, source_path, parent_session_id, raw_meta FROM session WHERE tool = 'atif'")
+    .all();
+  if (rows.length === 0) {
+    return;
+  }
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  const str = (value: unknown): string | null =>
+    typeof value === "string" && value !== "" ? value : null;
+  const parse = (raw: string | null): Record<string, unknown> | null => {
+    if (raw == null) {
+      return null;
+    }
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      return parsed != null && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null;
+    } catch {
+      return null;
+    }
+  };
+  const clear = db.prepare(
+    `UPDATE session
+     SET is_subagent = 0, parent_session_id = NULL, spawn_tool_use_id = NULL,
+         agent_id = NULL, agent_type = NULL, spawn_depth = NULL
+     WHERE id = ?1`,
+  );
+  try {
+    for (const child of rows) {
+      if (child.parent_session_id == null || child.source_path == null) {
+        continue;
+      }
+      const childMeta = parse(child.raw_meta);
+      if (str(childMeta?.parentSessionId) != null) {
+        continue;
+      }
+      const parent = byId.get(child.parent_session_id);
+      const refs = parse(parent?.raw_meta ?? null)?.subagentFileRefs;
+      if (!Array.isArray(refs)) {
+        continue;
+      }
+      const forPath = refs.filter(
+        (ref): ref is Record<string, unknown> =>
+          ref != null &&
+          typeof ref === "object" &&
+          !Array.isArray(ref) &&
+          str((ref as Record<string, unknown>).path) === child.source_path,
+      );
+      if (forPath.length === 0) {
+        continue;
+      }
+      const childTrajectoryId = str(childMeta?.trajectory_id);
+      const childSessionId = str(childMeta?.session_id);
+      const matches = forPath.some((ref) => {
+        const refTrajectoryId = str(ref.trajectoryId);
+        const refSessionId = str(ref.sessionId);
+        if (refTrajectoryId != null || refSessionId != null) {
+          return refTrajectoryId != null && childTrajectoryId != null
+            ? refTrajectoryId === childTrajectoryId
+            : refSessionId != null && refSessionId === childSessionId;
+        }
+        const legacyIds = Array.isArray(ref.ids)
+          ? ref.ids.map(str).filter((value): value is string => value != null)
+          : [];
+        if (legacyIds.length > 0) {
+          return legacyIds.some((id) => id === childTrajectoryId || id === childSessionId);
+        }
+        return true;
+      });
+      if (!matches) {
+        clear.run(child.id);
+      }
+    }
+  } finally {
+    clear.finalize();
+  }
+  bumpSyncStateGeneration(db, SYNC_STATE_DERIVED_PENDING);
 }
 
 function repairClaudeSubagentContextWindows(db: Database): void {

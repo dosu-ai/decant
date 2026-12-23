@@ -170,6 +170,40 @@ export function mostUsedModel(recordsById: Iterable<readonly [string, number]>):
   return best?.spelling ?? null;
 }
 
+/** The recorded ID of the model with the most output, then the most messages.
+ * Spellings of one model count together, and a tie goes to the first seen. */
+export function heaviestModel(
+  weights: Iterable<readonly [model: string, weight: { output: number; messages?: number }]>,
+): string | null {
+  type Weight = { spelling: string; output: number; messages: number };
+  const heavier = (left: Weight | undefined, right: Weight): boolean =>
+    left == null ||
+    right.output > left.output ||
+    (right.output === left.output && right.messages > left.messages);
+  const models = new Map<string, { total: Weight; top: Weight }>();
+  for (const [spelling, { output, messages = 0 }] of weights) {
+    const id = canonicalModelId(spelling);
+    const own = { spelling, output, messages };
+    const model = models.get(id);
+    if (model == null) {
+      models.set(id, { total: { ...own }, top: own });
+      continue;
+    }
+    model.total.output += output;
+    model.total.messages += messages;
+    if (heavier(model.top, own)) {
+      model.top = own;
+    }
+  }
+  let best: { total: Weight; top: Weight } | undefined;
+  for (const model of models.values()) {
+    if (heavier(best?.total, model.total)) {
+      best = model;
+    }
+  }
+  return best?.top.spelling ?? null;
+}
+
 /** Claude Code writes "<synthetic>" on locally generated assistant records,
  * which no model served. */
 export function isRecordedModel(model: string | null): model is string {
@@ -308,4 +342,101 @@ function withoutRoute(id: string): string {
     rest = rest.slice(slash + 1);
   }
   return rest.replace(BEDROCK_PROFILE, "");
+}
+
+/** The model's name as people write it, such as "GPT-5.6 Sol". An ID with a
+ * part Decant has no spelling for is shown as recorded, without its route.
+ * `canonicalModelId` reads every label back as the same model. */
+export function modelLabel(recorded: string): string {
+  const id = canonicalModelId(recorded);
+  const label = claudeLabel(id) ?? gptLabel(id) ?? familyLabel(id);
+  return label != null && canonicalModelId(label) === id ? label : asRecorded(recorded, id);
+}
+
+/** The name of a breakdown row's model. */
+export function modelRowLabel(row: {
+  key: string;
+  recorded_models?: readonly { model: string }[];
+}): string {
+  return modelLabel(row.recorded_models?.[0]?.model ?? row.key);
+}
+
+function asRecorded(recorded: string, id: string): string {
+  const unrouted = withoutSettings(recorded.trim());
+  const name = unrouted.slice(unrouted.lastIndexOf("/") + 1);
+  return name.toLowerCase() === id ? name : id;
+}
+
+const NAME_WORDS: ReadonlyMap<string, string> = new Map(
+  (
+    "Air AirX Argon Astra Build Carbon Code Codex Contributor Cyber Ember Flash FlashX Full " +
+    "Glimmer Helium HighSpeed Hydrogen Image Instruct Legal Lite Luna Max Neon Preview Pro " +
+    "Search Sol Spark Terra Turbo UltraSpeed Voice Wonder X"
+  )
+    .split(" ")
+    .map((word) => [word.toLowerCase(), word]),
+);
+const NAME_NUMBER = /^(?:[akmv]?\d{1,3}(?:\.\d{1,2})?[bkt]?)$/;
+
+function nameWord(part: string): string | null {
+  return NAME_WORDS.get(part) ?? (NAME_NUMBER.test(part) ? part.toUpperCase() : null);
+}
+
+function nameWords(parts: readonly string[], word: typeof nameWord): string[] | null {
+  const words = parts.map(word);
+  return words.includes(null) ? null : (words as string[]);
+}
+
+const CLAUDE_ID = new RegExp(`^claude-${CLAUDE_TIER}(?:-(\\d+)(?:-(\\d{1,2}))?)?$`);
+
+function claudeLabel(id: string): string | null {
+  const [, tier, major, minor] = CLAUDE_ID.exec(id) ?? [];
+  if (tier == null) {
+    return null;
+  }
+  const version = [major, minor].filter((part) => part != null).join(".");
+  return `Claude ${tier.charAt(0).toUpperCase()}${tier.slice(1)}${version && ` ${version}`}`;
+}
+
+const GPT_ID = /^gpt-(\d+(?:\.\d+)?o?)((?:-[a-z]+)*?)(-chat-latest)?$/;
+
+function gptLabel(id: string): string | null {
+  const [, version, variant = "", chat] = GPT_ID.exec(id) ?? [];
+  if (version == null) {
+    return null;
+  }
+  const words = nameWords(variant.split("-").slice(1), (part) =>
+    part === "mini" || part === "nano" ? part : nameWord(part),
+  );
+  if (words == null) {
+    return null;
+  }
+  const separator = words.includes("Codex") ? "-" : " ";
+  return [`GPT-${version}`, ...words, ...(chat == null ? [] : ["Chat"])].join(separator);
+}
+
+const FAMILY_NAMES: readonly { id: RegExp; name: string; separator: string }[] = [
+  { id: /^gemini-/, name: "Gemini ", separator: " " },
+  { id: /^glm-/, name: "GLM-", separator: "-" },
+  { id: /^muse-/, name: "Muse ", separator: " " },
+  { id: /^deepseek-/, name: "DeepSeek ", separator: " " },
+  { id: /^kimi-/, name: "Kimi ", separator: " " },
+  { id: /^minimax-/, name: "MiniMax-", separator: "-" },
+  { id: /^mimo-/, name: "MiMo-", separator: "-" },
+  { id: /^qwen(?=\d)/, name: "Qwen", separator: " " },
+  { id: /^step-/, name: "Step ", separator: " " },
+  { id: /^hy(?=\d)/, name: "Hy", separator: " " },
+  { id: /^beam-/, name: "Beam ", separator: " " },
+  { id: /^grok-/, name: "Grok ", separator: " " },
+];
+
+function familyLabel(id: string): string | null {
+  const family = FAMILY_NAMES.find((candidate) => candidate.id.test(id));
+  if (family == null) {
+    return null;
+  }
+  const words = nameWords(id.replace(family.id, "").split("-"), nameWord);
+  return words == null
+    ? null
+    : `${family.name}${words.join(family.separator)}`.replace("Flash Lite", "Flash-Lite");
 }

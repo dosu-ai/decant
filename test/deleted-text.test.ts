@@ -997,6 +997,42 @@ describe("deleting a session", () => {
         expect({ left: leftovers(db), ids: ids() }).toEqual({ left: {}, ids: [] });
       });
     });
+
+    test("stays away when an identified file loses its IDs, syncs, and then moves", () => {
+      withAtif(({ db, dir, write, remove, ids, resync }) => {
+        write(
+          "trajectory.json",
+          trajectory(DELETED.prompt, { trajectory_id: "one", session_id: "run-1" }),
+        );
+        remove("one");
+        write("trajectory.json", trajectory(DELETED.prompt));
+        renameSync(join(dir, "trajectory.json"), join(dir, "moved.json"));
+        resync();
+        expect({ left: leftovers(db), ids: ids() }).toEqual({ left: {}, ids: [] });
+      });
+    });
+
+    test("ignores a legacy subagentFileRefs.ids entry whose ID does not match the child", () => {
+      withAtif(({ db, dir, write, remove, ids, resync }) => {
+        write("gone.json", trajectory(DELETED.prompt, { trajectory_id: "gone" }));
+        db.query(
+          `UPDATE session
+              SET raw_meta = json_set(
+                    COALESCE(raw_meta, '{}'),
+                    '$.subagentFileRefs',
+                    json(?1)
+                  )
+            WHERE source_session_id = 'gone'`,
+        ).run(JSON.stringify([{ path: join(dir, "summary.json"), ids: ["old-id"] }]));
+        rmSync(join(dir, "gone.json"));
+        write("summary.json", trajectory("kept child", { trajectory_id: "new", session_id: "r2" }));
+        resync();
+        remove("gone");
+        resync();
+        expect(ids()).toEqual(["new"]);
+        expect(leftovers(db)).toEqual({});
+      });
+    });
   });
 
   test("takes a grandchild that was read before its parent", () => {
@@ -1894,6 +1930,111 @@ test("stays away when a truncated, emptied, or headerless Gemini or Copilot file
       expect(columnsHolding(db, DELETED.prompt)).toEqual([]);
       closeDb(db);
     }
+  }
+});
+
+test("stays away across repeated moves of a headerless Copilot file", () => {
+  const copilotSample = readFileSync(
+    join(import.meta.dir, "../fixtures/copilot/sample/events.jsonl"),
+    "utf8",
+  )
+    .split("\n")
+    .slice(0, 6)
+    .join("\n")
+    .concat("\n")
+    .replace("hello, please fix the greeting in README.md", DELETED.prompt);
+  const config = freshConfig();
+  mkdirSync(dirname(config.dbPath), { recursive: true });
+  const db = openDb(config.dbPath);
+  const p1 = join(config.copilotDir, "one", "events.jsonl");
+  const p2 = join(config.copilotDir, "two", "events.jsonl");
+  const p3 = join(config.copilotDir, "three", "events.jsonl");
+  for (const p of [p1, p2, p3]) {
+    mkdirSync(dirname(p), { recursive: true });
+  }
+  writeFileSync(p1, copilotSample);
+  sync(db, config);
+  setSessionUserState(db, nextSession(db) as number, "deleted");
+  writeFileSync(p1, copilotSample.split("\n").slice(1).join("\n"));
+  sync(db, config);
+  renameSync(p1, p2);
+  sync(db, config);
+  renameSync(p2, p3);
+  sync(db, config);
+  purgeDeletedSearchText(db);
+  expect(columnsHolding(db, DELETED.prompt)).toEqual([]);
+  closeDb(db);
+});
+
+test("keeps an unrelated same-size same-second Claude, Gemini, or Copilot log after a deleted log is removed", () => {
+  const claudeLine = readFileSync(
+    join(import.meta.dir, "../fixtures/claude/sample.jsonl"),
+    "utf8",
+  ).split("\n")[0] as string;
+  const geminiBody = readFileSync(join(import.meta.dir, "../fixtures/gemini/sample.jsonl"), "utf8")
+    .split("\n")
+    .slice(1)
+    .join("\n");
+  const copilotBody = readFileSync(
+    join(import.meta.dir, "../fixtures/copilot/sample/events.jsonl"),
+    "utf8",
+  )
+    .split("\n")
+    .slice(1, 6)
+    .join("\n")
+    .concat("\n");
+
+  const cases = [
+    {
+      from: (c: Config) => join(c.claudeDir, "proj", "claude-old.jsonl"),
+      to: (c: Config) => join(c.claudeDir, "proj", "claude-new.jsonl"),
+      oldContent: `${claudeLine.replace("Fix the failing auth test", "deleted-secret-aaa")}\n`,
+      newContent: `${claudeLine.replace("Fix the failing auth test", "unrelated-kept-bbb")}\n`,
+      expectedId: "claude-new",
+    },
+    {
+      from: (c: Config) => join(c.geminiDir, "p1", "chats", "session-old.jsonl"),
+      to: (c: Config) => join(c.geminiDir, "p2", "chats", "session-new.jsonl"),
+      oldContent: geminiBody.replace("Inspect the synthetic example.", "deleted-secret-aaa"),
+      newContent: geminiBody.replace("Inspect the synthetic example.", "unrelated-kept-bbb"),
+      expectedId: "session-new",
+    },
+    {
+      from: (c: Config) => join(c.copilotDir, "old", "events.jsonl"),
+      to: (c: Config) => join(c.copilotDir, "new", "events.jsonl"),
+      oldContent: copilotBody.replace(
+        "hello, please fix the greeting",
+        "deleted-secret-aaaaaaaaaaaaaaa",
+      ),
+      newContent: copilotBody.replace(
+        "hello, please fix the greeting",
+        "unrelated-kept-bbbbbbbbbbbbbbb",
+      ),
+      expectedId: "new",
+    },
+  ];
+  for (const entry of cases) {
+    expect(Buffer.byteLength(entry.oldContent)).toBe(Buffer.byteLength(entry.newContent));
+    const config = freshConfig();
+    mkdirSync(dirname(config.dbPath), { recursive: true });
+    const db = openDb(config.dbPath);
+    const from = entry.from(config);
+    const to = entry.to(config);
+    mkdirSync(dirname(from), { recursive: true });
+    mkdirSync(dirname(to), { recursive: true });
+    writeFileSync(from, entry.oldContent);
+    utimesSync(from, 1_700_000_000, 1_700_000_000);
+    sync(db, config);
+    setSessionUserState(db, nextSession(db) as number, "deleted");
+    rmSync(from);
+    writeFileSync(to, entry.newContent);
+    utimesSync(to, 1_700_000_000, 1_700_000_000);
+    sync(db, config);
+    const rows = db.query("SELECT source_session_id FROM session").all() as {
+      source_session_id: string;
+    }[];
+    expect(rows.map((row) => row.source_session_id)).toEqual([entry.expectedId]);
+    closeDb(db);
   }
 });
 

@@ -1,7 +1,10 @@
 import type { ReactNode } from "react";
+import { canonicalModelId, modelLabel } from "../model-identity.ts";
+import { Popover } from "./common.tsx";
 import { effortDisplayLabel, effortTooltip } from "./effort.ts";
 import { capitalize, formatInt } from "./format.ts";
 import { BrandMark } from "./icons.tsx";
+import { ModelRoutes, modelRouteLines, type RecordedId } from "./model-routes.tsx";
 import { stripMarkupTags } from "./session-title.ts";
 import type { BadgeTone, BrandIconName } from "./types.ts";
 
@@ -112,34 +115,56 @@ export function ToolBadge({ tool }: { tool: string | null | undefined }) {
   return <Badge>{tool ?? "-"}</Badge>;
 }
 
-export function ModelBadge({ model }: { model: string | null | undefined }) {
+export function ModelBadge({
+  model,
+  provider = null,
+  recorded = model == null ? [] : [{ model: model.trim(), provider }],
+}: {
+  model: string | null | undefined;
+  /** The provider the source recorded for `model`. */
+  provider?: string | null;
+  /** Every ID and provider behind the name, in place of `model` alone. */
+  recorded?: readonly RecordedId[];
+}) {
   const label = displayModelLabel(model);
-  if (label == null) {
+  if (model == null || label == null) {
     return <span className="faint">-</span>;
   }
-  const tone = brandTone(label);
-  const theme = modelTheme(label);
-  const icon = theme == null ? modelBrandIcon(label, tone) : null;
-  return (
-    <Badge
-      mono
-      title={model?.trim() ?? label}
-      tone={tone}
-      className={theme == null ? undefined : `model-${theme}`}
-    >
+  const id = canonicalModelId(stripMarkupTags(model));
+  const tone = brandTone(id);
+  const theme = modelTheme(id);
+  const icon = modelBrandIcon(id, tone);
+  const badge = (
+    <Badge mono tone={tone} className={theme == null ? undefined : `model-${theme}`}>
       {icon == null ? null : <BrandMark name={icon} />}
       <span className="model-label">{label}</span>
     </Badge>
+  );
+  if (recorded.length === 0) {
+    return badge;
+  }
+  const lines = modelRouteLines(recorded);
+  return (
+    <Popover content={<ModelRoutes lines={lines} />} label={`Where ${label} ran`}>
+      {(popoverProps) => (
+        <button
+          {...popoverProps}
+          className={`badge-button model-badge${lines.length > 1 ? " has-routes" : ""}`}
+          type="button"
+        >
+          {badge}
+        </button>
+      )}
+    </Popover>
   );
 }
 
 export type ModelTheme = "astra" | "sol" | "luna";
 
-const GPT_FAMILY = /(^|[/:])gpt-(5\.6|6(?:\.\d+)?)[ -](astra|sol|luna|terra|cyber)$/i;
+const THEMED_MODEL = /^gpt-(?:5\.6|6(?:\.\d+)?)-(astra|sol|luna)$/;
 
-export function modelTheme(model: string): ModelTheme | null {
-  const tier = GPT_FAMILY.exec(model)?.[3]?.toLowerCase();
-  return tier === "astra" || tier === "sol" || tier === "luna" ? tier : null;
+export function modelTheme(id: string): ModelTheme | null {
+  return (THEMED_MODEL.exec(id)?.[1] as ModelTheme | undefined) ?? null;
 }
 
 export function EffortBadge({
@@ -222,14 +247,7 @@ export function displayModelLabel(model: string | null | undefined): string | nu
   if (stripped === "") {
     return null;
   }
-  return formatModelId(stripped);
-}
-
-export function formatModelId(id: string): string {
-  return id.replace(
-    GPT_FAMILY,
-    (_, prefix, version, family) => `${prefix}GPT-${version} ${capitalize(family.toLowerCase())}`,
-  );
+  return modelLabel(stripped);
 }
 
 export function modelBrandIcon(model: string, tone: BadgeTone): BrandIconName | null {
@@ -268,8 +286,7 @@ export function brandTone(model: string | null | undefined): BadgeTone {
     normalized.includes("gpt") ||
     normalized.includes("openai") ||
     normalized.includes("codex") ||
-    normalized.startsWith("o1") ||
-    normalized.startsWith("o3")
+    /(?:^|\/)(?:o\d(?:$|-)|(?:davinci|babbage)-002$)/.test(normalized)
   ) {
     return "openai";
   }

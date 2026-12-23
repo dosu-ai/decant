@@ -346,7 +346,7 @@ describe("ls --fields", () => {
     const result = await run("--json", "ls", "--limit", "1");
     const [row] = JSON.parse(result.stdout) as Record<string, unknown>[];
     expect(Object.keys(row ?? {}).sort()).toEqual([...SESSION_FIELDS].sort());
-    expect(SESSION_FIELDS).toHaveLength(37);
+    expect(SESSION_FIELDS).toHaveLength(38);
   });
 
   test("prints only the named fields, in the order given", async () => {

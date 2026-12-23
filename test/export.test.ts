@@ -39,6 +39,24 @@ test("toMarkdown renders a full transcript", () => {
   db.close();
 });
 
+describe("toMarkdown model line", () => {
+  test("names the model and keeps the recorded ID", () => {
+    const db = openDb(":memory:");
+    db.exec(`
+      INSERT INTO session(id, tool, source_session_id, model)
+      VALUES (1, 'opencode', 'router', 'openrouter/openai/gpt-5.6-sol'),
+             (2, 'opencode', 'local', 'qwen3.8:27b');
+    `);
+    const markdown = (id: number) => {
+      const detail = getSession(db, id);
+      return detail == null ? "" : toMarkdown(detail);
+    };
+    expect(markdown(1)).toContain("- **model:** GPT-5.6 Sol (`openrouter/openai/gpt-5.6-sol`)\n");
+    expect(markdown(2)).toContain("- **model:** qwen3.8:27b\n");
+    db.close();
+  });
+});
+
 describe("toMarkdown fallback blocks", () => {
   test("renders unknown block types with a placeholder", () => {
     const db = openDb(join(workDir, "unknown.db"));

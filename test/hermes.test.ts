@@ -23,7 +23,7 @@ import type { ParsedSession } from "../src/model.ts";
 import { listSessions } from "../src/query.ts";
 import { normalizeHermesToolName, parseHermesSession } from "../src/sources/hermes.ts";
 import { HermesStore, HermesStoreError } from "../src/sources/hermes-store.ts";
-import { totals } from "../src/stats.ts";
+import { byDimension, totals } from "../src/stats.ts";
 import { buildHermesDb, buildHermesFixtureDb } from "./hermes-fixture.ts";
 
 const SAMPLE = "20261101_090000_a1b2c3";
@@ -468,6 +468,25 @@ describe("HermesStore", () => {
     } finally {
       store.close();
     }
+  });
+
+  test("keeps the billing provider of the session and of each model", () => {
+    const path = fixtureDb(["sample.sql"]);
+    const db = new Database(path);
+    db.exec(`
+      UPDATE sessions SET model = 'gpt-5.4', billing_provider = 'openrouter';
+      DELETE FROM session_model_usage;
+      INSERT INTO session_model_usage (session_id, model, billing_provider)
+        VALUES ('${SAMPLE}', 'gpt-5.4', 'openrouter'), ('${SAMPLE}', 'example-model', 'custom');
+    `);
+    db.close();
+    expect(parseFrom(path, SAMPLE).session.rawMeta).toMatchObject({
+      model_routes: [
+        { model: "example-model", provider: "custom" },
+        { model: "gpt-5.4", provider: "openrouter" },
+        { model: "gpt-5.4", provider: null },
+      ],
+    });
   });
 
   test("reads per-model usage from a table that lacks later columns", () => {
@@ -1059,6 +1078,28 @@ describe("Hermes discovery and ingest", () => {
         { id: SAMPLE, is_subagent: 0 },
         { id: SUBAGENT, is_subagent: 1 },
       ]);
+    } finally {
+      closeDb(db);
+    }
+  });
+
+  test("leaves usage no provider is recorded for out of the named provider's share", () => {
+    const root = scratch();
+    buildHermesDb(join(root, "state.db"), [
+      sessionSql("s", { input_tokens: 150, output_tokens: 15, api_call_count: 2 }),
+      messageSql("s", 1, "user", "hello"),
+      `INSERT INTO session_model_usage
+         (session_id, model, billing_provider, api_call_count, input_tokens, output_tokens)
+       VALUES ('s', 'gpt-5.6-sol', 'openai', 1, 100, 10);`,
+    ]);
+    const db = openDb(join(root, "archive.db"));
+    try {
+      sync(db, { claudeDir: join(root, "none"), codexDir: join(root, "none"), hermesDir: root });
+      const [row] = byDimension(db, "model");
+      const [unknown, openai] = row?.recorded_models ?? [];
+      expect(unknown).toMatchObject({ provider: null, input_tokens: 50, output_tokens: 5 });
+      expect(openai).toMatchObject({ provider: "openai", input_tokens: 100, output_tokens: 10 });
+      expect(openai?.estimated_cost_usd).toBeCloseTo((row?.estimated_cost_usd ?? 0) * (2 / 3), 12);
     } finally {
       closeDb(db);
     }

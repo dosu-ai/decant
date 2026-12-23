@@ -39,6 +39,9 @@ export const METADATA_PATHS = [
   ["_compressed_summary"],
   ["usage"],
   ["tokensBefore"],
+  ["message", "provider"],
+  ["provider"],
+  ["modelId"],
 ] as const;
 
 export interface StoredMessageRaw {
@@ -52,7 +55,7 @@ export interface StoredBlockToolResult {
   toolResultBytes: number | null;
 }
 
-function rawMetadata(raw: Json): string {
+export function rawMetadata(raw: Json): string {
   const metadata: Record<string, Json> = {};
   for (const path of METADATA_PATHS) {
     let value: Json | undefined = raw;

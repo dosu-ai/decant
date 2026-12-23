@@ -388,9 +388,21 @@ export function isPriceTier(value: string): value is PriceTier {
   return (PRICE_TIERS as readonly string[]).includes(value);
 }
 
+export function isLongPrompt(usage: TokenUsage): boolean {
+  return usage.input + usage.cacheRead + usage.cacheCreation > HAIKU_5_5_LONG_PROMPT_TOKENS;
+}
+
 export function requestPriceTier(
   model: string | null | undefined,
   usage: TokenUsage,
+  speed: string | null | undefined,
+): PriceTier {
+  return priceTier(model, isLongPrompt(usage), speed);
+}
+
+export function priceTier(
+  model: string | null | undefined,
+  longPrompt: boolean,
   speed: string | null | undefined,
 ): PriceTier {
   if (model == null) {
@@ -400,8 +412,7 @@ export function requestPriceTier(
   if ((speed === "fast" || isFastModeId(model)) && FAST_MODE_MODELS.has(id)) {
     return "fast";
   }
-  const prompt = usage.input + usage.cacheRead + usage.cacheCreation;
-  if (id === "claude-haiku-5-5" && prompt > HAIKU_5_5_LONG_PROMPT_TOKENS) {
+  if (id === "claude-haiku-5-5" && longPrompt) {
     return "long_prompt";
   }
   return "standard";

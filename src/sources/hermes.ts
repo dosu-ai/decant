@@ -15,6 +15,7 @@ import {
   type Role,
   type TokenUsage,
 } from "../model.ts";
+import { modelRoutesMeta, noteRouteUsage, type RouteUsage } from "../model-provider.ts";
 import { preview } from "../tools.ts";
 import {
   block,
@@ -213,6 +214,7 @@ export function parseHermesSession(
   const rawMeta: JsonObject = {
     session: sessionMeta(row),
     hermesModelUsage: modelUsageRows.map((entry) => ({ ...entry })),
+    ...modelRoutesMeta(usage.routes, model),
   };
   if (usage.modelUsage.length > 0) {
     rawMeta.modelUsage = usage.modelUsage.map((entry) => ({ ...entry }));
@@ -539,6 +541,7 @@ function isSubagentRun(row: HermesSessionRow): boolean {
 interface SessionUsage {
   totals: TokenUsage;
   modelUsage: ModelUsageEntry[];
+  routes: RouteUsage[];
   dominantModel: string | null;
   reported: boolean;
 }
@@ -558,7 +561,17 @@ function sessionUsage(
   const summed = emptyUsage();
   let summedReasoning = 0;
   let requests = 0;
+  const routes: RouteUsage[] = [];
+  const noteRoute = (model: string | null, provider: string | null, usage: TokenUsage): void =>
+    noteRouteUsage(routes, { model, provider, usage, tier: "standard", answered: true });
   for (const entry of modelUsageRows) {
+    noteRoute(entry.model, entry.billing_provider, {
+      ...emptyUsage(),
+      input: count(entry.input_tokens),
+      output: count(entry.output_tokens),
+      cacheRead: count(entry.cache_read_tokens),
+      cacheCreation: count(entry.cache_write_tokens),
+    });
     const model = entry.model ?? "";
     const prior = byModel.get(model) ?? {
       model,
@@ -595,6 +608,13 @@ function sessionUsage(
     totals.reasoning = Math.max(count(row.reasoning_tokens), summedReasoning);
     if (byModel.size > 0 && Object.values(residual).some((value) => value > 0)) {
       const model = row.model ?? "";
+      const oneProvider = modelUsageRows.every(
+        (entry) => entry.billing_provider === row.billing_provider,
+      );
+      noteRoute(row.model, oneProvider ? row.billing_provider : null, {
+        ...emptyUsage(),
+        ...residual,
+      });
       const prior = byModel.get(model) ?? {
         model,
         requests: 0,
@@ -619,11 +639,14 @@ function sessionUsage(
     (a, b) => b.requests - a.requests || (a.model < b.model ? -1 : a.model > b.model ? 1 : 0),
   );
   const dominantModel = modelUsage.find((entry) => entry.model !== "")?.model ?? null;
+  if (modelUsageRows.length === 0) {
+    noteRoute(row.model, row.billing_provider, totals);
+  }
   const reported =
     count(row.api_call_count) > 0 ||
     requests > 0 ||
     totals.input + totals.output + totals.cacheRead + totals.cacheCreation > 0;
-  return { totals, modelUsage, dominantModel, reported };
+  return { totals, modelUsage, routes, dominantModel, reported };
 }
 
 const PRIVATE_ROUTING_KEYS = new Set(["session_key", "parent_session_key"]);

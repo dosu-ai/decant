@@ -22,7 +22,7 @@ export function registerSessionCommands(ctx: CliContext): void {
     command
       .description("list sessions")
       .option("--tool <tool>", "only this tool")
-      .option("--model <model>", "only this model")
+      .option("--model <model>", "only this model, by any of its IDs or its name")
       .option("--project <path>", "only this project directory (relative paths are resolved)")
       .option(
         "--repo <value>",

@@ -89,6 +89,10 @@ Decant rejects a value it would otherwise have to guess at.
 
 - `--tool` takes one of `claude_code`, `codex`, `gemini`, `opencode`, `cursor`,
   `copilot`, `vscode_copilot`, `atif`, `hermes`, or `pi`. These are the names `ls` prints.
+- `--model` takes any recorded ID of a model or its name, so
+  `openrouter/openai/gpt-5.6-sol`, `gpt-5.6-sol`, and `"GPT-5.6 Sol"` find the
+  same sessions. `stats --by model` prints one row per model under its name, and
+  with `--json` under its ID.
 - `--limit` takes an integer of 1 or more.
 - `--format` takes `table`, `json`, or `md`. Only commands that print Markdown
   accept `md`: `show`, `session show`, `export`, and `distill skill`.

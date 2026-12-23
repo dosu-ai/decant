@@ -6,27 +6,61 @@ import { TranscriptBlock } from "../src/ui/transcript.tsx";
 import { DosuProvenanceBadge } from "../src/ui/views/sessions.tsx";
 
 describe("model labels", () => {
-  test("keeps the provider and original ID while styling each GPT family", () => {
+  test("shows only the model, as a button that opens its route", () => {
     for (const [id, label, theme] of [
       ["gpt-6.3-astra", "GPT-6.3 Astra", "astra"],
-      ["OpenAI:GPT-6.3-ASTRA", "OpenAI:GPT-6.3 Astra", "astra"],
-      ["openai/gpt-6.2-astra", "openai/GPT-6.2 Astra", "astra"],
+      ["OpenAI:GPT-6.3-ASTRA", "GPT-6.3 Astra", "astra"],
+      ["openai/gpt-6.2-astra", "GPT-6.2 Astra", "astra"],
       ["gpt-6.2-sol", "GPT-6.2 Sol", "sol"],
       ["gpt-6-luna", "GPT-6 Luna", "luna"],
       ["gpt-5.6-sol", "GPT-5.6 Sol", "sol"],
+      ["openrouter/openai/gpt-5.6-sol", "GPT-5.6 Sol", "sol"],
+      ["gpt-5.6-sol:nitro", "GPT-5.6 Sol", "sol"],
     ] as const) {
       const html = renderToStaticMarkup(<ModelBadge model={id} />);
-      expect(html).toContain(`title="${id}"`);
+      expect(html).toContain('type="button"');
+      expect(html).toContain('aria-haspopup="dialog"');
+      expect(html).toContain('aria-expanded="false"');
+      expect(Array.from(html.matchAll(/>([^<]+)</g), (match) => match[1])).toEqual([label]);
+      expect(html).not.toContain("has-routes");
       expect(html).toContain(`model-${theme}`);
+      expect(html).toContain('class="brand-mark"');
       expect(html).toContain(`<span class="model-label">${label}</span>`);
     }
   });
 
+  test("every OpenAI model has the OpenAI logo", () => {
+    for (const id of ["o1", "openai/o4-mini", "o4-mini-deep-research", "davinci-002", "gpt-4.1"]) {
+      expect(renderToStaticMarkup(<ModelBadge model={id} />)).toContain('class="brand-mark"');
+    }
+    expect(renderToStaticMarkup(<ModelBadge model="olmo-3" />)).not.toContain("brand-mark");
+  });
+
   test("keeps variants distinct and strips transcript markup", () => {
-    expect(displayModelLabel("gpt-6.3-astra-preview")).toBe("gpt-6.3-astra-preview");
+    expect(displayModelLabel("gpt-6.3-astra-preview")).toBe("GPT-6.3 Astra Preview");
     expect(displayModelLabel("custom-gpt-6.3-astra")).toBe("custom-gpt-6.3-astra");
     expect(displayModelLabel("<model>gpt-6.3-astra</model>")).toBe("GPT-6.3 Astra");
     expect(displayModelLabel("  ")).toBeNull();
+  });
+
+  test("marks a badge only when its model came through more than one route", () => {
+    const badge = (...ids: string[]) =>
+      renderToStaticMarkup(
+        <ModelBadge
+          model="claude-opus-5-6"
+          recorded={ids.map((model) => ({ model, provider: null }))}
+        />,
+      );
+    expect(badge("claude-opus-5-6", "claude-opus-5-6[1m]")).not.toContain("has-routes");
+    expect(badge("claude-opus-5-6", "openrouter/anthropic/claude-opus-5.6")).toContain(
+      "has-routes",
+    );
+  });
+
+  test("a row with no recorded ID has nothing to open", () => {
+    const html = renderToStaticMarkup(<ModelBadge model="(unknown)" recorded={[]} />);
+    expect(html).toContain("(unknown)");
+    expect(html).not.toContain("<button");
   });
 
   test("palette highlights still point to the family name after formatting", () => {

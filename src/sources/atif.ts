@@ -52,6 +52,7 @@ const PARSER_WRITTEN_META_KEYS = new Set([
   "subagentFileRefs",
   "copiedContextSteps",
   "embeddedSubagents",
+  "model_routes",
 ]);
 
 const KNOWN_SCHEMA_VERSIONS = new Set([

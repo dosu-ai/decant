@@ -17,8 +17,8 @@ export async function copyTextToClipboard(value: string): Promise<void> {
   textarea.style.position = "fixed";
   textarea.style.opacity = "0";
   textarea.style.pointerEvents = "none";
-  document.body.append(textarea);
-  textarea.focus();
+  (returnFocus?.closest('[role="dialog"]') ?? document.body).append(textarea);
+  textarea.focus({ preventScroll: true });
   textarea.select();
   try {
     if (!document.execCommand("copy")) {
@@ -27,9 +27,9 @@ export async function copyTextToClipboard(value: string): Promise<void> {
         : new Error("Clipboard access is unavailable.");
     }
   } finally {
-    textarea.remove();
     if (returnFocus?.isConnected === true) {
       returnFocus.focus({ preventScroll: true });
     }
+    textarea.remove();
   }
 }

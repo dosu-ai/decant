@@ -1,6 +1,15 @@
 import type { Database } from "bun:sqlite";
 import { MESSAGE_METADATA_SQL } from "./message-storage.ts";
+import { modelLabel } from "./model-identity.ts";
 import { getSession, type SessionDetail } from "./query.ts";
+
+function markdownModel(recorded: string | null): string {
+  if (recorded == null || recorded === "") {
+    return "";
+  }
+  const label = modelLabel(recorded);
+  return label === recorded ? label : `${label} (\`${recorded}\`)`;
+}
 
 export function toMarkdown(detail: SessionDetail): string {
   const summary = detail.summary;
@@ -9,7 +18,7 @@ export function toMarkdown(detail: SessionDetail): string {
   out += `# ${title}\n\n`;
   out +=
     `- **tool:** ${summary.tool}\n` +
-    `- **model:** ${summary.model ?? ""}\n` +
+    `- **model:** ${markdownModel(summary.model)}\n` +
     `- **messages:** ${summary.message_count}\n` +
     `- **est. cost:** ${summary.usage_available ? `$${summary.estimated_cost_usd.toFixed(2)}` : "unavailable"}\n` +
     `- **started:** ${summary.started_at ?? ""}\n\n`;

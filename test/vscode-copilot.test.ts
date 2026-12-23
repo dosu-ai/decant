@@ -14,6 +14,7 @@ import { dirname, join } from "node:path";
 import { closeDb, openDb } from "../src/db.ts";
 import { facets, fileRefs } from "../src/enrich.ts";
 import { discover, discoverSourcePaths, type IngestConfig, sync } from "../src/ingest.ts";
+import type { RouteUsage } from "../src/model-provider.ts";
 import { listSessions } from "../src/query.ts";
 import {
   mcpBaseName,
@@ -330,6 +331,83 @@ describe("parseVscodeCopilotSession", () => {
       toolInput: { command: "rm -rf /tmp/example" },
     });
     expect(session.messages[2]?.blocks[0]).toMatchObject({ isError: true });
+  });
+
+  test("keeps the vendor VS Code put before a model that answered", () => {
+    const answer = [{ value: "Hello" }];
+    const routesOf = (request: Record<string, unknown>) => {
+      const { rawMeta } = parseVscodeCopilotSession("case", logWith(request)).session;
+      const routes = (rawMeta as { model_routes?: RouteUsage[] }).model_routes;
+      return routes?.map(({ model, provider }) => [model, provider]);
+    };
+    expect(routesOf({ modelId: "copilot/claude-sonnet-4.5", response: answer })).toEqual([
+      ["claude-sonnet-4.5", "copilot"],
+    ]);
+    expect(routesOf({ modelId: "example-vendor/group/example-model", response: answer })).toEqual([
+      ["example-model", "example-vendor"],
+    ]);
+    expect(routesOf({ modelId: "example-model", response: answer })).toBeUndefined();
+    expect(routesOf({ modelId: "openrouter/example-model", isCanceled: true })).toBeUndefined();
+    expect(
+      routesOf({
+        modelId: "copilot/gpt-5.6-sol",
+        isCanceled: true,
+        response: [{ kind: "mcpServersStarting", didStartServerIds: [] }],
+        promptTokens: 0,
+        completionTokens: 0,
+      }),
+    ).toBeUndefined();
+  });
+
+  test("records no usage for a canceled request that got no answer", () => {
+    const { session } = parseVscodeCopilotSession(
+      "case",
+      logWith({
+        modelId: "copilot/openrouter/openai/gpt-5.6-sol",
+        isCanceled: true,
+        response: [{ kind: "mcpServersStarting", didStartServerIds: [] }],
+        promptTokens: 0,
+        completionTokens: 0,
+      }),
+    );
+    const replies = session.messages.filter(({ role }) => role === "assistant");
+    expect(replies.map(({ usage }) => usage)).toEqual([null]);
+  });
+
+  test("does not let canceled requests pick the session's model", () => {
+    const request = (id: string, modelId: string, fields: object) => ({
+      requestId: id,
+      timestamp: 1_790_000_000_000,
+      message: { text: "hi", parts: [] },
+      modelId,
+      ...fields,
+    });
+    const canceled = { isCanceled: true, promptTokens: 0, completionTokens: 0, response: [] };
+    const parse = (...requests: object[]) =>
+      parseVscodeCopilotSession(
+        "case",
+        JSON.stringify({ version: 3, sessionId: "s", creationDate: 1_790_000_000_000, requests }),
+      ).session.model;
+    const twice = [
+      request("r2", "copilot/openrouter/openai/gpt-5.6-sol", canceled),
+      request("r3", "copilot/gpt-5.6-sol", canceled),
+    ];
+    const answered = request("r1", "copilot/gpt-5.4", { response: [{ value: "Hello" }] });
+    expect(parse(...twice, answered)).toBe("gpt-5.4");
+    expect(parse(...twice)).toBe("openrouter/openai/gpt-5.6-sol");
+    const tie = (id: string, modelId: string) =>
+      request(id, modelId, {
+        response: [{ value: "ok" }],
+        promptTokens: 10,
+        completionTokens: 1,
+      });
+    expect(
+      parse(
+        request("c1", "copilot/openrouter/openai/gpt-5.6-sol", canceled),
+        tie("r1", "copilot/gpt-5.4"),
+        tie("r2", "copilot/gpt-5.6-sol"),
+      ),
+    ).toBe("gpt-5.4");
   });
 
   test("keeps a request that never finished, using its last recorded usage", () => {

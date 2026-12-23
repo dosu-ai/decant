@@ -64,6 +64,7 @@ import {
   encodeBlockToolResult,
   encodeMessageRaw,
   MESSAGE_METADATA_SQL,
+  rawMetadata,
 } from "./message-storage.ts";
 import {
   type IngestIssueCode,
@@ -88,12 +89,15 @@ import { resolveProjectRemotes } from "./repo-remote.ts";
 import { purgeDeletedSearchText } from "./search-purge.ts";
 import {
   atifSubagentFiles,
+  deletedSha256,
   extendTombstoneToPathIdentity,
+  hashDeletedFile,
   inheritDeletedSessionTombstone,
   isDeletedAtifFile,
   isRenamedDeletedSession,
   tombstoneAtifRun,
   tombstoneUnusedIdentity,
+  withDeletedSha256,
 } from "./session-user-state.ts";
 import { parseAtifDocument } from "./sources/atif.ts";
 import {
@@ -176,7 +180,7 @@ export interface IngestConfig {
   sourcePaths?: string[];
 }
 
-export const INGEST_PIPELINE_REVISION = 27;
+export const INGEST_PIPELINE_REVISION = 33;
 
 export interface SyncReport {
   repriced?: number;
@@ -1809,7 +1813,7 @@ function syncAtifFile(db: Database, file: SourceFile): SessionSyncOutcome {
       prior != null &&
       prior.size === stats.size &&
       prior.mtime === mtimeSecs(stats) &&
-      prior.hash === changeKey &&
+      (prior.hash === changeKey || prior.hash?.startsWith(`${changeKey}|`) === true) &&
       prior.ingest_revision === INGEST_PIPELINE_REVISION
     ) {
       return { kind: "skipped" };
@@ -1871,7 +1875,13 @@ function syncAtifFile(db: Database, file: SourceFile): SessionSyncOutcome {
   };
   const rootSession = document.sessions.find((session) => session.key == null)?.parsed.session;
   if (rootSession != null && !tombstoneDeletedAtifId(db, preparedRoot, rootSession)) {
-    writeIngestSource(db, preparedRoot, null, "skipped_deleted");
+    const digest = stats.size > 0 ? hashDeletedFile(file.path) : null;
+    writeIngestSource(
+      db,
+      { ...preparedRoot, hash: withDeletedSha256(preparedRoot.hash, digest) },
+      null,
+      "skipped_deleted",
+    );
     return { kind: "tombstoned" };
   }
   const superseded =
@@ -2650,6 +2660,7 @@ interface AtifFileRefParent {
   spawnToolUseId: string | null;
   trajectoryId: string | null;
   sessionId: string | null;
+  legacyIds: readonly string[];
 }
 
 /** A subagent stored in its own file (Harbor's Terminus 2 writes each
@@ -2671,11 +2682,21 @@ function atifFileRefParents(rows: readonly SubagentRow[]): Map<string, AtifFileR
       if (path == null) {
         continue;
       }
+      const trajectoryId = asString(get(ref, "trajectoryId"));
+      const sessionId = asString(get(ref, "sessionId"));
+      const rawLegacy = get(ref, "ids");
+      const legacyIds =
+        trajectoryId == null && sessionId == null && Array.isArray(rawLegacy)
+          ? rawLegacy
+              .map((value) => asString(value))
+              .filter((value): value is string => value != null)
+          : [];
       const entry: AtifFileRefParent = {
         parent: row.source_session_id,
         spawnToolUseId: asString(get(ref, "spawnToolUseId")),
-        trajectoryId: asString(get(ref, "trajectoryId")),
-        sessionId: asString(get(ref, "sessionId")),
+        trajectoryId,
+        sessionId,
+        legacyIds,
       };
       const list = parents.get(path);
       if (list == null) {
@@ -2698,11 +2719,17 @@ function inferAtifSubagent(
   const childTrajectoryId = asString(get(meta, "trajectory_id"));
   const childSessionId = asString(get(meta, "session_id"));
   const fileRef =
-    candidates?.find((ref) =>
-      ref.trajectoryId != null && childTrajectoryId != null
-        ? ref.trajectoryId === childTrajectoryId
-        : ref.sessionId != null && ref.sessionId === childSessionId,
-    ) ?? candidates?.find((ref) => ref.trajectoryId == null && ref.sessionId == null);
+    candidates?.find((ref) => {
+      if (ref.trajectoryId != null || ref.sessionId != null) {
+        return ref.trajectoryId != null && childTrajectoryId != null
+          ? ref.trajectoryId === childTrajectoryId
+          : ref.sessionId != null && ref.sessionId === childSessionId;
+      }
+      return ref.legacyIds.some((id) => id === childTrajectoryId || id === childSessionId);
+    }) ??
+    candidates?.find(
+      (ref) => ref.trajectoryId == null && ref.sessionId == null && ref.legacyIds.length === 0,
+    );
   if (parent == null && fileRef == null) {
     return {
       isSubagent: false,
@@ -2803,7 +2830,11 @@ function isNoRecordsHash(hash: string | null): boolean {
 
 function matchesNoRecordsHash(hash: string | null, stats: BigIntStats): boolean {
   const expected = noRecordsHash(stats);
-  return hash === expected || hash?.startsWith(`${expected}${MOVED_FROM}`) === true;
+  return (
+    hash === expected ||
+    hash?.startsWith(`${expected}${MOVED_FROM}`) === true ||
+    hash?.startsWith(`${expected}|`) === true
+  );
 }
 
 const MOVED_FROM = ":moved-from:";
@@ -2813,7 +2844,12 @@ function originBeforeMove(hash: string | null): string | null {
     return null;
   }
   const at = hash.indexOf(MOVED_FROM);
-  return at < 0 ? null : hash.slice(at + MOVED_FROM.length);
+  if (at < 0) {
+    return null;
+  }
+  const tail = hash.slice(at + MOVED_FROM.length);
+  const bar = tail.indexOf("|");
+  return bar < 0 ? tail : tail.slice(0, bar);
 }
 
 interface KeptOutcome {
@@ -2862,13 +2898,17 @@ function keepArchivedSessionInTx(
   const hasIssues =
     queryRow(db, "SELECT 1 FROM ingest_issue WHERE source_path = ?1 LIMIT 1", [path]) != null;
   const origin = originBeforeMove(source?.hash ?? null) ?? movedFrom;
+  const baseHash =
+    origin == null || origin === path ? prepared.hash : `${prepared.hash}${MOVED_FROM}${origin}`;
+  const isDeleted = source?.status === "skipped_deleted";
+  const finalHash = isDeleted
+    ? withDeletedSha256(baseHash, prepared.size > 0 ? hashDeletedFile(path) : null)
+    : baseHash;
   writeIngestSource(
     db,
-    origin == null || origin === path
-      ? prepared
-      : { ...prepared, hash: `${prepared.hash}${MOVED_FROM}${origin}` },
+    { ...prepared, hash: finalHash },
     sessionId,
-    source?.status === "skipped_deleted" ? "skipped_deleted" : hasIssues ? "ok_with_issues" : "ok",
+    isDeleted ? "skipped_deleted" : hasIssues ? "ok_with_issues" : "ok",
   );
   const changed = movedFrom != null || issues.length > 0 || source?.unparsed === 1;
   return { kind: "kept", changedSessionId: changed ? sessionId : null, issues };
@@ -2924,23 +2964,36 @@ function followDeletedNoRecordsMove(db: Database, prepared: Prepared): string | 
   if (target != null && (target.session_id != null || target.status === "skipped_deleted")) {
     return null;
   }
-  const origins = queryRows<{ path: string; hash: string | null }>(
+  const candidates = queryRows<{ path: string; hash: string | null }>(
     db,
     `SELECT path, hash FROM ingest_source
       WHERE tool = ?1 AND session_id IS NULL AND status = 'skipped_deleted'
         AND size = ?2 AND path != ?3 AND hash IS NOT NULL`,
     [tool, prepared.size, path],
-  ).filter(
-    (row) =>
-      (row.hash === expectedHash ||
-        row.hash?.startsWith(`${expectedHash}${MOVED_FROM}`) === true) &&
-      !existsSync(row.path),
-  );
+  ).filter((row) => !existsSync(row.path));
+  if (candidates.length === 0) {
+    return null;
+  }
+  const digest = prepared.size > 0 ? hashDeletedFile(path) : null;
+  const origins = candidates.filter((row) => {
+    const oldDigest = deletedSha256(row.hash);
+    if (prepared.size > 0 && oldDigest != null) {
+      return digest != null && oldDigest === digest;
+    }
+    return (
+      row.hash === expectedHash ||
+      row.hash?.startsWith(`${expectedHash}${MOVED_FROM}`) === true ||
+      row.hash?.startsWith(`${expectedHash}|`) === true
+    );
+  });
   const origin = origins[0];
-  if (origin == null || origins.length > 1) {
+  if (origin == null || (prepared.size === 0 && origins.length > 1)) {
     return null;
   }
   deleteSourceRecords(db, path);
+  for (const extra of origins.slice(1)) {
+    deleteSourceRecords(db, extra.path);
+  }
   runStatement(db, "DELETE FROM ingest_checkpoint WHERE path = ?1", [origin.path]);
   runStatement(db, "UPDATE ingest_source SET path = ?2 WHERE path = ?1", [origin.path, path]);
   runStatement(db, "UPDATE ingest_issue SET source_path = ?2 WHERE source_path = ?1", [
@@ -3071,7 +3124,16 @@ function writeIngestedFileInTx(
   if (sessionId == null) {
     runStatement(db, "DELETE FROM ingest_issue WHERE source_path = ?1", [prepared.file.path]);
     runStatement(db, "DELETE FROM ingest_checkpoint WHERE path = ?1", [prepared.file.path]);
-    writeIngestSource(db, prepared, null, "skipped_deleted");
+    const digest =
+      prepared.size > 0 && !prepared.file.path.includes("#")
+        ? hashDeletedFile(prepared.file.path)
+        : null;
+    writeIngestSource(
+      db,
+      { ...prepared, hash: withDeletedSha256(prepared.hash, digest) },
+      null,
+      "skipped_deleted",
+    );
     bumpSyncStateGeneration(db, SYNC_STATE_DERIVED_PENDING);
     return { kind: "tombstoned" };
   }
@@ -3928,9 +3990,11 @@ function writeSession(
           oldMsg.output_tokens !== outTok ||
           oldMsg.cache_read_tokens !== cacheReadTok ||
           oldMsg.cache_creation_tokens !== cacheCreateTok;
-        if (metaChanged || !rawUnchanged) {
+        const rawMeta =
+          rawUnchanged && oldMsg.raw_meta != null ? rawMetadata(message.raw) : oldMsg.raw_meta;
+        if (metaChanged || !rawUnchanged || rawMeta !== oldMsg.raw_meta) {
           const storedRaw = rawUnchanged
-            ? { raw: oldMsg.raw, rawMeta: oldMsg.raw_meta, rawBytes: oldMsg.raw_bytes }
+            ? { raw: oldMsg.raw, rawMeta, rawBytes: oldMsg.raw_bytes }
             : encodeMessageRaw(rawJson, message.raw);
           const changed =
             metaChanged ||

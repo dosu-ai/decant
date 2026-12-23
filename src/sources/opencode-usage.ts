@@ -127,6 +127,7 @@ export function legacyAssistantUsage(
 export interface LegacyRowUsage {
   usage: TokenUsage | null;
   modelId: string | null;
+  providerId: string | null;
   cost: number | null;
 }
 
@@ -164,6 +165,7 @@ export function migratedUsage(
     const entry: LegacyRowUsage = {
       usage: legacyAssistantUsage(info, partsByMessage.get(message.id) ?? [], version),
       modelId: asString(info.modelID),
+      providerId: asString(info.providerID),
       cost: typeof info.cost === "number" && Number.isFinite(info.cost) ? info.cost : null,
     };
     assistants.set(message.id, entry);

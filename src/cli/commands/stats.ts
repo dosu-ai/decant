@@ -1,6 +1,7 @@
 import type { Command } from "commander";
 import { parseFileOperation } from "../../distill.ts";
 import type { Operation } from "../../enrich.ts";
+import { modelRowLabel } from "../../model-identity.ts";
 import { search } from "../../query.ts";
 import {
   byDimension,
@@ -79,7 +80,9 @@ export function registerStatsCommands(ctx: CliContext): void {
           (archive) => {
             if (commandOptions.by != null) {
               const rows = byDimension(archive.db, commandOptions.by);
-              ctx.output(rows, () => rows.map((row) => `${row.key}\t${row.sessions}`).join("\n"));
+              const name =
+                commandOptions.by === "model" ? modelRowLabel : (row: { key: string }) => row.key;
+              ctx.output(rows, () => rows.map((row) => `${name(row)}\t${row.sessions}`).join("\n"));
             } else {
               const row = totals(archive.db);
               ctx.output(row, () => `sessions:   ${row.sessions}\nmessages:   ${row.messages}\n`);

@@ -1396,8 +1396,11 @@ describe("text an earlier release left behind", () => {
     expect(withArchive(config, marks)).toEqual(before);
   });
 
-  test("stays away, and marks stay, when the upgrade re-reads every source", () => {
-    const { config } = writeClaudeSources();
+  test.each([
+    ["as they were", false],
+    ["emptied", true],
+  ])("stays away, and marks stay, when the upgrade re-reads sources left %s", (_, emptied) => {
+    const { config, deletedPath, childPath, keptPath } = writeClaudeSources();
     const marks = (db: Database): unknown =>
       db
         .query(
@@ -1421,8 +1424,15 @@ describe("text an earlier release left behind", () => {
       db.exec("UPDATE ingest_source SET ingest_revision = 1");
       return { marks: marks(db), messages: messages(db) };
     });
+    if (emptied) {
+      for (const path of [deletedPath, childPath, keptPath]) {
+        writeFileSync(path, "");
+      }
+    }
     withArchive(config, (db) => {
-      expect(sync(db, config)).toMatchObject({ ingested: 1, skipped: 2 });
+      expect(sync(db, config)).toMatchObject(
+        emptied ? { ingested: 0, skipped: 3 } : { ingested: 1, skipped: 2 },
+      );
       expect(leftovers(db)).toEqual({});
       expect({ marks: marks(db), messages: messages(db) }).toEqual(before);
     });
@@ -1690,6 +1700,42 @@ describe("db vacuum after a delete", () => {
       closeDb(reader);
     }
   }, 15_000);
+});
+
+test("no source brings text back when its deleted files are emptied and read again", () => {
+  const root = join(workDir, "emptied-sources");
+  const config: IngestConfig = stageFixtures(root, goldenMeta.fixtures);
+  const db = openDb(join(root, "archive.db"));
+  sync(db, config);
+  const recorded = db.query("SELECT DISTINCT tool, path FROM ingest_source").all() as {
+    tool: string;
+    path: string;
+  }[];
+  expect(new Set(recorded.map(({ tool }) => tool)).size).toBe(10);
+  for (let next = nextSession(db); next != null; next = nextSession(db)) {
+    setSessionUserState(db, next, "deleted");
+  }
+  const files = new Map(
+    recorded
+      .map(({ path }) => (existsSync(path) ? path : path.slice(0, path.lastIndexOf("#"))))
+      .map((path) => [path, readFileSync(path)]),
+  );
+  const readAgain = (): void => {
+    db.exec("UPDATE ingest_source SET ingest_revision = 1");
+    sync(db, config);
+    expect(tablesWithRows(db)).toEqual(TABLES_KEPT_AFTER_DELETING_EVERYTHING);
+  };
+
+  for (const path of files.keys()) {
+    writeFileSync(path, "");
+  }
+  sync(db, config);
+  readAgain();
+  for (const [path, content] of files) {
+    writeFileSync(path, content);
+  }
+  readAgain();
+  closeDb(db);
 });
 
 test("deleting every session clears the text of every source", () => {

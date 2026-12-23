@@ -49,6 +49,8 @@ export function digest(value: string): string {
 
 const MODEL_SIGNAL_KEY = "signal:cost-concentration";
 
+const TEXT_COLUMNS = ["title", "detail", "suggestion", "prompt"] as const;
+
 interface ArchivedNames {
   printed: Set<string>;
   inKeys: Set<string>;
@@ -103,7 +105,7 @@ function archivedNames(db: Database): ArchivedNames {
 export function deleteSignalsWithoutSource(db: Database): void {
   const signals = db
     .query(
-      `SELECT key, concat_ws(char(10), title, detail, suggestion, prompt) AS text
+      `SELECT key, concat_ws(char(10), ${TEXT_COLUMNS.join(", ")}) AS text
          FROM recommendation WHERE kind = 'signal'`,
     )
     .all() as { key: string; text: string }[];
@@ -116,11 +118,33 @@ export function deleteSignalsWithoutSource(db: Database): void {
     for (const { key, text } of signals) {
       if (!hasSource(key, text, names)) {
         remove.run(key);
+      } else {
+        replaceNames(db, key, namesOfDeletedModels(key, text, names));
       }
     }
   } finally {
     remove.finalize();
   }
+}
+
+/** Names of a model that only deleted sessions reached by that route. */
+function namesOfDeletedModels(key: string, text: string, { printed }: ArchivedNames): string[] {
+  return key === MODEL_SIGNAL_KEY ? quotedNames(text).filter((name) => !printed.has(name)) : [];
+}
+
+function replaceNames(db: Database, key: string, models: readonly string[]): void {
+  const set = TEXT_COLUMNS.map((column) => `${column} = replace(${column}, ?2, ?3)`).join(", ");
+  for (const model of models) {
+    db.query(`UPDATE recommendation SET ${set} WHERE key = ?1`).run(
+      key,
+      `"${model}"`,
+      quoted(canonicalModelId(model)),
+    );
+  }
+}
+
+function quotedNames(text: string): string[] {
+  return [...text.matchAll(/"([^"]*)"/g)].map(([, name = ""]) => name);
 }
 
 function hasSource(key: string, text: string, { printed, inKeys }: ArchivedNames): boolean {
@@ -130,6 +154,6 @@ function hasSource(key: string, text: string, { printed, inKeys }: ArchivedNames
     (key === MODEL_SIGNAL_KEY && printed.has(canonicalModelId(quotedName)));
   return (
     (name == null || inKeys.has(name) || inKeys.has(name.replace(KEY_SCOPE_SUFFIX, ""))) &&
-    [...text.matchAll(/"([^"]*)"/g)].every(([, quotedName = ""]) => isArchived(quotedName))
+    quotedNames(text).every(isArchived)
   );
 }

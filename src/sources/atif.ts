@@ -99,7 +99,8 @@ export interface ParsedAtifDocument {
 export interface AtifFileRef {
   path: string;
   spawnToolUseId: string | null;
-  ids: string[];
+  trajectoryId: string | null;
+  sessionId: string | null;
 }
 
 interface Node {
@@ -433,7 +434,8 @@ function parseTrajectory(node: Node, identity: TrajectoryIdentity): ParsedSessio
             fileRefs.push({
               path: resolveRef(path, identity.options.sourcePath),
               spawnToolUseId: callId,
-              ids: [id, asString(get(ref, "session_id"))].flatMap((value) => nonEmpty(value) ?? []),
+              trajectoryId: nonEmpty(id),
+              sessionId: nonEmpty(asString(get(ref, "session_id"))),
             });
           }
         }
@@ -648,7 +650,8 @@ function rawMeta(
     meta.subagentFileRefs = fileRefs.map((ref) => ({
       path: ref.path,
       spawnToolUseId: ref.spawnToolUseId,
-      ids: ref.ids,
+      trajectoryId: ref.trajectoryId,
+      sessionId: ref.sessionId,
     }));
   }
   if (copied > 0) {

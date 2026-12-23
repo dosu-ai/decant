@@ -495,9 +495,13 @@ describe("deleting a session", () => {
       steps: [{ step_id: 1, source: "user", message: text }],
       ...fields,
     });
-    const refersTo = (path: string): object => ({
+    const refersTo = (
+      path: string,
+      named: object = { session_id: "summary-run" },
+      text: string = DELETED.reply,
+    ): object => ({
       steps: [
-        { step_id: 1, source: "user", message: DELETED.reply },
+        { step_id: 1, source: "user", message: text },
         {
           step_id: 2,
           source: "agent",
@@ -508,7 +512,7 @@ describe("deleting a session", () => {
               {
                 source_call_id: "call-1",
                 content: "done",
-                subagent_trajectory_ref: [{ trajectory_path: path, session_id: "summary-run" }],
+                subagent_trajectory_ref: [{ trajectory_path: path, ...named }],
               },
             ],
           },
@@ -613,6 +617,24 @@ describe("deleting a session", () => {
       });
     });
 
+    test("a remaining copy keeps its session, and its updates, when the original goes", () => {
+      withAtif(({ db, dir, write, ids, resync }) => {
+        const paths = ["trajectory.json", "copy.json"].map((name) => join(dir, name));
+        const time = new Date("2026-01-01T00:00:00Z");
+        for (const path of paths) {
+          writeFileSync(path, JSON.stringify(trajectory("kept", { session_id: "run-1" })));
+          utimesSync(path, time, time);
+        }
+        resync();
+        setSessionUserState(db, sessionId(db, "run-1"), "deleted");
+        db.exec("UPDATE ingest_source SET ingest_revision = ingest_revision - 1");
+        resync();
+        expect(ids()).toEqual(["run-1/copy"]);
+        write("copy.json", trajectory("updated", { session_id: "run-1" }));
+        expect(columnsHolding(db, "updated")).toContain("block.text");
+      });
+    });
+
     test("another file with the same size and time is imported", () => {
       withAtif(({ dir, write, ids, db, resync }) => {
         const deleted = join(dir, "trajectory.json");
@@ -627,6 +649,50 @@ describe("deleting a session", () => {
         utimesSync(other, time, time);
         write("unrelated.json", trajectory("three", { trajectory_id: "unrelated" }));
         expect(ids()).toEqual([expect.stringMatching(/^other-/), "unrelated"]);
+      });
+    });
+
+    test("a new run with the size and time of a deleted file that is gone is imported", () => {
+      withAtif(({ dir, ids, db, resync }) => {
+        const deleted = join(dir, "one.json");
+        const other = join(dir, "two.json");
+        const time = new Date("2026-01-01T00:00:00Z");
+        const add = (path: string, id: string): void => {
+          writeFileSync(path, JSON.stringify(trajectory(id, { session_id: id })));
+          utimesSync(path, time, time);
+          resync();
+        };
+        add(deleted, "one");
+        setSessionUserState(db, sessionId(db, "one"), "deleted");
+        rmSync(deleted);
+        add(other, "two");
+        expect(ids()).toEqual(["two"]);
+      });
+    });
+
+    test("a moved file does not replace a remaining session that has its run ID", () => {
+      withAtif(({ db, dir, write, remove, ids, resync }) => {
+        const run = { session_id: "run-1" };
+        write("kept.json", trajectory("kept", { trajectory_id: "run-1" }));
+        write("trajectory.json", trajectory(DELETED.prompt, { trajectory_id: "one", ...run }));
+        remove("one");
+        write("trajectory.json", trajectory(DELETED.prompt, run));
+        const kept = rowsOf(db, sessionId(db, "run-1"));
+        renameSync(join(dir, "trajectory.json"), join(dir, "moved.json"));
+        resync();
+        expect({ left: leftovers(db), ids: ids() }).toEqual({ left: {}, ids: ["run-1"] });
+        expect(rowsOf(db, sessionId(db, "run-1"))).toEqual(kept);
+      });
+    });
+
+    test("a deleted subagent file stays away when a remaining session names its path for another", () => {
+      withAtif(({ db, write, remove, ids }) => {
+        write("doomed.json", parentOf("summary.json"));
+        remove("doomed");
+        const named = refersTo("summary.json", { session_id: "another-run" }, "kept");
+        write("kept.json", trajectory("", { trajectory_id: "kept", ...named }));
+        write("summary.json", subagent);
+        expect({ left: leftovers(db), ids: ids() }).toEqual({ left: {}, ids: ["kept"] });
       });
     });
 
@@ -752,6 +818,29 @@ describe("deleting a session", () => {
           }),
         );
         write("doomed.json", parentOf("summary.json"));
+        expect(ids()).toEqual(["kept", "kept:child"]);
+      });
+    });
+
+    test.each([
+      ["another trajectory of the same run", { trajectory_id: "x", session_id: "kept-run" }],
+      ["a run whose ID is the trajectory ID", { session_id: "kept" }],
+    ])("a remaining session stays when the deleted file names %s at its path", (_, named) => {
+      withAtif(({ write, remove, ids }) => {
+        write("doomed.json", trajectory(DELETED.prompt, { trajectory_id: "doomed" }));
+        remove("doomed");
+        write(
+          "summary.json",
+          trajectory("kept", {
+            trajectory_id: "kept",
+            session_id: "kept-run",
+            subagent_trajectories: [trajectory("kept", { trajectory_id: "child" })],
+          }),
+        );
+        write(
+          "doomed.json",
+          trajectory("", { trajectory_id: "doomed", ...refersTo("summary.json", named) }),
+        );
         expect(ids()).toEqual(["kept", "kept:child"]);
       });
     });
@@ -1017,8 +1106,10 @@ describe("recommendations about a deleted session", () => {
                  'implemented', 'user', 'mine')`,
       );
       setSessionUserState(db, 2, "deleted");
-      expect(db.query("SELECT key FROM recommendation").all()).toHaveLength(
-        outcome === "stay" ? 1 : 0,
+      expect(db.query("SELECT title, note FROM recommendation").all()).toEqual(
+        outcome === "stay"
+          ? [{ title: '60% of spend is on "claude-sonnet-4-5"', note: "mine" }]
+          : [],
       );
     });
   });
@@ -1157,6 +1248,49 @@ describe("text an earlier release left behind", () => {
     });
   });
 
+  test.each([
+    ["stays, without the deleted name,", "claude-sonnet-4-5", 36],
+    ["stays, without the deleted name,", "claude-sonnet-4-5", 40],
+    ["goes", "claude-opus-4-1", 36],
+  ])("a mark on a model %s when %s is left in a version %d archive", (outcome, left, version) => {
+    const { config } = writeClaudeSources();
+    const route = `${DELETED.server}/anthropic/claude-sonnet-4-5-20250929`;
+    withArchive(config, (db) => {
+      sync(db, config);
+      deleteAsVersion36Did(db, "doomed");
+      db.query("UPDATE session_model_usage SET model = ?1").run(left);
+      db.query("UPDATE session SET model = ?1").run(left);
+      db.exec("DELETE FROM recommendation");
+      db.query(
+        `INSERT INTO recommendation(key, kind, title, prompt, status, status_source, note)
+         VALUES ('signal:cost-concentration', 'signal', ?1, ?1, 'implemented', 'user', 'mine')`,
+      ).run(`Spend is on "${route}"`);
+      db.query(
+        `WITH RECURSIVE v(n) AS (VALUES (37) UNION SELECT n + 1 FROM v WHERE n < 40)
+         INSERT INTO schema_migrations(version, applied_at)
+         SELECT n, datetime('now') FROM v WHERE n <= ?1`,
+      ).run(version);
+    });
+    withArchive(config, (db) => {
+      const text = `Spend is on "${left}"`;
+      expect(
+        db.query("SELECT title, prompt, status, status_source, note FROM recommendation").all(),
+      ).toEqual(
+        outcome === "goes"
+          ? []
+          : [
+              {
+                title: text,
+                prompt: text,
+                status: "implemented",
+                status_source: "user",
+                note: "mine",
+              },
+            ],
+      );
+    });
+  });
+
   test("leaves every recommendation about a remaining session as the user marked it", () => {
     const { config } = writeClaudeSources();
     const longFile = `src/${"nested/".repeat(20)}hot.ts`;
@@ -1221,6 +1355,38 @@ describe("text an earlier release left behind", () => {
       ]),
     );
     expect(withArchive(config, marks)).toEqual(before);
+  });
+
+  test("stays away, and marks stay, when the upgrade re-reads every source", () => {
+    const { config } = writeClaudeSources();
+    const marks = (db: Database): unknown =>
+      db
+        .query(
+          `SELECT key, status, status_source, note FROM recommendation
+            WHERE note = 'mine' ORDER BY key`,
+        )
+        .all();
+    const messages = (db: Database): unknown =>
+      db.query("SELECT session_id, seq, role FROM message ORDER BY session_id, seq").all();
+    const before = withArchive(config, (db) => {
+      sync(db, config);
+      const mark = db.prepare(
+        `INSERT OR REPLACE INTO recommendation(key, kind, title, status, status_source, note)
+         VALUES (?1, 'signal', ?2, 'implemented', 'user', 'mine')`,
+      );
+      mark.run("signal:cost-concentration", '80% of spend is on "claude-opus-4-7"');
+      mark.run("signal:abandoned-rate", "Sessions end abandoned");
+      mark.run("signal:search-heavy", 'Searches in "/work/kept"');
+      mark.finalize();
+      deleteAsVersion36Did(db, "doomed");
+      db.exec("UPDATE ingest_source SET ingest_revision = 1");
+      return { marks: marks(db), messages: messages(db) };
+    });
+    withArchive(config, (db) => {
+      expect(sync(db, config)).toMatchObject({ ingested: 1, skipped: 2 });
+      expect(leftovers(db)).toEqual({});
+      expect({ marks: marks(db), messages: messages(db) }).toEqual(before);
+    });
   });
 
   test("goes from archives an earlier commit of this migration opened", () => {

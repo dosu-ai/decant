@@ -41,10 +41,14 @@ export interface DeletedSessionLineageContext {
   atifSubagentFiles?: readonly AtifSubagentFile[];
 }
 
+interface AtifIds {
+  trajectoryId: string | null;
+  sessionId: string | null;
+}
+
 /** A file and the IDs that the trajectory naming it gives for its content. */
-interface AtifSubagentFile {
+interface AtifSubagentFile extends AtifIds {
   path: string;
-  ids: readonly string[];
 }
 
 export interface AtifFile {
@@ -183,15 +187,18 @@ export function isRenamedDeletedSession(
  * not tell.
  */
 export function isDeletedAtifFile(db: Database, file: AtifFile): boolean {
-  const isTombstoned = (key: string): boolean =>
-    isDeletedSessionIdentity(db, ATIF_FILE_TOMBSTONE_TOOL, key);
-  const { runId, ids } = atifIds(file.rawMeta);
+  const ids = atifIds(file.rawMeta);
+  const isDeletedRunOf = (path: string): boolean =>
+    ids.sessionId != null &&
+    isDeletedSessionIdentity(db, ATIF_FILE_TOMBSTONE_TOOL, atifRunKey(path, ids.sessionId));
   return (
-    (runId != null && isTombstoned(atifRunKey(file.path, runId))) ||
+    isDeletedRunOf(file.path) ||
     (!file.hasOwnId && isDeletedAtifPath(db, file.path)) ||
-    isMovedFromDeletedAtifPath(db, file) ||
-    (ids.some((id) => isTombstoned(atifSubagentKey(file.path, id))) &&
-      !isNamedAsAtifSubagent(db, file.path))
+    deletedAtifPathsWithSameContent(db, file).some((other) =>
+      file.hasOwnId ? isDeletedRunOf(other) : !existsSync(other),
+    ) ||
+    (deletedAtifSubagents(db, file.path).some((deleted) => isSameTrajectory(deleted, ids)) &&
+      !isNamedAsAtifSubagent(db, file.path, ids))
   );
 }
 
@@ -206,43 +213,62 @@ function isDeletedAtifPath(db: Database, path: string): boolean {
   );
 }
 
-function isMovedFromDeletedAtifPath(db: Database, { path, size, hash }: AtifFile): boolean {
-  const sameContent = db
+/** The other paths where a deleted file had this one's size and modification time. */
+function deletedAtifPathsWithSameContent(db: Database, { path, size, hash }: AtifFile): string[] {
+  const deleted = db
     .query(
       `SELECT path FROM ingest_source
         WHERE session_id IS NULL AND tool = 'atif' AND status = 'skipped_deleted'
-          AND size = ?1 AND hash = ?2 AND path != ?3`,
+          AND size = ?1 AND hash = ?2 AND path != ?3
+          AND NOT EXISTS (SELECT 1 FROM ingest_source
+                           WHERE path = ?3 AND session_id IS NOT NULL)`,
     )
     .all(size, hash, path) as { path: string }[];
-  return sameContent.some(
-    (old) => atifDocumentPath(old.path) === old.path && !existsSync(old.path),
-  );
+  return deleted.map((old) => old.path).filter((old) => atifDocumentPath(old) === old);
 }
 
-function isNamedAsAtifSubagent(db: Database, path: string): boolean {
-  return (
-    db
-      .query(
-        `SELECT 1 FROM session s, json_each(s.raw_meta, '$.subagentFileRefs') ref
-          WHERE s.tool = 'atif' AND s.raw_meta IS NOT NULL
-            AND json_extract(ref.value, '$.path') = ?1
-          LIMIT 1`,
-      )
-      .get(path) != null
-  );
+/** A reference that gives no IDs names whichever file is at its path. */
+function isNamedAsAtifSubagent(db: Database, path: string, ids: AtifIds): boolean {
+  const refs = db
+    .query(
+      `SELECT ref.value AS ref FROM session s, json_each(s.raw_meta, '$.subagentFileRefs') ref
+        WHERE s.tool = 'atif' AND s.raw_meta IS NOT NULL
+          AND json_extract(ref.value, '$.path') = ?1`,
+    )
+    .all(path) as { ref: string }[];
+  return refs
+    .map(({ ref }) => atifReferenceIds(JSON.parse(ref)))
+    .some(
+      (named) =>
+        (named.trajectoryId == null && named.sessionId == null) || isSameTrajectory(named, ids),
+    );
 }
 
 export function tombstoneAtifRun(db: Database, path: string, rawMeta: unknown): void {
-  const { runId } = atifIds(rawMeta);
-  if (runId != null && atifDocumentPath(path) === path) {
-    tombstoneAtifKeys(db, [atifRunKey(path, runId)]);
+  const { sessionId } = atifIds(rawMeta);
+  if (sessionId != null && atifDocumentPath(path) === path) {
+    tombstoneAtifKeys(db, [atifRunKey(path, sessionId)]);
   }
 }
 
-function atifIds(rawMeta: unknown): { runId: string | null; ids: string[] } {
+function atifIds(rawMeta: unknown): AtifIds {
   const meta = recordValue(rawMeta);
-  const runId = stringValue(meta?.session_id);
-  return { runId, ids: [stringValue(meta?.trajectory_id), runId].flatMap((id) => id ?? []) };
+  return {
+    trajectoryId: stringValue(meta?.trajectory_id),
+    sessionId: stringValue(meta?.session_id),
+  };
+}
+
+function atifReferenceIds(ref: unknown): AtifIds {
+  const { trajectoryId, sessionId } = recordValue(ref) ?? {};
+  return { trajectoryId: stringValue(trajectoryId), sessionId: stringValue(sessionId) };
+}
+
+/** Several trajectories can share a `session_id`, so it decides only when one side lacks a `trajectory_id`. */
+function isSameTrajectory(named: AtifIds, file: AtifIds): boolean {
+  return named.trajectoryId != null && file.trajectoryId != null
+    ? named.trajectoryId === file.trajectoryId
+    : named.sessionId != null && named.sessionId === file.sessionId;
 }
 
 /** An embedded trajectory's path is its file's path, `#`, and a key. */
@@ -274,9 +300,8 @@ export function atifSubagentFiles(rawMeta: unknown, sourcePath: string): AtifSub
   const folder = `${dirname(atifDocumentPath(sourcePath))}${sep}`;
   return (Array.isArray(refs) ? refs : []).flatMap((ref) => {
     const path = stringValue(recordValue(ref)?.path);
-    const ids = recordValue(ref)?.ids;
-    return path?.startsWith(folder) && !path.split(sep).includes("..") && Array.isArray(ids)
-      ? [{ path, ids: ids.flatMap((id) => stringValue(id) ?? []) }]
+    return path?.startsWith(folder) && !path.split(sep).includes("..")
+      ? [{ path, ...atifReferenceIds(ref) }]
       : [];
   });
 }
@@ -477,7 +502,9 @@ function tombstoneAtifRuns(db: Database, sessionIds: string): AtifSubagentFile[]
 function tombstoneAtifSubagentFiles(db: Database, files: readonly AtifSubagentFile[]): void {
   tombstoneAtifKeys(
     db,
-    files.flatMap(({ path, ids }) => ids.map((id) => atifSubagentKey(path, id))),
+    files
+      .filter(({ trajectoryId, sessionId }) => trajectoryId != null || sessionId != null)
+      .map(atifSubagentKey),
   );
 }
 
@@ -489,8 +516,23 @@ function tombstoneAtifKeys(db: Database, keys: readonly string[]): void {
   );
 }
 
-function atifSubagentKey(path: string, id: string): string {
-  return JSON.stringify(["subagent", path, id]);
+function atifSubagentKey({ path, trajectoryId, sessionId }: AtifSubagentFile): string {
+  return JSON.stringify(["subagent", path, trajectoryId, sessionId]);
+}
+
+function deletedAtifSubagents(db: Database, path: string): AtifIds[] {
+  const prefix = `${JSON.stringify(["subagent", path]).slice(0, -1)},`;
+  const keys = db
+    .query(
+      `SELECT source_session_id AS key FROM session_user_state
+        WHERE tool = ?1 AND state = 'deleted'
+          AND source_session_id >= ?2 AND source_session_id < ?2 || char(0x10ffff)`,
+    )
+    .all(ATIF_FILE_TOMBSTONE_TOOL, prefix) as { key: string }[];
+  return keys.map(({ key }) => {
+    const [, , trajectoryId, sessionId] = JSON.parse(key) as (string | null)[];
+    return { trajectoryId: trajectoryId ?? null, sessionId: sessionId ?? null };
+  });
 }
 
 function atifRunKey(path: string, runId: string): string {
@@ -591,15 +633,15 @@ function providerLineageDescendants(
       ...claudeSpawnTombstoneKeys(rootSourceSessionId, ownedClaudeSpawnIds.get(row.id) ?? []),
     );
   };
+  const idsOf = (row: ProviderLineageSessionIdentity): AtifIds =>
+    atifIds(JSON.parse(row.raw_meta ?? "null"));
   const isUnlinkedSubagentFile = (row: ProviderLineageSessionIdentity): boolean =>
     row.parent_session_id == null &&
     row.raw_meta != null &&
     boundary.atifSubagentFiles.some(
-      ({ path, ids }) =>
-        path === row.source_path &&
-        atifIds(JSON.parse(row.raw_meta ?? "null")).ids.some((id) => ids.includes(id)) &&
-        !isNamedAsAtifSubagent(db, path),
-    );
+      (named) => named.path === row.source_path && isSameTrajectory(named, idsOf(row)),
+    ) &&
+    !isNamedAsAtifSubagent(db, row.source_path ?? "", idsOf(row));
   for (const row of rows) {
     if (row.source_session_id === sourceSessionId || isUnlinkedSubagentFile(row)) {
       add(row);

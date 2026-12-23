@@ -670,16 +670,20 @@ recognizes a deleted trajectory by its IDs. It stays deleted when:
 
 - the file keeps its `trajectory_id`, or keeps its `session_id` at the same path
 - the file loses both IDs at the same path
-- the file is moved or renamed, if a sync sees it before its content changes
+- the file is moved or renamed, keeps its modification time, and no other file
+  takes its old path before the next sync
 
 A subagent stored in its own file stays deleted with the session that started
 it, even if the file arrives later. This needs both files to be in the same
 folder or below it, and the reference to give the subagent's `trajectory_id` or
-`session_id`, as Harbor does.
+`session_id`, as Harbor does. When the reference and the file both have a
+`trajectory_id`, Decant compares only those.
 
 Decant imports any other ATIF content as new. That includes a copy without IDs,
 and an embedded trajectory that you deleted on its own and that later appears
-under another `trajectory_id` or at another position.
+under another `trajectory_id` or at another position. For a trajectory deleted
+with Decant 0.19.0 or earlier, it also includes a file that loses its
+`trajectory_id` before the first sync after you upgrade.
 
 SQLite can leave deleted transcript text recoverable in freed pages until
 `decant db vacuum` rewrites the archive. The command merges the full-text index,

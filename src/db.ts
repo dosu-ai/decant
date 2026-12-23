@@ -11,6 +11,7 @@ import {
 } from "node:fs";
 import { getDecantLogger } from "./logging.ts";
 import { formatMcpServer, mcpServerOrigin } from "./mcp-names.ts";
+import { canonicalModelId } from "./model-identity.ts";
 import schemaSql from "./schema.sql" with { type: "text" };
 import {
   buildSchemaManifest,
@@ -27,7 +28,7 @@ import {
   SYNC_STATE_RECOMMENDATIONS_PENDING,
 } from "./sync-state.ts";
 
-export const LATEST_SCHEMA_VERSION = 40;
+export const LATEST_SCHEMA_VERSION = 41;
 
 const logger = getDecantLogger("db");
 let expectedSchemaManifest: SchemaManifest | null = null;
@@ -1064,6 +1065,23 @@ function migrate(db: Database, current: number): void {
         "INSERT INTO schema_migrations (version, applied_at) VALUES (40, datetime('now'))",
       ).run();
     }
+    if (current < 41) {
+      const comparedColumns: Record<string, string[]> = {
+        session_user_state: ["state"],
+        recommendation: ["key", "kind", "title", "detail", "suggestion", "prompt"],
+        session_model_usage: ["model"],
+        session: ["model"],
+      };
+      const canCompareModels = Object.entries(comparedColumns).every(([table, columns]) =>
+        columns.every((column) => hasColumn(db, table, column)),
+      );
+      if (canCompareModels) {
+        keepModelSignalOfArchivedSessions(db, signalsBefore38);
+      }
+      db.query(
+        "INSERT INTO schema_migrations (version, applied_at) VALUES (41, datetime('now'))",
+      ).run();
+    }
     assertSchemaMatchesBaseline(db);
     assertContiguousMigrationHistory(db, LATEST_SCHEMA_VERSION);
     db.exec("COMMIT;");
@@ -1269,6 +1287,48 @@ function clearMovedSourcesAndKeysOfDeletedSessions(db: Database): void {
       db.query("DELETE FROM recommendation WHERE key = ?1").run(key);
     }
   }
+}
+
+/**
+ * Migrations 38 and 39 compared exact model IDs. Remaining sessions can have the
+ * same model under another ID, and then the signal stays without the deleted one.
+ */
+function keepModelSignalOfArchivedSessions(db: Database, before: readonly StoredSignal[]): void {
+  const isModelSignal = ({ key }: StoredSignal): boolean => key === "signal:cost-concentration";
+  const signal = readSignals(db).find(isModelSignal) ?? before.find(isModelSignal);
+  if (
+    signal == null ||
+    db.query("SELECT 1 FROM session_user_state WHERE state = 'deleted' LIMIT 1").get() == null
+  ) {
+    return;
+  }
+  const recorded = db
+    .query<{ model: string }, []>(
+      `SELECT model FROM session_model_usage
+       UNION SELECT model FROM session WHERE model IS NOT NULL`,
+    )
+    .all()
+    .map(({ model }) => model);
+  const archived = new Set([...recorded, ...recorded.map(canonicalModelId)]);
+  const kept = { ...signal };
+  for (const column of ["title", "detail", "suggestion", "prompt"]) {
+    const text = signal[column];
+    if (typeof text !== "string") {
+      continue;
+    }
+    for (const [, name = ""] of text.matchAll(/"([^"]*)"/g)) {
+      const model = archived.has(name) ? name : canonicalModelId(name);
+      if (!archived.has(model)) {
+        return;
+      }
+      kept[column] = String(kept[column]).replaceAll(`"${name}"`, () => `"${model}"`);
+    }
+  }
+  const columns = Object.keys(kept);
+  db.query(
+    `INSERT OR REPLACE INTO recommendation(${columns.join(", ")})
+     VALUES (${columns.map(() => "?").join(", ")})`,
+  ).run(...Object.values(kept));
 }
 
 function repairClaudeSubagentContextWindows(db: Database): void {

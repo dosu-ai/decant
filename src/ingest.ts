@@ -1963,9 +1963,6 @@ export function harborJobDir(path: string): string | null {
   return jobDir === trialDir ? null : jobDir;
 }
 
-/** Identity for a document that names neither a `trajectory_id` nor a
- * `session_id`. Harbor names every trial's file `trajectory.json`, so the
- * file name alone would collide; a digest of the path keeps it stable. */
 function sessionIdFromPath(tool: Tool, path: string): string {
   switch (tool) {
     case "atif":
@@ -1980,6 +1977,9 @@ function sessionIdFromPath(tool: Tool, path: string): string {
   }
 }
 
+/** Identity for a document that names neither a `trajectory_id` nor a
+ * `session_id`. Harbor names every trial's file `trajectory.json`, so the
+ * file name alone would collide; a digest of the path keeps it stable. */
 function atifFallbackId(path: string): string {
   const digest = createHash("sha256").update(path).digest("hex").slice(0, 12);
   return `${fileStem(path)}-${digest}`;

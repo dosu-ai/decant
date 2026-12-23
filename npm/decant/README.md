@@ -19,8 +19,9 @@ It does keep a copy of them. To make sessions searchable, Decant writes prompts,
 tool inputs, tool output, and canonicalized raw records for retained transcript
 messages into an **unencrypted** SQLite archive at `~/.decant/decant.db`, with a
 full-text index over the prompt and tool-argument text. Whatever your agents read
-is in there too, including source code, file contents, local paths, and any
-credentials pasted into a session. Decant creates the archive owner-only
+is in there too, including source code, file contents, local paths, and
+credentials. Decant replaces common API key and token formats before writing,
+but it cannot recognize every secret. Decant creates the archive owner-only
 (`0600`). If your
 organization has a retention policy for agent transcripts, this archive is
 subject to it.

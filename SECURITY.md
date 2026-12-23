@@ -70,8 +70,10 @@ only.
 The archive is a second, durable copy of your transcripts, and it is not
 encrypted. `~/.decant/decant.db` holds prompts, tool arguments, tool output, the
 canonicalized raw records for retained transcript messages, and absolute local
-paths. In practice that means source code, file contents, and any credentials
-that passed through a session.
+paths. In practice that means source code, file contents, and credentials that
+passed through a session. Decant replaces common API key and token formats before
+writing, but
+[it cannot recognize every secret](docs/data-lifecycle.md#secret-redaction).
 Decant creates it at mode `0600`, and creates `~/.decant` at `0700` when it
 creates that directory; an existing directory keeps its own mode. Deleting a
 session removes its rows, but deleted text may remain recoverable in freed pages

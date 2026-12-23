@@ -85,8 +85,9 @@ import {
 } from "./model-usage.ts";
 import { compareCodePoints } from "./order.ts";
 import { regenerate as regenerateRecommendations } from "./recommendations.ts";
+import { redactNullable, redactParsedSession, redactRawMeta, redactSecrets } from "./redact.ts";
 import { resolveProjectRemotes } from "./repo-remote.ts";
-import { purgeDeletedSearchText } from "./search-purge.ts";
+import { purgeDeletedSearchText, requestSearchPurge } from "./search-purge.ts";
 import {
   atifSubagentFiles,
   deletedSha256,
@@ -182,7 +183,8 @@ export interface IngestConfig {
   sourcePaths?: string[];
 }
 
-export const INGEST_PIPELINE_REVISION = 35;
+export const INGEST_PIPELINE_REVISION = 36;
+const FIRST_REDACTING_REVISION = 36;
 
 export interface SyncReport {
   repriced?: number;
@@ -1377,6 +1379,7 @@ export function upsertSession(
   size: number,
   hash: string | null = null,
 ): number {
+  redactParsedSession(parsed);
   return (
     withImmediateTransaction(db, () => writeSession(db, parsed, sourcePath, mtime, size, hash)) ?? 0
   );
@@ -2931,6 +2934,25 @@ function matchesNoRecordsHash(hash: string | null, stats: BigIntStats): boolean 
 }
 
 const MOVED_FROM = ":moved-from:";
+const UNREDACTED_SESSION_TAG = "unredacted-session";
+
+function hasUnredactedTag(hash: string | null | undefined): boolean {
+  return hash?.split("|").includes(UNREDACTED_SESSION_TAG) === true;
+}
+
+function withUnredactedTag(hash: string | null | undefined): string {
+  if (hash == null || hash === "") {
+    return UNREDACTED_SESSION_TAG;
+  }
+  return hasUnredactedTag(hash) ? hash : `${hash}|${UNREDACTED_SESSION_TAG}`;
+}
+
+function sourcePredatesRedaction(row: {
+  ingest_revision: number | null;
+  hash: string | null;
+}): boolean {
+  return (row.ingest_revision ?? 0) < FIRST_REDACTING_REVISION || hasUnredactedTag(row.hash);
+}
 
 function originBeforeMove(hash: string | null): string | null {
   if (hash == null || !isNoRecordsHash(hash)) {
@@ -2962,10 +2984,11 @@ function keepArchivedSessionInTx(
     session_id: number | null;
     status: IngestStatus | null;
     hash: string | null;
+    ingest_revision: number | null;
     unparsed: number;
   }>(
     db,
-    `SELECT session_id, status, hash,
+    `SELECT session_id, status, hash, ingest_revision,
             EXISTS (SELECT 1 FROM ingest_issue
                      WHERE source_path = ?1 AND code = 'unparsed_line') AS unparsed
        FROM ingest_source WHERE path = ?1`,
@@ -2989,14 +3012,25 @@ function keepArchivedSessionInTx(
   insertIngestIssues(db, path, issues);
   runStatement(db, "DELETE FROM ingest_checkpoint WHERE path = ?1", [path]);
   const hasIssues =
-    queryRow(db, "SELECT 1 FROM ingest_issue WHERE source_path = ?1 LIMIT 1", [path]) != null;
+    queryRow<{ n: number }>(db, "SELECT 1 AS n FROM ingest_issue WHERE source_path = ?1 LIMIT 1", [
+      path,
+    ]) != null;
   const origin = originBeforeMove(source?.hash ?? null) ?? movedFrom;
   const baseHash =
     origin == null || origin === path ? prepared.hash : `${prepared.hash}${MOVED_FROM}${origin}`;
   const isDeleted = source?.status === "skipped_deleted";
-  const finalHash = isDeleted
+  const deletedHash = isDeleted
     ? withDeletedSha256(baseHash, prepared.size > 0 ? hashDeletedFile(path) : null)
     : baseHash;
+  const keepsUnredacted =
+    sessionId != null &&
+    ((source != null && sourcePredatesRedaction(source)) ||
+      queryRows<{ ingest_revision: number | null; hash: string | null }>(
+        db,
+        "SELECT ingest_revision, hash FROM ingest_source WHERE session_id = ?1",
+        [sessionId],
+      ).some(sourcePredatesRedaction));
+  const finalHash = keepsUnredacted ? withUnredactedTag(deletedHash) : deletedHash;
   writeIngestSource(
     db,
     { ...prepared, hash: finalHash },
@@ -3121,11 +3155,11 @@ function returnSessionToOrigin(
   runStatement(
     db,
     `INSERT OR IGNORE INTO ingest_source(
-       path, tool, size, ingest_revision, session_id, line_count, status, last_ingested_at
+       path, tool, size, ingest_revision, session_id, line_count, status, hash, last_ingested_at
      )
-     SELECT ?2, tool, size, ingest_revision, session_id, line_count, 'ok', last_ingested_at
+     SELECT ?2, tool, size, ingest_revision, session_id, line_count, 'ok', ?3, last_ingested_at
        FROM ingest_source WHERE path = ?1`,
-    [file.path, origin],
+    [file.path, origin, hasUnredactedTag(source.hash) ? UNREDACTED_SESSION_TAG : null],
   );
   affectedOut.push(source.id);
 }
@@ -3143,7 +3177,13 @@ function insertIngestIssues(db: Database, path: string, issues: readonly Issue[]
   );
   try {
     for (const issue of issues) {
-      insertIssue.run(path, issue.lineNo, issue.error, issue.rawLine, issue.code);
+      insertIssue.run(
+        path,
+        issue.lineNo,
+        redactSecrets(issue.error),
+        redactNullable(issue.rawLine),
+        issue.code,
+      );
     }
   } finally {
     insertIssue.finalize();
@@ -3169,6 +3209,13 @@ function writeIngestedFileInTx(
   sources?: SourceDatabaseRun,
   checkpointFull?: FullParseWithCheckpointResult,
 ): { kind: "ingested"; sessionId: number; affectedSessionIds: number[] } | { kind: "tombstoned" } {
+  redactParsedSession(parsed);
+  purgeUnredactedSearchText(
+    db,
+    prepared.file.path,
+    parsed.session.tool,
+    parsed.session.sourceSessionId,
+  );
   const affectedSessionIds: number[] = [];
   releasePlaceholderSession(db, prepared.file, parsed, affectedSessionIds);
   returnSessionToOrigin(db, prepared.file, parsed, affectedSessionIds);
@@ -3548,6 +3595,39 @@ function writeIngestSource(
   );
 }
 
+function purgeUnredactedSearchText(
+  db: Database,
+  path: string,
+  tool: Tool,
+  sourceSessionId: string,
+): void {
+  const prior = queryRow<{ ingest_revision: number | null; hash: string | null }>(
+    db,
+    "SELECT ingest_revision, hash FROM ingest_source WHERE path = ?1 AND session_id IS NOT NULL",
+    [path],
+  );
+  if (prior != null && sourcePredatesRedaction(prior)) {
+    requestSearchPurge(db);
+    return;
+  }
+  const existing = queryRow<{ id: number }>(
+    db,
+    "SELECT id FROM session WHERE tool = ?1 AND source_session_id = ?2",
+    [tool, sourceSessionId],
+  );
+  if (existing == null) {
+    return;
+  }
+  const sources = queryRows<{ ingest_revision: number | null; hash: string | null }>(
+    db,
+    "SELECT ingest_revision, hash FROM ingest_source WHERE session_id = ?1",
+    [existing.id],
+  );
+  if (sources.length === 0 || sources.some(sourcePredatesRedaction)) {
+    requestSearchPurge(db);
+  }
+}
+
 function recheckSourceOnNextSync(db: Database, path: string): void {
   runStatement(db, "UPDATE ingest_source SET mtime = NULL WHERE path = ?1", [path]);
 }
@@ -3646,9 +3726,9 @@ function writeSession(
       null;
   }
 
-  const existing = queryRow<{ id: number }>(
+  const existing = queryRow<{ id: number; project_id: number | null }>(
     db,
-    "SELECT id FROM session WHERE tool = ?1 AND source_session_id = ?2",
+    "SELECT id, project_id FROM session WHERE tool = ?1 AND source_session_id = ?2",
     [s.tool, s.sourceSessionId],
   );
   const useDiff = existing != null && diffExisting;
@@ -3898,6 +3978,18 @@ function writeSession(
         searchCount,
       ],
     );
+  }
+
+  if (existing?.project_id != null && existing.project_id !== projectId) {
+    const prune = db.query(
+      `DELETE FROM project
+       WHERE NOT EXISTS (SELECT 1 FROM session WHERE session.project_id = project.id)
+         AND NOT EXISTS (
+           SELECT 1 FROM project worktree
+           WHERE worktree.root_path = project.path AND worktree.id != project.id
+         )`,
+    );
+    while (prune.run().changes > 0) {}
   }
 
   const results = new Map<
@@ -5147,7 +5239,10 @@ function archivedMetaOfUnreadableSidecar(
     "SELECT raw_meta FROM session WHERE id = ?1 AND source_path = ?2",
     [sessionId, path],
   );
-  return claudeSidecarFromSession(parseObject(session?.raw_meta ?? null) ?? null);
+  return redactRawMeta(
+    claudeSidecarFromSession(parseObject(session?.raw_meta ?? null) ?? null),
+    "claude_code",
+  );
 }
 
 function readClaudeSidecarMeta(path: string): Json | null {
@@ -5164,7 +5259,7 @@ function readClaudeSidecarMeta(path: string): Json | null {
   try {
     const meta = JSON.parse(content) as Json;
     assertJsonDepth(meta);
-    return meta;
+    return redactRawMeta(meta, "claude_code");
   } catch {
     return null;
   }
@@ -5204,7 +5299,7 @@ function codexTitles(config: IngestConfig): Map<string, string> {
       const id = asString(get(value, "id"));
       const threadName = asString(get(value, "thread_name"));
       if (id != null && threadName != null) {
-        titles.set(id, threadName);
+        titles.set(id, redactSecrets(threadName));
       }
     } catch {}
   }

@@ -21,6 +21,7 @@ import {
   tokens,
   vscodeModelVendor,
 } from "../model-provider.ts";
+import { redactSecrets } from "../redact.ts";
 import { preview } from "../tools.ts";
 import {
   block,
@@ -551,7 +552,7 @@ function countPart(unknownParts: Map<string, number>, kind: string): void {
 }
 
 function notApplied(issues: Issue[], lineNo: number, line: string, error: string): void {
-  issues.push({ code: "unparsed_line", lineNo, error, rawLine: line });
+  issues.push({ code: "unparsed_line", lineNo, error, rawLine: redactSecrets(line) });
 }
 
 type Container = JsonObject | Json[];

@@ -10,6 +10,7 @@ import {
   type ParsedSession,
   type Role,
 } from "../model.ts";
+import { redactSecrets } from "../redact.ts";
 import { isoFromMillis } from "./opencode.ts";
 import {
   block,
@@ -465,7 +466,7 @@ function firstUserText(messages: NormalizedMessage[]): string | null {
       const text = part.text ?? "";
       if (INJECTED_CONTEXT.test(text)) continue;
       const query = USER_QUERY.exec(text)?.[1] ?? text;
-      if (query.trim()) return query.trim().slice(0, 200);
+      if (query.trim()) return redactSecrets(query.trim()).slice(0, 200);
     }
   }
   return null;

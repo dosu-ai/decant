@@ -969,10 +969,8 @@ describe("deleting a session", () => {
           trajectory("kept child", { trajectory_id: "new", session_id: "new-run" }),
         );
         remove("gone");
-        expect({ left: leftovers(db), ids: ids() }).toEqual({
-          left: {},
-          ids: ["keeper", "new"],
-        });
+        expect(ids()).toEqual(["keeper", "new"]);
+        expect(columnsHolding(db, DELETED.prompt)).toEqual([]);
         const parent = db
           .query(
             `SELECT p.source_session_id AS sid
@@ -1858,6 +1856,7 @@ test("stays away when a truncated, emptied, or headerless Gemini or Copilot file
   for (const entry of cases) {
     for (const seq of ["truncate-move", "empty-move-strip", "strip-move"] as const) {
       const config = freshConfig();
+      mkdirSync(dirname(config.dbPath), { recursive: true });
       const db = openDb(config.dbPath);
       const from = entry.from(config);
       const to = entry.to(config);

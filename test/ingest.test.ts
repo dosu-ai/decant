@@ -2519,7 +2519,7 @@ describe("sync", () => {
     expect(report).toMatchObject({ scanned: 26, ingested: 26, skipped: 0, issues: 0, failed: 0 });
 
     for (const [name, sql] of Object.entries(ROW_QUERIES)) {
-      expect(canonicalizeRows(decodeGoldenRows(rows(db, sql)), dir), name).toEqual(
+      expect(canonicalizeRows(decodeGoldenRows(rows(db, sql), db), dir), name).toEqual(
         await golden(`rows/${name}.json`),
       );
     }

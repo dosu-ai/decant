@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { materializeContextWindow } from "./context-window.ts";
 import { asInteger, asString, get, isObject } from "./json.ts";
-import { decodeMessageRaw, MESSAGE_METADATA_SQL } from "./message-storage.ts";
+import { decodeStoredMessageRaw, MESSAGE_METADATA_SQL } from "./message-storage.ts";
 import { emptyUsage, type Json, type TokenUsage } from "./model.ts";
 import { materializeModelUsage, sessionCostParts, totalCost } from "./model-usage.ts";
 import { inferredReasoningTokens, type StoredReply } from "./sources/claude.ts";
@@ -485,7 +485,7 @@ function requestClaim(db: Database, messageId: number): RequestClaim | null {
   }
   let record: Json | undefined;
   try {
-    record = JSON.parse(decodeMessageRaw(row.raw)) as Json;
+    record = JSON.parse(decodeStoredMessageRaw(db, messageId, row.raw)) as Json;
   } catch {
     record = undefined;
   }
@@ -814,7 +814,7 @@ export function refreshReasoningEstimate(
     ).map((row) => row.request_id),
   );
   const replies = db.prepare<StoredReplyRow, [number]>(
-    `SELECT m.raw, json_extract(${MESSAGE_METADATA_SQL}, '$.message.id') AS request_id,
+    `SELECT m.id, m.raw, json_extract(${MESSAGE_METADATA_SQL}, '$.message.id') AS request_id,
             ${BILLED} AS billed
        FROM message m
       WHERE m.session_id = ?1 AND m.role = 'assistant'
@@ -823,7 +823,7 @@ export function refreshReasoningEstimate(
   let estimate: number;
   try {
     estimate = inferredReasoningTokens(
-      storedReplies(replies.iterate(sessionId), copied),
+      storedReplies(db, replies.iterate(sessionId), copied),
       session.output,
     );
   } finally {
@@ -840,12 +840,14 @@ export function refreshReasoningEstimate(
 }
 
 interface StoredReplyRow {
+  id: number;
   raw: string | Uint8Array;
   request_id: unknown;
   billed: number;
 }
 
 function* storedReplies(
+  db: Database,
   rows: Iterable<StoredReplyRow>,
   copied: ReadonlySet<string>,
 ): Generator<StoredReply> {
@@ -855,7 +857,7 @@ function* storedReplies(
     }
     let record: Json;
     try {
-      record = JSON.parse(decodeMessageRaw(row.raw)) as Json;
+      record = JSON.parse(decodeStoredMessageRaw(db, row.id, row.raw)) as Json;
     } catch {
       continue;
     }

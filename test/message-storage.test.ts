@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { zstdCompressSync, zstdDecompressSync } from "bun";
+import fc from "fast-check";
 import { contextWindowForSession } from "../src/context-window.ts";
 import { closeDb, openDb, runDiskBackedVacuum } from "../src/db.ts";
 import { exportTrajectory, toMarkdown } from "../src/export.ts";
@@ -15,8 +16,11 @@ import {
   compactPendingStorage,
   decodeBlockToolResult,
   decodeMessageRaw,
+  decodeStoredMessageRaw,
   encodeBlockToolResult,
   encodeMessageRaw,
+  type FactorableBlock,
+  isFactoredMessageRaw,
   storageCompactionPending,
 } from "../src/message-storage.ts";
 import { deriveModelUsage } from "../src/model-usage.ts";
@@ -836,15 +840,19 @@ describe("block tool_result storage", () => {
         )
         .get(session.id) as { id: number; tool_result: Uint8Array; tool_result_bytes: number };
       const storedMsg = db
-        .query("SELECT id, raw FROM message WHERE session_id = ?1 ORDER BY seq DESC LIMIT 1")
-        .get(session.id) as { id: number; raw: Uint8Array };
+        .query(
+          "SELECT id, raw, raw_bytes FROM message WHERE session_id = ?1 ORDER BY seq DESC LIMIT 1",
+        )
+        .get(session.id) as { id: number; raw: Uint8Array; raw_bytes: number };
+      expect(isFactoredMessageRaw(storedMsg.raw)).toBe(true);
+      const originalRawJson = decodeStoredMessageRaw(db, storedMsg.id, storedMsg.raw);
       const corruptBlkBlob = replaceUtf8Fffd(storedBlk.tool_result);
-      const corruptMsgBlob = replaceUtf8Fffd(storedMsg.raw);
+      const corruptV1MsgBlob = replaceUtf8Fffd(zstdCompressSync(originalRawJson, { level: 3 }));
       db.query("UPDATE block SET tool_result = ?1 WHERE id = ?2").run(corruptBlkBlob, storedBlk.id);
-      db.query("UPDATE message SET raw = ?1 WHERE id = ?2").run(corruptMsgBlob, storedMsg.id);
+      db.query("UPDATE message SET raw = ?1 WHERE id = ?2").run(corruptV1MsgBlob, storedMsg.id);
 
       expect(() => decodeBlockToolResult(corruptBlkBlob, storedBlk.tool_result_bytes)).toThrow();
-      expect(() => decodeMessageRaw(corruptMsgBlob)).toThrow();
+      expect(() => decodeMessageRaw(corruptV1MsgBlob)).toThrow();
       expect(() => getSession(db, session.id)).toThrow();
 
       writeFileSync(filePath, makeJsonl("run 5", replacementPayload));
@@ -857,14 +865,26 @@ describe("block tool_result storage", () => {
         raw: Uint8Array;
       };
       expect(Buffer.compare(repairedBlk.tool_result, corruptBlkBlob)).not.toBe(0);
-      expect(Buffer.compare(repairedMsg.raw, corruptMsgBlob)).not.toBe(0);
+      expect(Buffer.compare(repairedMsg.raw, corruptV1MsgBlob)).not.toBe(0);
       expect(decodeBlockToolResult(repairedBlk.tool_result, repairedBlk.tool_result_bytes)).toBe(
         replacementPayload,
       );
-      expect(decodeMessageRaw(repairedMsg.raw)).toContain("\uFFFD");
+      expect(decodeStoredMessageRaw(db, storedMsg.id, repairedMsg.raw)).toContain("\uFFFD");
       expect(getSession(db, session.id)?.messages.at(-1)?.blocks[0]?.tool_result).toBe(
         replacementPayload,
       );
+
+      // Also verify corrupt factored (DCF1) message blobs with matching raw_bytes are repaired.
+      const corruptFactoredBlob = Buffer.from([0x44, 0x43, 0x46, 0x31, 0x01, 0x00, 0x01, 0x02]);
+      db.query("UPDATE message SET raw = ?1 WHERE id = ?2").run(corruptFactoredBlob, storedMsg.id);
+      expect(() => decodeStoredMessageRaw(db, storedMsg.id, corruptFactoredBlob)).toThrow();
+      writeFileSync(filePath, makeJsonl("run 6", replacementPayload));
+      utimesSync(filePath, 1_780_000_050, 1_780_000_050);
+      expect(sync(db, config).failed).toBe(0);
+      const repairedFactored = db
+        .query("SELECT raw FROM message WHERE id = ?1")
+        .get(storedMsg.id) as { raw: Uint8Array };
+      expect(decodeStoredMessageRaw(db, storedMsg.id, repairedFactored.raw)).toBe(originalRawJson);
     } finally {
       closeDb(db);
     }
@@ -1209,6 +1229,132 @@ describe("block tool_result storage", () => {
       expect(done).toBe(true);
     } finally {
       await server.stop(true);
+    }
+  });
+
+  test("structural factoring is a byte-for-byte bijection even with adversarial $dr, $de, and __proto__ keys", () => {
+    const bigToolOutput = "function run() { return 'héllo 🙂 \\u0000'; }\n".repeat(120);
+    const bigText = "Investigating schema factoring bijection with special keys.\n".repeat(40);
+    const bigInputObj = {
+      file_path: "/repo/src/index.ts",
+      old_string: "const a = 1;\n".repeat(25),
+      new_string: "const a = 2;\n".repeat(25),
+    };
+    const blocks: FactorableBlock[] = [
+      { ordinal: 0, type: "text", text: bigText, toolInput: null, toolResult: null },
+      {
+        ordinal: 1,
+        type: "tool_use",
+        text: null,
+        toolInput: canonicalJson(bigInputObj),
+        toolResult: null,
+      },
+      { ordinal: 2, type: "tool_result", text: null, toolInput: null, toolResult: bigToolOutput },
+    ];
+
+    const adversarialKey = fc.oneof(
+      fc.constant("$dr"),
+      fc.constant("$de"),
+      fc.constant("__proto__"),
+      fc.constant("content"),
+      fc.string({ maxLength: 12 }),
+    );
+    const adversarialValue: fc.Arbitrary<unknown> = fc.letrec((tie) => ({
+      val: fc.oneof(
+        { depthSize: "small" },
+        fc.constant(bigToolOutput),
+        fc.constant(bigText),
+        fc.constant(bigInputObj),
+        fc.constant(canonicalJson(bigInputObj)),
+        fc.constant([0, "tr"]),
+        fc.string({ maxLength: 32 }),
+        fc.integer(),
+        fc.boolean(),
+        fc.constant(null),
+        fc.array(tie("val"), { maxLength: 4 }),
+        fc.array(fc.tuple(adversarialKey, tie("val")), { maxLength: 5 }).map((entries) => {
+          const obj = Object.create(null) as Record<string, unknown>;
+          for (const [k, v] of entries) obj[k] = v;
+          return obj;
+        }),
+      ),
+    })).val;
+
+    fc.assert(
+      fc.property(adversarialValue, (extra) => {
+        const record = Object.create(null) as Record<string, unknown>;
+        record.type = "user";
+        record.payload = extra;
+        record.tool_output = bigToolOutput;
+        record.text = bigText;
+        record.tool_input = bigInputObj;
+        const raw = canonicalJson(record as never);
+        const encoded = encodeMessageRaw(raw, record as never, blocks);
+        expect(isFactoredMessageRaw(encoded.raw)).toBe(true);
+        expect(encoded.rawBytes).toBe(Buffer.byteLength(raw));
+        expect(() => decodeMessageRaw(encoded.raw)).toThrow(/requires its blocks/);
+        expect(decodeMessageRaw(encoded.raw, blocks)).toBe(raw);
+      }),
+      { numRuns: 100 },
+    );
+  });
+
+  test("upgrades legacy v1 Zstd message.raw BLOBs to factored DCF1 BLOBs during v2 compaction", () => {
+    const db = openDb(join(workDir, "v1-to-v2-factor-upgrade.db"));
+    const payload = Array.from(
+      { length: 200 },
+      (_, i) => `line ${i}: const value_${i} = ${i * 31}; // non-trivial code content`,
+    ).join("\n");
+    const rawObj = {
+      type: "user",
+      uuid: "u-v1-upgrade",
+      sessionId: "s-v1-upgrade",
+      message: {
+        role: "user",
+        content: [{ type: "tool_result", tool_use_id: "tu_v1", content: payload }],
+      },
+    };
+    const rawJson = canonicalJson(rawObj);
+    try {
+      db.exec("INSERT INTO session(id, tool, source_session_id) VALUES (1, 'claude_code', 'v1')");
+      const v1 = encodeMessageRaw(rawJson, rawObj);
+      expect(v1.raw).toBeInstanceOf(Uint8Array);
+      expect(isFactoredMessageRaw(v1.raw)).toBe(false);
+      const v1Bytes = (v1.raw as Uint8Array).byteLength;
+      const tr = encodeBlockToolResult(payload);
+      db.query(
+        "INSERT INTO message(id, session_id, seq, role, raw, raw_meta, raw_bytes) VALUES (1, 1, 0, 'tool', ?1, ?2, ?3)",
+      ).run(v1.raw, v1.rawMeta, v1.rawBytes);
+      db.query(
+        "INSERT INTO block(id, message_id, session_id, ordinal, type, tool_use_id, tool_result, tool_result_bytes) VALUES (1, 1, 1, 0, 'tool_result', 'tu_v1', ?1, ?2)",
+      ).run(tr.toolResult, tr.toolResultBytes);
+      db.query("INSERT OR REPLACE INTO sync_state(key, value) VALUES (?1, '1')").run(
+        SYNC_STATE_STORAGE_COMPACT_VERSION,
+      );
+      // Simulate an interrupted v1 cursor past row 1: v2 must reset cursors instead of skipping row 1.
+      db.query(
+        "INSERT OR REPLACE INTO sync_state(key, value) VALUES ('storage_compact_cursor_version', '1'), ('storage_compact_message_cursor', '99')",
+      ).run();
+      expect(storageCompactionPending(db)).toBe(true);
+
+      const upgraded = compactPendingStorage(db);
+      expect(upgraded.completed).toBe(true);
+      expect(upgraded.messages.compressed).toBe(1);
+      expect(upgraded.messages.saved_bytes).toBeGreaterThan(v1Bytes / 2);
+      expect(storageCompactionPending(db)).toBe(false);
+
+      const row = db.query("SELECT raw, raw_bytes FROM message WHERE id = 1").get() as {
+        raw: Uint8Array;
+        raw_bytes: number;
+      };
+      expect(isFactoredMessageRaw(row.raw)).toBe(true);
+      expect(row.raw.byteLength).toBeLessThan(v1Bytes / 4);
+      expect(row.raw_bytes).toBe(Buffer.byteLength(rawJson));
+      expect(decodeStoredMessageRaw(db, 1, row.raw)).toBe(rawJson);
+
+      expect(compactMessageStorage(db)).toEqual({ scanned: 0, compressed: 0, saved_bytes: 0 });
+    } finally {
+      closeDb(db);
     }
   });
 });

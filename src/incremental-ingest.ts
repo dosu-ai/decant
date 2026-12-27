@@ -51,6 +51,7 @@ import {
 import {
   encodeBlockToolResult,
   encodeMessageRaw,
+  factorableBlocksFromNormalized,
   MESSAGE_METADATA_SQL,
 } from "./message-storage.ts";
 import {
@@ -3555,7 +3556,11 @@ export function tryIncrementalIngest(input: TryIncrementalInput): IncrementalAtt
 
       try {
         for (const message of newMessages) {
-          const storedRaw = encodeMessageRaw(canonicalJson(message.raw), message.raw);
+          const storedRaw = encodeMessageRaw(
+            canonicalJson(message.raw),
+            message.raw,
+            factorableBlocksFromNormalized(message.blocks),
+          );
           const messageId = Number(
             insertMessage.run(
               sessionId,

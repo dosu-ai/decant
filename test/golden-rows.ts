@@ -1,12 +1,28 @@
-import { decodeBlockToolResult, decodeMessageRaw } from "../src/message-storage.ts";
+import type { Database } from "bun:sqlite";
+import {
+  decodeBlockToolResult,
+  decodeMessageRaw,
+  decodeStoredMessageRaw,
+} from "../src/message-storage.ts";
 
 export const GOLDEN_NOW = new Date("2026-11-04T22:00:00.000Z");
 
-export function decodeGoldenRows(rows: unknown[]): unknown[] {
+export function decodeGoldenRows(rows: unknown[], db?: Database): unknown[] {
   return rows.map((row) => {
     if (row == null || typeof row !== "object") return row;
     let next: Record<string, unknown> | null = null;
-    if ("raw" in row && row.raw instanceof Uint8Array) {
+    if ("_raw_message_id" in row) {
+      const { _raw_message_id: messageId, ...rest } = row as Record<string, unknown>;
+      next = {
+        ...rest,
+        raw:
+          rest.raw instanceof Uint8Array
+            ? db != null && typeof messageId === "number"
+              ? decodeStoredMessageRaw(db, messageId, rest.raw)
+              : decodeMessageRaw(rest.raw)
+            : rest.raw,
+      };
+    } else if ("raw" in row && row.raw instanceof Uint8Array) {
       next = { ...(row as Record<string, unknown>), raw: decodeMessageRaw(row.raw) };
     }
     if ("tool_result_bytes" in row) {
@@ -43,9 +59,9 @@ export const ROW_QUERIES = {
     FROM session s LEFT JOIN project p ON p.id = s.project_id
     ORDER BY s.tool, s.source_session_id`,
   messages: `
-    SELECT s.tool, s.source_session_id, m.seq, m.source_uuid, m.parent_source_uuid,
-           m.role, m.model, m.stop_reason, m.timestamp, m.input_tokens, m.output_tokens,
-           m.cache_read_tokens, m.cache_creation_tokens, m.raw
+    SELECT m.id AS _raw_message_id, s.tool, s.source_session_id, m.seq, m.source_uuid,
+           m.parent_source_uuid, m.role, m.model, m.stop_reason, m.timestamp, m.input_tokens,
+           m.output_tokens, m.cache_read_tokens, m.cache_creation_tokens, m.raw
     FROM message m JOIN session s ON s.id = m.session_id
     ORDER BY s.tool, s.source_session_id, m.seq`,
   blocks: `

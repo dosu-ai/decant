@@ -545,25 +545,29 @@ Only `block.text`, `block.tool_name`, and `block.tool_input` are full-text
 indexed. `block.tool_result` and `message.raw` are stored but not searchable,
 which makes them harder to find, not absent.
 
-Large source records use standard Zstandard BLOBs in `message.raw` when the
-compressed record and its metadata take less space than the original JSON.
-Large tool outputs in `block.tool_result` use standard Zstandard BLOBs under
-the same threshold when compression saves space, with `block.tool_result_bytes`
-recording the original UTF-8 byte count so economics and size queries avoid
-decompression. Small records and tool results stay as text. Compression
-preserves the complete canonical JSON and complete tool output, after
-[secret redaction](#secret-redaction), without truncating them. Searchable transcript blocks (`block.text`,
-`block.tool_name`, and `block.tool_input`) stay unchanged, so search returns the
-same results. Rewriting only a block's tool result, as compression does, leaves
-the full-text index untouched.
+Large source records in `message.raw` are stored losslessly as compact BLOBs
+when doing so saves space over plain JSON: payloads already stored verbatim on
+the message's `block` rows (`block.text`, `block.tool_input`, and
+`block.tool_result`) are replaced with lossless block references verified
+byte-for-byte before writing, and records without smaller factored forms use
+standard Zstandard compression. Large tool outputs in `block.tool_result` use
+standard Zstandard BLOBs under the same threshold when compression saves space,
+with `block.tool_result_bytes` recording the original UTF-8 byte count so
+economics and size queries avoid decompression. Small records and tool results
+stay as text. Compression and factoring preserve the complete canonical JSON and
+complete tool output, after [secret redaction](#secret-redaction), without
+truncating them. Searchable transcript blocks (`block.text`, `block.tool_name`,
+and `block.tool_input`) stay unchanged, so search returns the same results.
+Rewriting only a block's tool result, as compression does, leaves the full-text
+index untouched.
 
-For compressed source records, `message.raw_meta` holds the small JSON
-projection that transcript and accounting queries need, and `message.raw_bytes`
-records the original UTF-8 byte count. These queries read the projection without
-inflating the full source record. Code reading complete source records or tool
-results directly from SQLite should use `decodeMessageRaw` and
-`decodeBlockToolResult` from `src/message-storage.ts` for both TEXT and BLOB
-rows.
+For compressed or factored source records, `message.raw_meta` holds the small
+JSON projection that transcript and accounting queries need, and
+`message.raw_bytes` records the original UTF-8 byte count. These queries read
+the projection without inflating or rehydrating the full source record. Code
+reading complete source records or tool results directly from SQLite should use
+`decodeStoredMessageRaw` and `decodeBlockToolResult` from
+`src/message-storage.ts` for TEXT, Zstandard BLOB, and factored BLOB rows.
 
 ### Secret redaction
 

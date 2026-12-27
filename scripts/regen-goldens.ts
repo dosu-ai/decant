@@ -91,7 +91,7 @@ async function regenerate(): Promise<void> {
         if (sql == null) throw new Error(`Unknown row dump in meta.json: ${name}`);
         writeJson(
           join(goldenDir, "rows", `${name}.json`),
-          canonicalizeRows(decodeGoldenRows(db.query(sql).all()), caseDir),
+          canonicalizeRows(decodeGoldenRows(db.query(sql).all(), db), caseDir),
         );
       }
     } finally {

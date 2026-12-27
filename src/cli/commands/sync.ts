@@ -57,7 +57,12 @@ export function registerSyncCommands(ctx: CliContext): void {
           let lastProgress = Date.now();
           const compacted = compactPendingStorage(archive.db, undefined, ({ phase, result }) => {
             if (ctx.globals().quiet || Date.now() - lastProgress < 1_000) return;
-            const label = phase === "messages" ? "messages" : "tool results";
+            const label =
+              phase === "messages"
+                ? "messages"
+                : phase === "tool_results"
+                  ? "tool results"
+                  : "session source records";
             io.writeErr(
               `compacting legacy archive: compressed ${result.compressed} ${label}, saved ${result.saved_bytes} bytes\n`,
             );
@@ -65,11 +70,17 @@ export function registerSyncCommands(ctx: CliContext): void {
           });
           if (
             !ctx.globals().quiet &&
-            (compacted.messages.compressed > 0 || compacted.toolResults.compressed > 0)
+            (compacted.messages.compressed > 0 ||
+              compacted.toolResults.compressed > 0 ||
+              compacted.chunks.compressed > 0)
           ) {
+            const chunkSummary =
+              compacted.chunks.compressed > 0
+                ? `, and ${compacted.chunks.compressed} chunked session records (saved ${compacted.chunks.saved_bytes} bytes)`
+                : "";
             io.writeErr(
-              `compacted legacy archive: ${compacted.messages.compressed} messages (saved ${compacted.messages.saved_bytes} bytes) and ` +
-                `${compacted.toolResults.compressed} tool results (saved ${compacted.toolResults.saved_bytes} bytes). ` +
+              `compacted legacy archive: ${compacted.messages.compressed} messages (saved ${compacted.messages.saved_bytes} bytes), ` +
+                `${compacted.toolResults.compressed} tool results (saved ${compacted.toolResults.saved_bytes} bytes)${chunkSummary}. ` +
                 "Run `decant --no-sync db vacuum` to reclaim freed pages on disk.\n",
             );
           }

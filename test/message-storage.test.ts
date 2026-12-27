@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { zstdCompressSync, zstdDecompressSync } from "bun";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { contextWindowForSession } from "../src/context-window.ts";
 import { closeDb, openDb, runDiskBackedVacuum } from "../src/db.ts";
 import { exportTrajectory, toMarkdown } from "../src/export.ts";
@@ -14,12 +14,14 @@ import {
   compactBlockToolResultStorage,
   compactMessageStorage,
   compactPendingStorage,
+  compactSessionRawChunks,
   decodeBlockToolResult,
   decodeMessageRaw,
   decodeStoredMessageRaw,
   encodeBlockToolResult,
   encodeMessageRaw,
   type FactorableBlock,
+  isChunkedMessageRaw,
   isFactoredMessageRaw,
   storageCompactionPending,
 } from "../src/message-storage.ts";
@@ -37,6 +39,7 @@ import {
 } from "../src/sync-state.ts";
 import { tokenEconomicsForSession } from "../src/token-economics.ts";
 import { decodeGoldenRows } from "./golden-rows.ts";
+import { columnsHolding } from "./helpers/archive-scan.ts";
 import { isolatedConfig, runDifferentialScenario, SOURCE_ROOTS } from "./helpers/ingest-oracle.ts";
 
 const workDir = mkdtempSync(join(tmpdir(), "decant-message-storage-"));
@@ -1121,6 +1124,7 @@ describe("block tool_result storage", () => {
       expect(second.completed).toBe(true);
       expect(second.messages.compressed).toBe(12);
       expect(second.toolResults.compressed).toBe(140);
+      expect(second.chunks.compressed).toBe(140);
       expect(storageCompactionPending(db)).toBe(false);
       expect(readSyncStateInteger(db, SYNC_STATE_STORAGE_COMPACT_MESSAGE_CURSOR)).toBe(0);
       expect(readSyncStateInteger(db, SYNC_STATE_STORAGE_COMPACT_BLOCK_CURSOR)).toBe(0);
@@ -1129,6 +1133,7 @@ describe("block tool_result storage", () => {
         completed: true,
         messages: { scanned: 0, compressed: 0, saved_bytes: 0 },
         toolResults: { scanned: 0, compressed: 0, saved_bytes: 0 },
+        chunks: { scanned: 0, compressed: 0, saved_bytes: 0 },
       });
 
       const lastMsg = db.query("SELECT raw, raw_bytes FROM message WHERE id = 50000").get() as {
@@ -1138,7 +1143,8 @@ describe("block tool_result storage", () => {
       const lastBlk = db
         .query("SELECT tool_result, tool_result_bytes FROM block WHERE id = 50000")
         .get() as { tool_result: Uint8Array; tool_result_bytes: number };
-      expect(decodeMessageRaw(lastMsg.raw)).toBe(raw);
+      expect(isChunkedMessageRaw(lastMsg.raw)).toBe(true);
+      expect(decodeStoredMessageRaw(db, 50_000, lastMsg.raw)).toBe(raw);
       expect(lastMsg.raw_bytes).toBe(Buffer.byteLength(raw));
       expect(decodeBlockToolResult(lastBlk.tool_result, lastBlk.tool_result_bytes)).toBe(
         toolResult,
@@ -1353,6 +1359,231 @@ describe("block tool_result storage", () => {
       expect(decodeStoredMessageRaw(db, 1, row.raw)).toBe(rawJson);
 
       expect(compactMessageStorage(db)).toEqual({ scanned: 0, compressed: 0, saved_bytes: 0 });
+    } finally {
+      closeDb(db);
+    }
+  });
+
+  test("packs multi-message sessions into message_raw_chunk losslessly, unpacks on partial edit/delete, and cascades on rm", () => {
+    const root = join(workDir, "session-raw-chunks");
+    const config = isolatedConfig(root);
+    const projectDir = join(config.claudeDir, "chunked-project");
+    mkdirSync(projectDir, { recursive: true });
+    const file = join(projectDir, "chunked-session.jsonl");
+
+    const buildLines = (count: number, editedTurn2: boolean) => {
+      const lines: string[] = [];
+      for (let i = 0; i < count; i += 1) {
+        const ts = `2026-11-02T10:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}.000Z`;
+        const marker =
+          i === 2
+            ? editedTurn2
+              ? "CHUNK_EDITED_NEW_SENTINEL"
+              : "CHUNK_EDITED_OLD_SENTINEL"
+            : i >= count - 2 && !editedTurn2
+              ? "CHUNK_DELETED_MSG_SENTINEL"
+              : `turn_${i}_steady`;
+        const longText = `${marker}: ${"Detailed assistant reasoning and structured context. ".repeat(12)} [step ${i}]`;
+        lines.push(
+          JSON.stringify({
+            type: i % 2 === 0 ? "user" : "assistant",
+            uuid: `chunk-msg-${i}`,
+            parentUuid: i === 0 ? null : `chunk-msg-${i - 1}`,
+            sessionId: "chunked-session-1",
+            cwd: "/workspace/chunked-demo-project",
+            gitBranch: "feature/chunked-raw",
+            version: "2.1.76",
+            timestamp: ts,
+            message: {
+              id: i % 2 === 1 ? `api_msg_${i}` : undefined,
+              role: i % 2 === 0 ? "user" : "assistant",
+              model: i % 2 === 1 ? "claude-sonnet-4-6" : undefined,
+              content: [{ type: "text", text: longText }],
+              usage:
+                i % 2 === 1
+                  ? { input_tokens: 100 + i, output_tokens: 40 + i, cache_read_input_tokens: 500 }
+                  : undefined,
+            },
+          }),
+        );
+      }
+      return `${lines.join("\n")}\n`;
+    };
+
+    writeFileSync(file, buildLines(12, false));
+    mkdirSync(dirname(config.dbPath), { recursive: true });
+    const db = openDb(config.dbPath);
+    try {
+      sync(db, config);
+      const beforeRows = db
+        .query("SELECT id, seq, raw, raw_meta, raw_bytes FROM message ORDER BY seq")
+        .all() as {
+        id: number;
+        seq: number;
+        raw: string | Uint8Array;
+        raw_meta: string | null;
+        raw_bytes: number | null;
+      }[];
+      expect(beforeRows).toHaveLength(12);
+      const beforeDecoded = beforeRows.map((row) => decodeStoredMessageRaw(db, row.id, row.raw));
+      const beforeStoredBytes = beforeRows.reduce(
+        (sum, row) =>
+          sum +
+          (typeof row.raw === "string" ? Buffer.byteLength(row.raw) : row.raw.byteLength) +
+          Buffer.byteLength(row.raw_meta ?? ""),
+        0,
+      );
+
+      const packed = compactSessionRawChunks(db);
+      expect(packed.compressed).toBe(12);
+      expect(packed.saved_bytes).toBeGreaterThan(0);
+      expect(compactSessionRawChunks(db)).toEqual({ scanned: 0, compressed: 0, saved_bytes: 0 });
+
+      const chunkCount = (
+        db.query("SELECT COUNT(*) AS n FROM message_raw_chunk").get() as { n: number }
+      ).n;
+      expect(chunkCount).toBe(1);
+
+      const afterRows = db
+        .query("SELECT id, seq, raw, raw_meta, raw_bytes FROM message ORDER BY seq")
+        .all() as {
+        id: number;
+        seq: number;
+        raw: string | Uint8Array;
+        raw_meta: string | null;
+        raw_bytes: number | null;
+      }[];
+      const chunkPayloadBytes = (
+        db
+          .query("SELECT COALESCE(SUM(OCTET_LENGTH(payload)), 0) AS n FROM message_raw_chunk")
+          .get() as {
+          n: number;
+        }
+      ).n;
+      const afterStoredBytes =
+        chunkPayloadBytes +
+        afterRows.reduce(
+          (sum, row) =>
+            sum +
+            (typeof row.raw === "string" ? Buffer.byteLength(row.raw) : row.raw.byteLength) +
+            Buffer.byteLength(row.raw_meta ?? ""),
+          0,
+        );
+      expect(afterStoredBytes).toBeLessThan(beforeStoredBytes);
+
+      for (let i = 0; i < afterRows.length; i += 1) {
+        const row = afterRows[i];
+        expect(row).toBeDefined();
+        if (row == null) continue;
+        expect(isChunkedMessageRaw(row.raw)).toBe(true);
+        expect(() => decodeMessageRaw(row.raw)).toThrow(/requires database lookup/);
+        expect(decodeStoredMessageRaw(db, row.id, row.raw)).toBe(beforeDecoded[i] ?? "");
+      }
+
+      // Rewrite the source file: edit turn 2 and drop the final 2 messages.
+      writeFileSync(file, buildLines(10, true));
+      const future = new Date(Date.now() + 5_000);
+      utimesSync(file, future, future);
+      sync(db, config);
+
+      const editedRows = db.query("SELECT id, seq, raw FROM message ORDER BY seq").all() as {
+        id: number;
+        seq: number;
+        raw: string | Uint8Array;
+      }[];
+      expect(editedRows).toHaveLength(10);
+      expect(
+        (db.query("SELECT COUNT(*) AS n FROM message_raw_chunk").get() as { n: number }).n,
+      ).toBe(0);
+      expect(columnsHolding(db, "CHUNK_EDITED_OLD_SENTINEL")).toEqual([]);
+      expect(columnsHolding(db, "CHUNK_DELETED_MSG_SENTINEL")).toEqual([]);
+      expect(columnsHolding(db, "CHUNK_EDITED_NEW_SENTINEL").length).toBeGreaterThan(0);
+
+      const reparsed = parseClaudeSession("chunked-session-1", readFileSync(file, "utf8"));
+      for (let i = 0; i < editedRows.length; i += 1) {
+        const row = editedRows[i];
+        const expectedMsg = reparsed.session.messages[i];
+        expect(row).toBeDefined();
+        expect(expectedMsg).toBeDefined();
+        if (row == null || expectedMsg == null) continue;
+        expect(decodeStoredMessageRaw(db, row.id, row.raw)).toBe(canonicalJson(expectedMsg.raw));
+      }
+
+      // Re-pack and confirm session deletion cascades cleanly to message_raw_chunk.
+      const repacked = compactSessionRawChunks(db);
+      expect(repacked.compressed).toBe(10);
+      expect(
+        (db.query("SELECT COUNT(*) AS n FROM message_raw_chunk").get() as { n: number }).n,
+      ).toBe(1);
+      const sessionId = (db.query("SELECT id FROM session LIMIT 1").get() as { id: number }).id;
+      setSessionUserState(db, sessionId, "deleted");
+      expect(
+        (db.query("SELECT COUNT(*) AS n FROM message_raw_chunk").get() as { n: number }).n,
+      ).toBe(0);
+      expect(columnsHolding(db, "CHUNK_EDITED_NEW_SENTINEL")).toEqual([]);
+    } finally {
+      closeDb(db);
+    }
+  });
+
+  test("resumes session chunk packing across cancellation", () => {
+    const db = openDb(join(workDir, "chunk-resume.db"));
+    try {
+      for (let s = 1; s <= 3; s += 1) {
+        db.query(
+          "INSERT INTO session(id, tool, source_session_id) VALUES (?1, 'claude_code', ?2)",
+        ).run(s, `chunk-resume-${s}`);
+        for (let m = 0; m < 6; m += 1) {
+          const raw = canonicalJson({
+            type: "assistant",
+            uuid: `s${s}-m${m}`,
+            sessionId: `chunk-resume-${s}`,
+            cwd: "/workspace/resume-test-project",
+            gitBranch: "main",
+            version: "2.1.76",
+            message: {
+              id: `msg_${s}_${m}`,
+              role: "assistant",
+              model: "claude-sonnet-4-6",
+              content: [
+                { type: "text", text: `Session ${s} message ${m} ${"repeated ".repeat(15)}` },
+              ],
+            },
+          });
+          db.query(
+            "INSERT INTO message(session_id, seq, role, raw) VALUES (?1, ?2, 'assistant', ?3)",
+          ).run(s, m, raw);
+        }
+      }
+
+      const cancel = { aborted: false };
+      let cursor = 0;
+      const first = compactSessionRawChunks(
+        db,
+        () => {
+          cancel.aborted = true;
+        },
+        {
+          cancel,
+          onCursor: (id) => {
+            cursor = id;
+          },
+        },
+      );
+      expect(first.compressed).toBe(6);
+      expect(cursor).toBe(1);
+
+      const second = compactSessionRawChunks(db, undefined, {
+        startAfterId: cursor,
+        onCursor: (id) => {
+          cursor = id;
+        },
+      });
+      expect(second.compressed).toBe(12);
+      expect(cursor).toBe(3);
+      expect(
+        (db.query("SELECT COUNT(*) AS n FROM message_raw_chunk").get() as { n: number }).n,
+      ).toBe(3);
     } finally {
       closeDb(db);
     }

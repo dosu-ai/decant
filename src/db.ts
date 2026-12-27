@@ -1301,6 +1301,12 @@ function migrate(db: Database, current: number): void {
       ).run();
     }
     if (current < 51) {
+      db.exec(`CREATE TABLE IF NOT EXISTS message_raw_chunk (
+  session_id INTEGER NOT NULL REFERENCES session(id) ON DELETE CASCADE,
+  chunk_id INTEGER NOT NULL,
+  payload BLOB NOT NULL,
+  PRIMARY KEY (session_id, chunk_id)
+) WITHOUT ROWID`);
       if (hasTable(db, "block_fts") && hasTable(db, "block")) {
         const ftsSql = (
           db

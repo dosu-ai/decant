@@ -3,6 +3,7 @@ import { runDiskBackedVacuum } from "../../db.ts";
 import {
   compactBlockToolResultStorage,
   compactMessageStorage,
+  compactSessionRawChunks,
   markStorageCompactionComplete,
 } from "../../message-storage.ts";
 import { purgeDeletedSearchText } from "../../search-purge.ts";
@@ -115,6 +116,15 @@ export function registerDbCommands(ctx: CliContext): void {
               );
               lastProgress = Date.now();
             });
+            io.writeErr("packing session source chunks\n");
+            lastProgress = Date.now();
+            const chunks = compactSessionRawChunks(archive.db, (progress) => {
+              if (Date.now() - lastProgress < 1_000) return;
+              io.writeErr(
+                `packed ${progress.compressed} session source records, saved ${progress.saved_bytes} bytes\n`,
+              );
+              lastProgress = Date.now();
+            });
             markStorageCompactionComplete(archive.db);
             io.writeErr("vacuuming archive to reclaim free pages\n");
             vacuum(archive, io);
@@ -123,11 +133,18 @@ export function registerDbCommands(ctx: CliContext): void {
               tool_results_scanned: toolResults.scanned,
               tool_results_compressed: toolResults.compressed,
               tool_results_saved_bytes: toolResults.saved_bytes,
+              chunks_scanned: chunks.scanned,
+              chunks_compressed: chunks.compressed,
+              chunks_saved_bytes: chunks.saved_bytes,
             };
+            const chunkSummary =
+              chunks.compressed > 0
+                ? `, and packed ${chunks.compressed} session source records (saved ${chunks.saved_bytes} bytes)`
+                : "";
             ctx.output(
               result,
               () =>
-                `compressed ${messages.compressed} messages (saved ${messages.saved_bytes} bytes) and ${toolResults.compressed} tool results (saved ${toolResults.saved_bytes} bytes)\n`,
+                `compressed ${messages.compressed} messages (saved ${messages.saved_bytes} bytes), ${toolResults.compressed} tool results (saved ${toolResults.saved_bytes} bytes)${chunkSummary}\n`,
             );
           },
           { sync: false },
@@ -198,7 +215,9 @@ function dbInfo(archive: Archive, options: { includeFullScanTotals?: boolean } =
                        FROM block) AS text_bytes,
                     (SELECT COUNT(*) FROM message WHERE typeof(raw) = 'blob') AS compressed_messages,
                     (SELECT COALESCE(SUM(OCTET_LENGTH(raw) + COALESCE(OCTET_LENGTH(raw_meta), 0)), 0)
-                       FROM message) AS raw_stored_bytes,
+                       FROM message)
+                    + (SELECT COALESCE(SUM(OCTET_LENGTH(payload)), 0)
+                         FROM message_raw_chunk) AS raw_stored_bytes,
                     (SELECT COUNT(*) FROM block WHERE typeof(tool_result) = 'blob') AS compressed_tool_results,
                     (SELECT COALESCE(SUM(OCTET_LENGTH(tool_result)), 0)
                        FROM block WHERE tool_result IS NOT NULL) AS tool_result_stored_bytes`,

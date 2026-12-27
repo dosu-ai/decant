@@ -93,6 +93,12 @@ CREATE TABLE message (
   raw_meta TEXT,
   raw_bytes INTEGER
 );
+CREATE TABLE message_raw_chunk (
+  session_id INTEGER NOT NULL REFERENCES session(id) ON DELETE CASCADE,
+  chunk_id INTEGER NOT NULL,
+  payload BLOB NOT NULL,
+  PRIMARY KEY (session_id, chunk_id)
+) WITHOUT ROWID;
 CREATE TABLE block (
   id INTEGER PRIMARY KEY,
   message_id INTEGER NOT NULL REFERENCES message(id) ON DELETE CASCADE,

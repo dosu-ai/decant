@@ -8,6 +8,7 @@ import {
   deleteSyncStateKeys,
   readSyncStateInteger,
   SYNC_STATE_STORAGE_COMPACT_BLOCK_CURSOR,
+  SYNC_STATE_STORAGE_COMPACT_CHUNK_CURSOR,
   SYNC_STATE_STORAGE_COMPACT_CURSOR_VERSION,
   SYNC_STATE_STORAGE_COMPACT_MESSAGE_CURSOR,
   SYNC_STATE_STORAGE_COMPACT_VERSION,
@@ -23,6 +24,10 @@ const MIN_FACTOR_UPGRADE_SAVINGS_BYTES = 32;
 const MIN_TOOL_RESULT_SAVINGS_BYTES = 32;
 const COMPACT_BATCH_SIZE = 128;
 const COMPACT_SCAN_WINDOW = 4_096;
+const CHUNK_MAX_MESSAGES = 64;
+const CHUNK_MAX_UNCOMPRESSED_BYTES = 256 * 1024;
+const CHUNK_MIN_SESSION_MESSAGES = 4;
+const MIN_CHUNK_SAVINGS_BYTES = 64;
 const STRICT_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 // 4-byte magic ("DCF1") + 1-byte codec flag (0 = UTF-8 JSON, 1 = Zstd UTF-8 JSON).
@@ -31,6 +36,11 @@ const FACTORED_RAW_MAGIC = Buffer.from([0x44, 0x43, 0x46, 0x31]);
 const FACTORED_RAW_HEADER_BYTES = 5;
 const FACTORED_RAW_PLAIN = 0;
 const FACTORED_RAW_ZSTD = 1;
+// 4-byte magic ("DCC1") + uint32BE chunk_id + uint16BE entry_index.
+const CHUNKED_RAW_MAGIC = Buffer.from([0x44, 0x43, 0x43, 0x31]);
+const CHUNKED_RAW_REF_BYTES = 10;
+const CHUNK_ENTRY_RAW = 0;
+const CHUNK_ENTRY_FACTORED = 1;
 const FACTOR_REF_KEY = "$dr";
 const FACTOR_ESC_KEY = "$de";
 
@@ -100,6 +110,68 @@ export function isFactoredMessageRaw(raw: string | Uint8Array | null | undefined
     raw[2] === FACTORED_RAW_MAGIC[2] &&
     raw[3] === FACTORED_RAW_MAGIC[3]
   );
+}
+
+export function isChunkedMessageRaw(raw: string | Uint8Array | null | undefined): boolean {
+  if (!(raw instanceof Uint8Array) || raw.byteLength !== CHUNKED_RAW_REF_BYTES) {
+    return false;
+  }
+  return (
+    raw[0] === CHUNKED_RAW_MAGIC[0] &&
+    raw[1] === CHUNKED_RAW_MAGIC[1] &&
+    raw[2] === CHUNKED_RAW_MAGIC[2] &&
+    raw[3] === CHUNKED_RAW_MAGIC[3]
+  );
+}
+
+export function parseChunkedMessageRawRef(raw: Uint8Array): {
+  chunkId: number;
+  entryIndex: number;
+} {
+  if (!isChunkedMessageRaw(raw)) {
+    throw new Error("invalid chunked message source reference");
+  }
+  const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  return {
+    chunkId: view.getUint32(4, false),
+    entryIndex: view.getUint16(8, false),
+  };
+}
+
+function encodeChunkedMessageRawRef(chunkId: number, entryIndex: number): Uint8Array {
+  const out = new Uint8Array(CHUNKED_RAW_REF_BYTES);
+  out.set(CHUNKED_RAW_MAGIC, 0);
+  const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  view.setUint32(4, chunkId, false);
+  view.setUint16(8, entryIndex, false);
+  return out;
+}
+
+type ChunkEntry = [0 | 1, string];
+
+function decodeChunkEntries(payload: Uint8Array): ChunkEntry[] {
+  const parsed = JSON.parse(STRICT_UTF8_DECODER.decode(zstdDecompressSync(payload))) as unknown;
+  if (!Array.isArray(parsed)) {
+    throw new Error("message raw chunk payload is not an array");
+  }
+  return parsed as ChunkEntry[];
+}
+
+function decodeChunkEntry(
+  entry: ChunkEntry | undefined,
+  loadBlocks: () => readonly FactorableBlock[],
+): string {
+  if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[1] !== "string") {
+    throw new Error("message raw chunk entry is malformed");
+  }
+  const [kind, body] = entry;
+  if (kind === CHUNK_ENTRY_RAW) {
+    return body;
+  }
+  if (kind === CHUNK_ENTRY_FACTORED) {
+    return canonicalJson(rehydrateMessageRawJson(JSON.parse(body) as Json, loadBlocks()));
+  }
+  throw new Error(`unsupported message raw chunk entry kind ${String(kind)}`);
 }
 
 export function decodeFactoredSkeleton(raw: Uint8Array): string {
@@ -410,6 +482,11 @@ export function decodeMessageRaw(
   if (raw.byteLength === 0) {
     throw new Error("compressed message source record is empty");
   }
+  if (isChunkedMessageRaw(raw)) {
+    throw new Error(
+      "chunked message source record requires database lookup; use decodeStoredMessageRaw",
+    );
+  }
   if (isFactoredMessageRaw(raw)) {
     if (blocks == null) {
       throw new Error(
@@ -422,15 +499,91 @@ export function decodeMessageRaw(
   return STRICT_UTF8_DECODER.decode(zstdDecompressSync(raw));
 }
 
+export type MessageRawChunkCache = Map<number, ChunkEntry[]>;
+
 export function decodeStoredMessageRaw(
   db: Database,
   messageId: number,
   raw: string | Uint8Array,
+  blocksOverride?: () => readonly FactorableBlock[],
+  chunkCache?: MessageRawChunkCache,
 ): string {
-  if (typeof raw === "string" || !isFactoredMessageRaw(raw)) {
-    return decodeMessageRaw(raw);
+  if (typeof raw === "string") return raw;
+  const getBlocks = blocksOverride ?? (() => loadFactorableBlocks(db, messageId));
+  if (isChunkedMessageRaw(raw)) {
+    const { chunkId, entryIndex } = parseChunkedMessageRawRef(raw);
+    let entries = chunkCache?.get(chunkId);
+    if (entries == null) {
+      const chunk = db
+        .query(
+          `SELECT c.payload
+             FROM message m
+             JOIN message_raw_chunk c ON c.session_id = m.session_id AND c.chunk_id = ?2
+            WHERE m.id = ?1`,
+        )
+        .get(messageId, chunkId) as { payload: Uint8Array } | null;
+      if (chunk == null) {
+        throw new Error(`missing message_raw_chunk ${chunkId} for message ${messageId}`);
+      }
+      entries = decodeChunkEntries(chunk.payload);
+      chunkCache?.set(chunkId, entries);
+    }
+    return decodeChunkEntry(entries[entryIndex], getBlocks);
   }
-  return decodeMessageRaw(raw, loadFactorableBlocks(db, messageId));
+  if (isFactoredMessageRaw(raw)) {
+    return decodeMessageRaw(raw, getBlocks());
+  }
+  return decodeMessageRaw(raw);
+}
+
+/**
+ * Unpacks surviving chunked messages back to inline storage before deleting any
+ * modified or partially-deleted chunks, so no edited or deleted text lingers.
+ */
+export function unpackMessageRawChunks(
+  db: Database,
+  sessionId: number,
+  chunkIds: ReadonlySet<number>,
+): void {
+  if (chunkIds.size === 0) return;
+  const readChunk = db.prepare(
+    "SELECT payload FROM message_raw_chunk WHERE session_id = ?1 AND chunk_id = ?2",
+  );
+  const readRefs = db.prepare(
+    `SELECT id, raw FROM message
+      WHERE session_id = ?1 AND typeof(raw) = 'blob' AND substr(raw, 1, 8) = ?2`,
+  );
+  const updateMsg = db.prepare(
+    "UPDATE message SET raw = ?1, raw_meta = ?2, raw_bytes = ?3 WHERE id = ?4",
+  );
+  const deleteChunk = db.prepare(
+    "DELETE FROM message_raw_chunk WHERE session_id = ?1 AND chunk_id = ?2",
+  );
+  try {
+    for (const chunkId of chunkIds) {
+      const chunk = readChunk.get(sessionId, chunkId) as { payload: Uint8Array } | null;
+      if (chunk != null) {
+        const prefix = encodeChunkedMessageRawRef(chunkId, 0).subarray(0, 8);
+        const refs = readRefs.all(sessionId, prefix) as { id: number; raw: Uint8Array }[];
+        if (refs.length > 0) {
+          const entries = decodeChunkEntries(chunk.payload);
+          for (const ref of refs) {
+            const { entryIndex } = parseChunkedMessageRawRef(ref.raw);
+            const blocks = loadFactorableBlocks(db, ref.id);
+            const original = decodeChunkEntry(entries[entryIndex], () => blocks);
+            const inline = encodeMessageRaw(original, undefined, blocks);
+            updateMsg.run(inline.raw, inline.rawMeta, inline.rawBytes, ref.id);
+          }
+        }
+      }
+      deleteChunk.run(sessionId, chunkId);
+    }
+  } finally {
+    readChunk.finalize();
+    readRefs.finalize();
+    updateMsg.finalize();
+    deleteChunk.finalize();
+  }
 }
 
 export function encodeBlockToolResult(toolResult: string | null): StoredBlockToolResult {
@@ -478,10 +631,11 @@ export interface CompactPendingStorageResult {
   completed: boolean;
   messages: CompactMessageStorageResult;
   toolResults: CompactMessageStorageResult;
+  chunks: CompactMessageStorageResult;
 }
 
 export interface CompactPendingProgress {
-  phase: "messages" | "tool_results";
+  phase: "messages" | "tool_results" | "chunks";
   result: Readonly<CompactMessageStorageResult>;
 }
 
@@ -522,6 +676,7 @@ export function compactMessageStorage(
           OR (
             typeof(raw) = 'blob'
             AND substr(raw, 1, 4) != ?4
+            AND substr(raw, 1, 4) != ?7
             AND EXISTS (
               SELECT 1 FROM block b INDEXED BY idx_block_message
                WHERE b.message_id = message.id
@@ -559,6 +714,7 @@ export function compactMessageStorage(
           FACTORED_RAW_MAGIC,
           MIN_FACTOR_FIELD_BYTES,
           COMPACT_BATCH_SIZE,
+          CHUNKED_RAW_MAGIC,
         ) as { id: number }[];
         if (batch.length === 0) {
           after = windowEnd;
@@ -594,7 +750,7 @@ export function compactMessageStorage(
                 row.raw_blob.byteLength -
                 encoded.raw.byteLength -
                 byteLength(encoded.rawMeta ?? "");
-            } else if (!isFactoredMessageRaw(row.raw)) {
+            } else if (!isFactoredMessageRaw(row.raw) && !isChunkedMessageRaw(row.raw)) {
               batchScanned += 1;
               let original: string;
               let blocks: FactorableBlock[];
@@ -727,6 +883,255 @@ export function compactBlockToolResultStorage(
   return result;
 }
 
+export function compactSessionRawChunks(
+  db: Database,
+  onProgress?: (result: Readonly<CompactMessageStorageResult>) => void,
+  options?: CompactStorageOptions,
+): CompactMessageStorageResult {
+  const result = { scanned: 0, compressed: 0, saved_bytes: 0 };
+  const maxSessionRow = db.query("SELECT COALESCE(MAX(id), 0) AS max_id FROM session").get() as {
+    max_id: number;
+  };
+  const endSessionId = options?.maxId ?? maxSessionRow.max_id;
+  let afterSession = options?.startAfterId ?? 0;
+  if (afterSession >= endSessionId) return result;
+
+  const listSessions = db.prepare(
+    "SELECT id FROM session WHERE id > ?1 AND id <= ?2 ORDER BY id LIMIT ?3",
+  );
+  const listMessages = db.prepare(
+    `SELECT id, raw, raw_meta, raw_bytes, CAST(raw AS BLOB) AS raw_blob
+       FROM message
+      WHERE session_id = ?1
+        AND NOT (typeof(raw) = 'blob' AND substr(raw, 1, 4) = ?2)
+      ORDER BY seq, id`,
+  );
+  const nextChunkIdStmt = db.prepare(
+    "SELECT COALESCE(MAX(chunk_id), 0) AS max_chunk_id FROM message_raw_chunk WHERE session_id = ?1",
+  );
+  const insertChunk = db.prepare(
+    "INSERT INTO message_raw_chunk(session_id, chunk_id, payload) VALUES (?1, ?2, ?3)",
+  );
+  const updateMsg = db.prepare(
+    "UPDATE message SET raw = ?1, raw_meta = ?2, raw_bytes = ?3 WHERE id = ?4",
+  );
+
+  interface PreparedChunkMsg {
+    id: number;
+    originalBytes: number;
+    rawMeta: string;
+    oldStoredBytes: number;
+    entry: ChunkEntry;
+  }
+
+  try {
+    while (afterSession < endSessionId) {
+      if (isAborted(options?.cancel)) break;
+      const sessions = listSessions.all(afterSession, endSessionId, 64) as { id: number }[];
+      if (sessions.length === 0) break;
+
+      for (const { id: sessionId } of sessions) {
+        if (isAborted(options?.cancel)) break;
+        const rows = listMessages.all(sessionId, CHUNKED_RAW_MAGIC) as {
+          id: number;
+          raw: string | Uint8Array;
+          raw_meta: string | null;
+          raw_bytes: number | null;
+          raw_blob: Uint8Array;
+        }[];
+        if (rows.length < CHUNK_MIN_SESSION_MESSAGES) {
+          afterSession = sessionId;
+          options?.onCursor?.(afterSession);
+          continue;
+        }
+
+        const prepared: PreparedChunkMsg[] = [];
+        for (const row of rows) {
+          if (typeof row.raw === "string") {
+            if (!bytesEqual(Buffer.from(row.raw, "utf8"), row.raw_blob)) continue;
+            let parsed: Json;
+            try {
+              parsed = JSON.parse(row.raw) as Json;
+            } catch {
+              continue;
+            }
+            const blocks = loadFactorableBlocks(db, row.id);
+            const rawMeta = rawMetadata(parsed);
+            let entry: ChunkEntry = [CHUNK_ENTRY_RAW, row.raw];
+            if (blocks.length > 0 && row.raw_blob.byteLength >= MIN_FACTOR_RAW_BYTES) {
+              const { skeleton, refsReplaced } = factorMessageRawJson(parsed, blocks);
+              if (refsReplaced > 0) {
+                const skeletonJson = canonicalJson(skeleton);
+                if (
+                  byteLength(skeletonJson) < row.raw_blob.byteLength &&
+                  canonicalJson(rehydrateMessageRawJson(skeleton, blocks)) === row.raw
+                ) {
+                  entry = [CHUNK_ENTRY_FACTORED, skeletonJson];
+                }
+              }
+            }
+            prepared.push({
+              id: row.id,
+              originalBytes: row.raw_blob.byteLength,
+              rawMeta,
+              oldStoredBytes: row.raw_blob.byteLength + byteLength(row.raw_meta ?? ""),
+              entry,
+            });
+          } else if (isFactoredMessageRaw(row.raw)) {
+            let skeletonJson: string;
+            let rawMeta: string;
+            let originalBytes: number;
+            try {
+              skeletonJson = decodeFactoredSkeleton(row.raw);
+              const parsedSkeleton = JSON.parse(skeletonJson) as Json;
+              if (row.raw_meta != null && row.raw_bytes != null) {
+                rawMeta = row.raw_meta;
+                originalBytes = row.raw_bytes;
+              } else {
+                const blocks = loadFactorableBlocks(db, row.id);
+                const original = canonicalJson(rehydrateMessageRawJson(parsedSkeleton, blocks));
+                rawMeta = row.raw_meta ?? rawMetadata(JSON.parse(original) as Json);
+                originalBytes = row.raw_bytes ?? byteLength(original);
+              }
+            } catch {
+              continue;
+            }
+            prepared.push({
+              id: row.id,
+              originalBytes,
+              rawMeta,
+              oldStoredBytes: row.raw.byteLength + byteLength(row.raw_meta ?? ""),
+              entry: [CHUNK_ENTRY_FACTORED, skeletonJson],
+            });
+          } else if (!isChunkedMessageRaw(row.raw)) {
+            let original: string;
+            let parsed: Json;
+            try {
+              original = decodeMessageRaw(row.raw);
+              parsed = JSON.parse(original) as Json;
+            } catch {
+              continue;
+            }
+            const blocks = loadFactorableBlocks(db, row.id);
+            const rawMeta = row.raw_meta ?? rawMetadata(parsed);
+            const origBytes = row.raw_bytes ?? byteLength(original);
+            let entry: ChunkEntry = [CHUNK_ENTRY_RAW, original];
+            if (blocks.length > 0 && origBytes >= MIN_FACTOR_RAW_BYTES) {
+              const { skeleton, refsReplaced } = factorMessageRawJson(parsed, blocks);
+              if (refsReplaced > 0) {
+                const skeletonJson = canonicalJson(skeleton);
+                if (
+                  byteLength(skeletonJson) < origBytes &&
+                  canonicalJson(rehydrateMessageRawJson(skeleton, blocks)) === original
+                ) {
+                  entry = [CHUNK_ENTRY_FACTORED, skeletonJson];
+                }
+              }
+            }
+            prepared.push({
+              id: row.id,
+              originalBytes: origBytes,
+              rawMeta,
+              oldStoredBytes: row.raw.byteLength + byteLength(row.raw_meta ?? ""),
+              entry,
+            });
+          }
+        }
+
+        if (prepared.length < CHUNK_MIN_SESSION_MESSAGES) {
+          afterSession = sessionId;
+          options?.onCursor?.(afterSession);
+          continue;
+        }
+
+        const groups: PreparedChunkMsg[][] = [];
+        let currentGroup: PreparedChunkMsg[] = [];
+        let currentBytes = 0;
+        for (const item of prepared) {
+          const itemBytes = byteLength(item.entry[1]) + 8;
+          if (
+            currentGroup.length > 0 &&
+            (currentGroup.length >= CHUNK_MAX_MESSAGES ||
+              currentBytes + itemBytes > CHUNK_MAX_UNCOMPRESSED_BYTES)
+          ) {
+            groups.push(currentGroup);
+            currentGroup = [];
+            currentBytes = 0;
+          }
+          currentGroup.push(item);
+          currentBytes += itemBytes;
+        }
+        if (currentGroup.length > 0) groups.push(currentGroup);
+
+        let sessionScanned = 0;
+        let sessionCompressed = 0;
+        let sessionSaved = 0;
+        withImmediateTransaction(db, () => {
+          let nextChunkId =
+            (nextChunkIdStmt.get(sessionId) as { max_chunk_id: number }).max_chunk_id + 1;
+          for (const group of groups) {
+            sessionScanned += group.length;
+            if (group.length < CHUNK_MIN_SESSION_MESSAGES) continue;
+            const entries: ChunkEntry[] = group.map((item) => item.entry);
+            const payload = zstdCompressSync(JSON.stringify(entries), { level: 3 });
+            const oldStored = group.reduce((acc, item) => acc + item.oldStoredBytes, 0);
+            const newStored =
+              payload.byteLength +
+              group.length * CHUNKED_RAW_REF_BYTES +
+              group.reduce((acc, item) => acc + byteLength(item.rawMeta), 0);
+            if (oldStored - newStored < MIN_CHUNK_SAVINGS_BYTES) continue;
+
+            const verifiedEntries = decodeChunkEntries(payload);
+            if (verifiedEntries.length !== group.length) {
+              throw new Error(`session ${sessionId} chunk verification count mismatch`);
+            }
+            for (let idx = 0; idx < group.length; idx += 1) {
+              const item = group[idx];
+              const verified = verifiedEntries[idx];
+              if (
+                item == null ||
+                verified == null ||
+                verified[0] !== item.entry[0] ||
+                verified[1] !== item.entry[1]
+              ) {
+                throw new Error(`message ${item?.id ?? idx} failed lossless chunk verification`);
+              }
+            }
+
+            const chunkId = nextChunkId++;
+            insertChunk.run(sessionId, chunkId, payload);
+            for (let idx = 0; idx < group.length; idx += 1) {
+              const item = group[idx];
+              if (item == null) continue;
+              updateMsg.run(
+                encodeChunkedMessageRawRef(chunkId, idx),
+                item.rawMeta,
+                item.originalBytes,
+                item.id,
+              );
+            }
+            sessionCompressed += group.length;
+            sessionSaved += oldStored - newStored;
+          }
+          options?.onCursor?.(sessionId);
+        });
+        result.scanned += sessionScanned;
+        result.compressed += sessionCompressed;
+        result.saved_bytes += sessionSaved;
+        afterSession = sessionId;
+        onProgress?.({ ...result });
+      }
+    }
+  } finally {
+    listSessions.finalize();
+    listMessages.finalize();
+    nextChunkIdStmt.finalize();
+    insertChunk.finalize();
+    updateMsg.finalize();
+  }
+  return result;
+}
+
 export function storageCompactionPending(db: Database): boolean {
   if (
     readSyncStateInteger(db, SYNC_STATE_STORAGE_COMPACT_VERSION) >= CURRENT_STORAGE_COMPACT_VERSION
@@ -746,6 +1151,7 @@ export function markStorageCompactionComplete(db: Database): void {
       SYNC_STATE_STORAGE_COMPACT_CURSOR_VERSION,
       SYNC_STATE_STORAGE_COMPACT_MESSAGE_CURSOR,
       SYNC_STATE_STORAGE_COMPACT_BLOCK_CURSOR,
+      SYNC_STATE_STORAGE_COMPACT_CHUNK_CURSOR,
     ]);
   });
 }
@@ -759,10 +1165,10 @@ export function compactPendingStorage(
   if (
     readSyncStateInteger(db, SYNC_STATE_STORAGE_COMPACT_VERSION) >= CURRENT_STORAGE_COMPACT_VERSION
   ) {
-    return { completed: true, messages: empty, toolResults: empty };
+    return { completed: true, messages: empty, toolResults: empty, chunks: empty };
   }
   if (isAborted(cancel)) {
-    return { completed: false, messages: empty, toolResults: empty };
+    return { completed: false, messages: empty, toolResults: empty, chunks: empty };
   }
   const cursorVersion = readSyncStateInteger(db, SYNC_STATE_STORAGE_COMPACT_CURSOR_VERSION);
   if (cursorVersion !== CURRENT_STORAGE_COMPACT_VERSION) {
@@ -775,11 +1181,13 @@ export function compactPendingStorage(
       deleteSyncStateKeys(db, [
         SYNC_STATE_STORAGE_COMPACT_MESSAGE_CURSOR,
         SYNC_STATE_STORAGE_COMPACT_BLOCK_CURSOR,
+        SYNC_STATE_STORAGE_COMPACT_CHUNK_CURSOR,
       ]);
     });
   }
   const messageCursor = readSyncStateInteger(db, SYNC_STATE_STORAGE_COMPACT_MESSAGE_CURSOR);
   const blockCursor = readSyncStateInteger(db, SYNC_STATE_STORAGE_COMPACT_BLOCK_CURSOR);
+  const chunkCursor = readSyncStateInteger(db, SYNC_STATE_STORAGE_COMPACT_CHUNK_CURSOR);
   const maxMessageId = maxRowId(db, "message");
   const maxBlockId = maxRowId(db, "block");
   const messages = compactMessageStorage(
@@ -794,7 +1202,7 @@ export function compactPendingStorage(
     },
   );
   if (isAborted(cancel)) {
-    return { completed: false, messages, toolResults: empty };
+    return { completed: false, messages, toolResults: empty, chunks: empty };
   }
   const toolResults = compactBlockToolResultStorage(
     db,
@@ -808,10 +1216,23 @@ export function compactPendingStorage(
     },
   );
   if (isAborted(cancel)) {
-    return { completed: false, messages, toolResults };
+    return { completed: false, messages, toolResults, chunks: empty };
+  }
+  const chunks = compactSessionRawChunks(
+    db,
+    (result) => onProgress?.({ phase: "chunks", result }),
+    {
+      startAfterId: chunkCursor,
+      cancel,
+      onCursor: (cursorId) =>
+        writeSyncStateInteger(db, SYNC_STATE_STORAGE_COMPACT_CHUNK_CURSOR, cursorId),
+    },
+  );
+  if (isAborted(cancel)) {
+    return { completed: false, messages, toolResults, chunks };
   }
   markStorageCompactionComplete(db);
-  return { completed: true, messages, toolResults };
+  return { completed: true, messages, toolResults, chunks };
 }
 
 export interface CopilotCompactionBackfillResult {

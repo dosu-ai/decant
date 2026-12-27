@@ -147,6 +147,7 @@ const BASELINE_TABLES = [
   "ingest_issue",
   "ingest_source",
   "message",
+  "message_raw_chunk",
   "model_pricing",
   "project",
   "recommendation",
@@ -2308,6 +2309,7 @@ describe("planner statistics helpers", () => {
       DROP TRIGGER IF EXISTS block_ad;
       DROP TRIGGER IF EXISTS block_au;
       DROP TABLE block_fts;
+      DROP TABLE IF EXISTS message_raw_chunk;
       CREATE VIRTUAL TABLE block_fts USING fts5(
         text, tool_name, tool_input,
         content='block', content_rowid='id',
@@ -2349,6 +2351,13 @@ describe("planner statistics helpers", () => {
           .get() as { sql: string }
       ).sql;
       expect(ftsSql).not.toContain("prefix=");
+      expect(
+        migrated
+          .query(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'message_raw_chunk'",
+          )
+          .get(),
+      ).toEqual({ name: "message_raw_chunk" });
       const afterBytes = (
         migrated
           .query("SELECT SUM(pgsize) AS bytes FROM dbstat WHERE name = 'block_fts_data'")

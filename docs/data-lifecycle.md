@@ -531,7 +531,7 @@ that duplicate retained messages or contain only stream metadata.
 
 | What it holds | Columns |
 | --- | --- |
-| The full source record for every retained transcript message, canonicalized as JSON and optionally compressed losslessly | `message.raw` |
+| The full source record for every retained transcript message, canonicalized as JSON and optionally compressed losslessly | `message.raw`, `message_raw_chunk.payload` |
 | Prompt, response, and reasoning text | `block.text` |
 | A display title, normally the first 120 characters of the opening prompt or a provider title | `session.title` |
 | Tool arguments, including shell commands, file paths, and patch bodies | `block.tool_input`, `tool_call.input` |
@@ -561,13 +561,14 @@ and `block.tool_input`) stay unchanged, so search returns the same results.
 Rewriting only a block's tool result, as compression does, leaves the full-text
 index untouched.
 
-For compressed or factored source records, `message.raw_meta` holds the small
-JSON projection that transcript and accounting queries need, and
+For compressed, factored, or chunked source records, `message.raw_meta` holds
+the small JSON projection that transcript and accounting queries need, and
 `message.raw_bytes` records the original UTF-8 byte count. These queries read
 the projection without inflating or rehydrating the full source record. Code
 reading complete source records or tool results directly from SQLite should use
 `decodeStoredMessageRaw` and `decodeBlockToolResult` from
-`src/message-storage.ts` for TEXT, Zstandard BLOB, and factored BLOB rows.
+`src/message-storage.ts` for TEXT, Zstandard BLOB, factored BLOB, and chunked
+BLOB rows.
 
 ### Secret redaction
 
@@ -643,17 +644,21 @@ decant db info --full   # adds fts_rows and text_bytes: a full scan, slow on a l
 `--full` also reports `compressed_messages`, `raw_stored_bytes`,
 `compressed_tool_results`, and `tool_result_stored_bytes`. The stored-byte
 totals count compressed and uncompressed payload bytes on disk (including
-`message.raw_meta` for messages), while `text_bytes` still counts the original
-uncompressed source records and normalized transcript text.
+`message.raw_meta` and packed session chunks in `message_raw_chunk` for
+messages), while `text_bytes` still counts the original uncompressed source
+records and normalized transcript text.
 
 ### Compressing an existing archive
 
 New and changed sessions use lossless compression for `message.raw` and
-`block.tool_result` when they are ingested. Opening an archive upgraded from an
-older release adds the storage columns without blocking startup. `decant serve`
-then compresses remaining legacy records automatically in the background in
-bounded, resumable batches, and `decant sync` runs the same one-time pass when
-it finishes syncing. Freed pages are reused by later writes; run
+`block.tool_result` when they are ingested, factoring large verbatim block
+payloads out of `message.raw` so they are not stored twice. Opening an archive
+upgraded from an older release adds the storage columns and tables without
+blocking startup. `decant serve` then compresses remaining legacy records and
+packs multi-message sessions into session-level Zstd chunks in
+`message_raw_chunk` automatically in the background in bounded, resumable
+batches, and `decant sync` runs the same one-time pass when it finishes
+syncing. Freed pages are reused by later writes; run
 `decant --no-sync db vacuum` to shrink the file on disk.
 
 You can also compress all eligible records and reclaim freed space in one

@@ -13,6 +13,7 @@ export const SYNC_STATE_STORAGE_COMPACT_VERSION = "storage_compact_version";
 export const SYNC_STATE_STORAGE_COMPACT_CURSOR_VERSION = "storage_compact_cursor_version";
 export const SYNC_STATE_STORAGE_COMPACT_MESSAGE_CURSOR = "storage_compact_message_cursor";
 export const SYNC_STATE_STORAGE_COMPACT_BLOCK_CURSOR = "storage_compact_block_cursor";
+export const SYNC_STATE_STORAGE_COMPACT_CHUNK_CURSOR = "storage_compact_chunk_cursor";
 export const CURRENT_STORAGE_COMPACT_VERSION = 2;
 
 const committedEconomicsWritesByDb = new WeakMap<Database, number>();

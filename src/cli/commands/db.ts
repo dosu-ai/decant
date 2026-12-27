@@ -1,5 +1,10 @@
 import { statSync } from "node:fs";
-import { compactBlockToolResultStorage, compactMessageStorage } from "../../message-storage.ts";
+import { runDiskBackedVacuum } from "../../db.ts";
+import {
+  compactBlockToolResultStorage,
+  compactMessageStorage,
+  markStorageCompactionComplete,
+} from "../../message-storage.ts";
 import { purgeDeletedSearchText } from "../../search-purge.ts";
 import { clearTextOfForgottenSessions } from "../../session-user-state.ts";
 import type { Archive, CliContext, Io } from "../context.ts";
@@ -110,6 +115,7 @@ export function registerDbCommands(ctx: CliContext): void {
               );
               lastProgress = Date.now();
             });
+            markStorageCompactionComplete(archive.db);
             io.writeErr("vacuuming archive to reclaim free pages\n");
             vacuum(archive, io);
             const result = {
@@ -144,7 +150,7 @@ export function registerDbCommands(ctx: CliContext): void {
 function vacuum(archive: Archive, io: Io): void {
   clearTextOfForgottenSessions(archive.db);
   purgeDeletedSearchText(archive.db);
-  archive.db.exec("VACUUM;");
+  runDiskBackedVacuum(archive.db);
   const { busy } = archive.db.query("PRAGMA wal_checkpoint(TRUNCATE)").get() as { busy: number };
   if (busy !== 0) {
     io.writeErr(

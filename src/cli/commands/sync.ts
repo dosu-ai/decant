@@ -3,6 +3,7 @@ import { decideOpen, displayUrl, openBrowser } from "../../browser.ts";
 import { shellQuote } from "../../distill.ts";
 import { sync as ingestSync } from "../../ingest.ts";
 import { getDecantLogger, logWatchEvent } from "../../logging.ts";
+import { compactPendingStorage, storageCompactionPending } from "../../message-storage.ts";
 import { DEFAULT_SERVE_HOST, DEFAULT_SERVE_PORT } from "../../serve-defaults.ts";
 import {
   binaryFingerprint,
@@ -52,6 +53,27 @@ export function registerSyncCommands(ctx: CliContext): void {
           ...archive.config,
           sourcePaths: commandOptions.path,
         });
+        if ((commandOptions.path?.length ?? 0) === 0 && storageCompactionPending(archive.db)) {
+          let lastProgress = Date.now();
+          const compacted = compactPendingStorage(archive.db, undefined, ({ phase, result }) => {
+            if (ctx.globals().quiet || Date.now() - lastProgress < 1_000) return;
+            const label = phase === "messages" ? "messages" : "tool results";
+            io.writeErr(
+              `compacting legacy archive: compressed ${result.compressed} ${label}, saved ${result.saved_bytes} bytes\n`,
+            );
+            lastProgress = Date.now();
+          });
+          if (
+            !ctx.globals().quiet &&
+            (compacted.messages.compressed > 0 || compacted.toolResults.compressed > 0)
+          ) {
+            io.writeErr(
+              `compacted legacy archive: ${compacted.messages.compressed} messages (saved ${compacted.messages.saved_bytes} bytes) and ` +
+                `${compacted.toolResults.compressed} tool results (saved ${compacted.toolResults.saved_bytes} bytes). ` +
+                "Run `decant --no-sync db vacuum` to reclaim freed pages on disk.\n",
+            );
+          }
+        }
         const dbFlag = ctx.globals().db ?? (ctx.env ?? process.env).DECANT_DB;
         const issuesHint =
           report.issues > 0

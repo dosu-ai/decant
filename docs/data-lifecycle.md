@@ -645,9 +645,15 @@ uncompressed source records and normalized transcript text.
 ### Compressing an existing archive
 
 New and changed sessions use lossless compression for `message.raw` and
-`block.tool_result` when they are ingested. Opening an existing archive adds
-the storage columns without rewriting its retained records. Compress those
-records explicitly with
+`block.tool_result` when they are ingested. Opening an archive upgraded from an
+older release adds the storage columns without blocking startup. `decant serve`
+then compresses remaining legacy records automatically in the background in
+bounded, resumable batches, and `decant sync` runs the same one-time pass when
+it finishes syncing. Freed pages are reused by later writes; run
+`decant --no-sync db vacuum` to shrink the file on disk.
+
+You can also compress all eligible records and reclaim freed space in one
+explicit step with
 
 ```sh
 decant --no-sync db compact
@@ -656,8 +662,11 @@ decant --no-sync db compact
 Stop any running Decant server before upgrading and compacting the archive,
 then restart it with the new build. A process running an older build cannot
 read compressed source records or tool results. Keep a consistent backup before
-maintaining a large archive. SQLite's final `VACUUM` can need up to twice the
-archive's size in additional free disk space for its temporary copy and journal.
+maintaining a large archive. Both `db compact` and `db vacuum` temporarily
+switch SQLite's `temp_store` to `FILE` for `VACUUM` so multi-gigabyte rebuilds
+stay on disk instead of staging a full copy in RAM; `VACUUM` can still need up
+to twice the archive's size in free disk space for its temporary copy and
+journal.
 
 `db compact` never syncs source directories. It verifies that every compressed
 source record and tool result decodes to exactly the stored text before saving

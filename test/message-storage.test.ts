@@ -1,10 +1,10 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { zstdCompressSync, zstdDecompressSync } from "bun";
 import { contextWindowForSession } from "../src/context-window.ts";
-import { closeDb, openDb } from "../src/db.ts";
+import { closeDb, openDb, runDiskBackedVacuum } from "../src/db.ts";
 import { exportTrajectory, toMarkdown } from "../src/export.ts";
 import { exportAtif } from "../src/export-atif.ts";
 import { sync, upsertSession } from "../src/ingest.ts";
@@ -12,16 +12,25 @@ import { canonicalJson } from "../src/json.ts";
 import {
   compactBlockToolResultStorage,
   compactMessageStorage,
+  compactPendingStorage,
   decodeBlockToolResult,
   decodeMessageRaw,
   encodeBlockToolResult,
   encodeMessageRaw,
+  storageCompactionPending,
 } from "../src/message-storage.ts";
 import { deriveModelUsage } from "../src/model-usage.ts";
 import { getSession, listSessions } from "../src/query.ts";
+import { serve } from "../src/server.ts";
 import { setSessionUserState } from "../src/session-user-state.ts";
 import { parseClaudeSession } from "../src/sources/claude.ts";
 import { parseCodexSession } from "../src/sources/codex.ts";
+import {
+  readSyncStateInteger,
+  SYNC_STATE_STORAGE_COMPACT_BLOCK_CURSOR,
+  SYNC_STATE_STORAGE_COMPACT_MESSAGE_CURSOR,
+  SYNC_STATE_STORAGE_COMPACT_VERSION,
+} from "../src/sync-state.ts";
 import { tokenEconomicsForSession } from "../src/token-economics.ts";
 import { decodeGoldenRows } from "./golden-rows.ts";
 import { isolatedConfig, runDifferentialScenario, SOURCE_ROOTS } from "./helpers/ingest-oracle.ts";
@@ -1048,6 +1057,158 @@ describe("block tool_result storage", () => {
       expect(Buffer.compare(afterBlk.raw_blob, beforeBlk.raw_blob)).toBe(0);
     } finally {
       closeDb(db);
+    }
+  });
+
+  test("automatic legacy compaction resumes across cancellation, spans sparse IDs, and marks done once", () => {
+    const db = openDb(join(workDir, "auto-compact-resume.db"));
+    const raw = canonicalJson({ future: "auto legacy raw 🙂\n".repeat(400) });
+    const toolResult = "auto legacy tool output 🙂\n".repeat(400);
+    try {
+      expect(storageCompactionPending(db)).toBe(false);
+      db.exec("INSERT INTO session(id, tool, source_session_id) VALUES (1, 'claude_code', 'auto')");
+      const insertMsg = db.prepare(
+        "INSERT INTO message(id, session_id, seq, role, raw) VALUES (?1, 1, ?1, 'user', ?2)",
+      );
+      const insertBlk = db.prepare(
+        "INSERT INTO block(id, message_id, session_id, ordinal, type, tool_result) VALUES (?1, 1, 1, ?1, 'tool_result', ?2)",
+      );
+      for (let i = 1; i <= 140; i += 1) {
+        const id = i === 140 ? 50_000 : i;
+        insertMsg.run(id, raw);
+        insertBlk.run(id, toolResult);
+      }
+      insertMsg.finalize();
+      insertBlk.finalize();
+      db.query("DELETE FROM sync_state WHERE key = ?1").run(SYNC_STATE_STORAGE_COMPACT_VERSION);
+      expect(storageCompactionPending(db)).toBe(true);
+
+      let progressEvents = 0;
+      const cancel = { aborted: false };
+      const first = compactPendingStorage(db, cancel, () => {
+        progressEvents += 1;
+        if (progressEvents === 1) {
+          cancel.aborted = true;
+        }
+      });
+      expect(first.completed).toBe(false);
+      expect(first.messages.compressed).toBe(128);
+      expect(first.toolResults.compressed).toBe(0);
+      expect(storageCompactionPending(db)).toBe(true);
+      expect(readSyncStateInteger(db, SYNC_STATE_STORAGE_COMPACT_MESSAGE_CURSOR)).toBe(128);
+
+      const second = compactPendingStorage(db);
+      expect(second.completed).toBe(true);
+      expect(second.messages.compressed).toBe(12);
+      expect(second.toolResults.compressed).toBe(140);
+      expect(storageCompactionPending(db)).toBe(false);
+      expect(readSyncStateInteger(db, SYNC_STATE_STORAGE_COMPACT_MESSAGE_CURSOR)).toBe(0);
+      expect(readSyncStateInteger(db, SYNC_STATE_STORAGE_COMPACT_BLOCK_CURSOR)).toBe(0);
+
+      expect(compactPendingStorage(db)).toEqual({
+        completed: true,
+        messages: { scanned: 0, compressed: 0, saved_bytes: 0 },
+        toolResults: { scanned: 0, compressed: 0, saved_bytes: 0 },
+      });
+
+      const lastMsg = db.query("SELECT raw, raw_bytes FROM message WHERE id = 50000").get() as {
+        raw: Uint8Array;
+        raw_bytes: number;
+      };
+      const lastBlk = db
+        .query("SELECT tool_result, tool_result_bytes FROM block WHERE id = 50000")
+        .get() as { tool_result: Uint8Array; tool_result_bytes: number };
+      expect(decodeMessageRaw(lastMsg.raw)).toBe(raw);
+      expect(lastMsg.raw_bytes).toBe(Buffer.byteLength(raw));
+      expect(decodeBlockToolResult(lastBlk.tool_result, lastBlk.tool_result_bytes)).toBe(
+        toolResult,
+      );
+    } finally {
+      closeDb(db);
+    }
+  });
+
+  test("runDiskBackedVacuum uses temp_store=FILE during VACUUM and restores MEMORY", () => {
+    const db = openDb(join(workDir, "disk-vacuum.db"));
+    try {
+      expect((db.query("PRAGMA temp_store").get() as { temp_store: number }).temp_store).toBe(2);
+      const originalExec = db.exec.bind(db);
+      const tempStoreDuringVacuum: number[] = [];
+      const execSpy = spyOn(db, "exec").mockImplementation((sql: string) => {
+        if (sql.trim().toUpperCase() === "VACUUM;") {
+          tempStoreDuringVacuum.push(
+            (db.query("PRAGMA temp_store").get() as { temp_store: number }).temp_store,
+          );
+        }
+        return originalExec(sql);
+      });
+      try {
+        runDiskBackedVacuum(db);
+      } finally {
+        execSpy.mockRestore();
+      }
+      expect(tempStoreDuringVacuum).toEqual([1]);
+      expect((db.query("PRAGMA temp_store").get() as { temp_store: number }).temp_store).toBe(2);
+    } finally {
+      closeDb(db);
+    }
+  });
+
+  test("serve compacts legacy uncompressed records in the background without blocking startup", async () => {
+    const rootDir = mkdtempSync(join(workDir, "serve-auto-compact-"));
+    const config = isolatedConfig(rootDir);
+    const raw = canonicalJson({ legacy: "serve background compact 🙂\n".repeat(400) });
+    const toolResult = "serve background tool result 🙂\n".repeat(400);
+    mkdirSync(dirname(config.dbPath), { recursive: true });
+    const seedDb = openDb(config.dbPath);
+    try {
+      seedDb.exec(
+        "INSERT INTO session(id, tool, source_session_id) VALUES (1, 'claude_code', 'serve-legacy')",
+      );
+      seedDb
+        .query("INSERT INTO message(id, session_id, seq, role, raw) VALUES (1, 1, 0, 'user', ?1)")
+        .run(raw);
+      seedDb
+        .query(
+          "INSERT INTO block(id, message_id, session_id, ordinal, type, tool_result) VALUES (1, 1, 1, 0, 'tool_result', ?1)",
+        )
+        .run(toolResult);
+      seedDb.query("DELETE FROM sync_state WHERE key = ?1").run(SYNC_STATE_STORAGE_COMPACT_VERSION);
+    } finally {
+      closeDb(seedDb);
+    }
+
+    const server = serve({ config, port: 0 });
+    try {
+      const deadline = Date.now() + 10_000;
+      let done = false;
+      while (Date.now() < deadline) {
+        const check = openDb(config.dbPath);
+        try {
+          if (!storageCompactionPending(check)) {
+            const msg = check
+              .query("SELECT typeof(raw) AS kind, raw FROM message WHERE id = 1")
+              .get() as { kind: string; raw: Uint8Array };
+            const blk = check
+              .query(
+                "SELECT typeof(tool_result) AS kind, tool_result, tool_result_bytes FROM block WHERE id = 1",
+              )
+              .get() as { kind: string; tool_result: Uint8Array; tool_result_bytes: number };
+            expect(msg.kind).toBe("blob");
+            expect(decodeMessageRaw(msg.raw)).toBe(raw);
+            expect(blk.kind).toBe("blob");
+            expect(decodeBlockToolResult(blk.tool_result, blk.tool_result_bytes)).toBe(toolResult);
+            done = true;
+            break;
+          }
+        } finally {
+          closeDb(check);
+        }
+        await Bun.sleep(50);
+      }
+      expect(done).toBe(true);
+    } finally {
+      await server.stop(true);
     }
   });
 });

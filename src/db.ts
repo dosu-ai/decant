@@ -24,10 +24,13 @@ import {
 import {
   beginEconomicsTransaction,
   bumpSyncStateGeneration,
+  CURRENT_STORAGE_COMPACT_VERSION,
   commitEconomicsTransaction,
   rollbackEconomicsTransaction,
   SYNC_STATE_DERIVED_PENDING,
   SYNC_STATE_RECOMMENDATIONS_PENDING,
+  SYNC_STATE_STORAGE_COMPACT_VERSION,
+  writeSyncStateInteger,
 } from "./sync-state.ts";
 
 export const LATEST_SCHEMA_VERSION = 50;
@@ -232,6 +235,16 @@ export function configureConnectionPragmas(db: Database, mode: "rw" | "ro"): voi
   }
 }
 
+export function runDiskBackedVacuum(db: Database): void {
+  // SQLite's VACUUM stages its rebuild copy in :memory: when temp_store=MEMORY.
+  db.exec("PRAGMA temp_store = FILE;");
+  try {
+    db.exec("VACUUM;");
+  } finally {
+    db.exec("PRAGMA temp_store = MEMORY;");
+  }
+}
+
 export function openDb(path: string): Database {
   // Own the file modes before SQLite touches the path: it creates a database at
   // 0644 and then copies the database file's mode onto every -wal/-shm sidecar
@@ -410,6 +423,11 @@ function ensureSchema(db: Database): void {
       } finally {
         mark.finalize();
       }
+      writeSyncStateInteger(
+        db,
+        SYNC_STATE_STORAGE_COMPACT_VERSION,
+        CURRENT_STORAGE_COMPACT_VERSION,
+      );
       assertSchemaMatchesBaseline(db);
       assertContiguousMigrationHistory(db, LATEST_SCHEMA_VERSION);
       db.exec("COMMIT;");

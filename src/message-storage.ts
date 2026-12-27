@@ -883,6 +883,121 @@ export function compactBlockToolResultStorage(
   return result;
 }
 
+interface PreparedChunkMsg {
+  id: number;
+  originalBytes: number;
+  rawMeta: string;
+  oldStoredBytes: number;
+  entry: ChunkEntry;
+}
+
+interface RawChunkCandidateRow {
+  id: number;
+  raw: string | Uint8Array;
+  raw_meta: string | null;
+  raw_bytes: number | null;
+  raw_blob: Uint8Array;
+}
+
+function prepareChunkMessage(db: Database, row: RawChunkCandidateRow): PreparedChunkMsg | null {
+  if (typeof row.raw === "string") {
+    if (row.raw_blob.byteLength > CHUNK_MAX_UNCOMPRESSED_BYTES) return null;
+    if (!bytesEqual(Buffer.from(row.raw, "utf8"), row.raw_blob)) return null;
+    let parsed: Json;
+    try {
+      parsed = JSON.parse(row.raw) as Json;
+    } catch {
+      return null;
+    }
+    const blocks = loadFactorableBlocks(db, row.id);
+    const rawMeta = rawMetadata(parsed);
+    let entry: ChunkEntry = [CHUNK_ENTRY_RAW, row.raw];
+    if (blocks.length > 0 && row.raw_blob.byteLength >= MIN_FACTOR_RAW_BYTES) {
+      const { skeleton, refsReplaced } = factorMessageRawJson(parsed, blocks);
+      if (refsReplaced > 0) {
+        const skeletonJson = canonicalJson(skeleton);
+        if (
+          byteLength(skeletonJson) < row.raw_blob.byteLength &&
+          canonicalJson(rehydrateMessageRawJson(skeleton, blocks)) === row.raw
+        ) {
+          entry = [CHUNK_ENTRY_FACTORED, skeletonJson];
+        }
+      }
+    }
+    return {
+      id: row.id,
+      originalBytes: row.raw_blob.byteLength,
+      rawMeta,
+      oldStoredBytes: row.raw_blob.byteLength + byteLength(row.raw_meta ?? ""),
+      entry,
+    };
+  }
+  if (isFactoredMessageRaw(row.raw)) {
+    let skeletonJson: string;
+    let rawMeta: string;
+    let originalBytes: number;
+    try {
+      skeletonJson = decodeFactoredSkeleton(row.raw);
+      if (byteLength(skeletonJson) > CHUNK_MAX_UNCOMPRESSED_BYTES) return null;
+      const parsedSkeleton = JSON.parse(skeletonJson) as Json;
+      if (row.raw_meta != null && row.raw_bytes != null) {
+        rawMeta = row.raw_meta;
+        originalBytes = row.raw_bytes;
+      } else {
+        const blocks = loadFactorableBlocks(db, row.id);
+        const original = canonicalJson(rehydrateMessageRawJson(parsedSkeleton, blocks));
+        rawMeta = row.raw_meta ?? rawMetadata(JSON.parse(original) as Json);
+        originalBytes = row.raw_bytes ?? byteLength(original);
+      }
+    } catch {
+      return null;
+    }
+    return {
+      id: row.id,
+      originalBytes,
+      rawMeta,
+      oldStoredBytes: row.raw.byteLength + byteLength(row.raw_meta ?? ""),
+      entry: [CHUNK_ENTRY_FACTORED, skeletonJson],
+    };
+  }
+  if (!isChunkedMessageRaw(row.raw)) {
+    if ((row.raw_bytes ?? 0) > CHUNK_MAX_UNCOMPRESSED_BYTES) return null;
+    let original: string;
+    let parsed: Json;
+    try {
+      original = decodeMessageRaw(row.raw);
+      if (byteLength(original) > CHUNK_MAX_UNCOMPRESSED_BYTES) return null;
+      parsed = JSON.parse(original) as Json;
+    } catch {
+      return null;
+    }
+    const blocks = loadFactorableBlocks(db, row.id);
+    const rawMeta = row.raw_meta ?? rawMetadata(parsed);
+    const origBytes = row.raw_bytes ?? byteLength(original);
+    let entry: ChunkEntry = [CHUNK_ENTRY_RAW, original];
+    if (blocks.length > 0 && origBytes >= MIN_FACTOR_RAW_BYTES) {
+      const { skeleton, refsReplaced } = factorMessageRawJson(parsed, blocks);
+      if (refsReplaced > 0) {
+        const skeletonJson = canonicalJson(skeleton);
+        if (
+          byteLength(skeletonJson) < origBytes &&
+          canonicalJson(rehydrateMessageRawJson(skeleton, blocks)) === original
+        ) {
+          entry = [CHUNK_ENTRY_FACTORED, skeletonJson];
+        }
+      }
+    }
+    return {
+      id: row.id,
+      originalBytes: origBytes,
+      rawMeta,
+      oldStoredBytes: row.raw.byteLength + byteLength(row.raw_meta ?? ""),
+      entry,
+    };
+  }
+  return null;
+}
+
 export function compactSessionRawChunks(
   db: Database,
   onProgress?: (result: Readonly<CompactMessageStorageResult>) => void,
@@ -899,12 +1014,19 @@ export function compactSessionRawChunks(
   const listSessions = db.prepare(
     "SELECT id FROM session WHERE id > ?1 AND id <= ?2 ORDER BY id LIMIT ?3",
   );
-  const listMessages = db.prepare(
+  const listMessageIds = db.prepare(
+    `SELECT id, seq
+       FROM message INDEXED BY idx_message_session
+      WHERE session_id = ?1
+        AND (seq, id) > (?2, ?3)
+        AND NOT (typeof(raw) = 'blob' AND substr(raw, 1, 4) = ?4)
+      ORDER BY seq, id
+      LIMIT ?5`,
+  );
+  const readMsg = db.prepare(
     `SELECT id, raw, raw_meta, raw_bytes, CAST(raw AS BLOB) AS raw_blob
        FROM message
-      WHERE session_id = ?1
-        AND NOT (typeof(raw) = 'blob' AND substr(raw, 1, 4) = ?2)
-      ORDER BY seq, id`,
+      WHERE id = ?1 AND session_id = ?2`,
   );
   const nextChunkIdStmt = db.prepare(
     "SELECT COALESCE(MAX(chunk_id), 0) AS max_chunk_id FROM message_raw_chunk WHERE session_id = ?1",
@@ -916,14 +1038,6 @@ export function compactSessionRawChunks(
     "UPDATE message SET raw = ?1, raw_meta = ?2, raw_bytes = ?3 WHERE id = ?4",
   );
 
-  interface PreparedChunkMsg {
-    id: number;
-    originalBytes: number;
-    rawMeta: string;
-    oldStoredBytes: number;
-    entry: ChunkEntry;
-  }
-
   try {
     while (afterSession < endSessionId) {
       if (isAborted(options?.cancel)) break;
@@ -932,199 +1046,137 @@ export function compactSessionRawChunks(
 
       for (const { id: sessionId } of sessions) {
         if (isAborted(options?.cancel)) break;
-        const rows = listMessages.all(sessionId, CHUNKED_RAW_MAGIC) as {
-          id: number;
-          raw: string | Uint8Array;
-          raw_meta: string | null;
-          raw_bytes: number | null;
-          raw_blob: Uint8Array;
-        }[];
-        if (rows.length < CHUNK_MIN_SESSION_MESSAGES) {
-          afterSession = sessionId;
-          options?.onCursor?.(afterSession);
-          continue;
-        }
+        let afterSeq = Number.MIN_SAFE_INTEGER;
+        let afterMsgId = 0;
+        let sessionCompleted = true;
+        let cursorRecorded = false;
 
-        const prepared: PreparedChunkMsg[] = [];
-        for (const row of rows) {
-          if (typeof row.raw === "string") {
-            if (!bytesEqual(Buffer.from(row.raw, "utf8"), row.raw_blob)) continue;
-            let parsed: Json;
-            try {
-              parsed = JSON.parse(row.raw) as Json;
-            } catch {
-              continue;
-            }
-            const blocks = loadFactorableBlocks(db, row.id);
-            const rawMeta = rawMetadata(parsed);
-            let entry: ChunkEntry = [CHUNK_ENTRY_RAW, row.raw];
-            if (blocks.length > 0 && row.raw_blob.byteLength >= MIN_FACTOR_RAW_BYTES) {
-              const { skeleton, refsReplaced } = factorMessageRawJson(parsed, blocks);
-              if (refsReplaced > 0) {
-                const skeletonJson = canonicalJson(skeleton);
-                if (
-                  byteLength(skeletonJson) < row.raw_blob.byteLength &&
-                  canonicalJson(rehydrateMessageRawJson(skeleton, blocks)) === row.raw
-                ) {
-                  entry = [CHUNK_ENTRY_FACTORED, skeletonJson];
+        while (true) {
+          if (isAborted(options?.cancel)) {
+            sessionCompleted = false;
+            break;
+          }
+          const page = listMessageIds.all(
+            sessionId,
+            afterSeq,
+            afterMsgId,
+            CHUNKED_RAW_MAGIC,
+            CHUNK_MAX_MESSAGES,
+          ) as { id: number; seq: number }[];
+          if (page.length === 0) break;
+          const lastEntry = page[page.length - 1];
+          if (lastEntry == null) break;
+          afterSeq = lastEntry.seq;
+          afterMsgId = lastEntry.id;
+
+          const isFinalPage = page.length < CHUNK_MAX_MESSAGES;
+          if (page.length < CHUNK_MIN_SESSION_MESSAGES) {
+            if (isFinalPage) break;
+            continue;
+          }
+
+          let pageScanned = 0;
+          let pageCompressed = 0;
+          let pageSaved = 0;
+          withImmediateTransaction(db, () => {
+            let nextChunkId =
+              (nextChunkIdStmt.get(sessionId) as { max_chunk_id: number }).max_chunk_id + 1;
+            let currentGroup: PreparedChunkMsg[] = [];
+            let currentBytes = 0;
+
+            const flushGroup = (): void => {
+              if (currentGroup.length === 0) return;
+              pageScanned += currentGroup.length;
+              if (currentGroup.length >= CHUNK_MIN_SESSION_MESSAGES) {
+                const entries: ChunkEntry[] = currentGroup.map((item) => item.entry);
+                const payload = zstdCompressSync(JSON.stringify(entries), { level: 3 });
+                const oldStored = currentGroup.reduce((acc, item) => acc + item.oldStoredBytes, 0);
+                const newStored =
+                  payload.byteLength +
+                  currentGroup.length * CHUNKED_RAW_REF_BYTES +
+                  currentGroup.reduce((acc, item) => acc + byteLength(item.rawMeta), 0);
+                if (oldStored - newStored >= MIN_CHUNK_SAVINGS_BYTES) {
+                  const verifiedEntries = decodeChunkEntries(payload);
+                  if (verifiedEntries.length !== currentGroup.length) {
+                    throw new Error(`session ${sessionId} chunk verification count mismatch`);
+                  }
+                  for (let idx = 0; idx < currentGroup.length; idx += 1) {
+                    const item = currentGroup[idx];
+                    const verified = verifiedEntries[idx];
+                    if (
+                      item == null ||
+                      verified == null ||
+                      verified[0] !== item.entry[0] ||
+                      verified[1] !== item.entry[1]
+                    ) {
+                      throw new Error(
+                        `message ${item?.id ?? idx} failed lossless chunk verification`,
+                      );
+                    }
+                  }
+                  const chunkId = nextChunkId++;
+                  insertChunk.run(sessionId, chunkId, payload);
+                  for (let idx = 0; idx < currentGroup.length; idx += 1) {
+                    const item = currentGroup[idx];
+                    if (item == null) continue;
+                    updateMsg.run(
+                      encodeChunkedMessageRawRef(chunkId, idx),
+                      item.rawMeta,
+                      item.originalBytes,
+                      item.id,
+                    );
+                  }
+                  pageCompressed += currentGroup.length;
+                  pageSaved += oldStored - newStored;
                 }
               }
-            }
-            prepared.push({
-              id: row.id,
-              originalBytes: row.raw_blob.byteLength,
-              rawMeta,
-              oldStoredBytes: row.raw_blob.byteLength + byteLength(row.raw_meta ?? ""),
-              entry,
-            });
-          } else if (isFactoredMessageRaw(row.raw)) {
-            let skeletonJson: string;
-            let rawMeta: string;
-            let originalBytes: number;
-            try {
-              skeletonJson = decodeFactoredSkeleton(row.raw);
-              const parsedSkeleton = JSON.parse(skeletonJson) as Json;
-              if (row.raw_meta != null && row.raw_bytes != null) {
-                rawMeta = row.raw_meta;
-                originalBytes = row.raw_bytes;
-              } else {
-                const blocks = loadFactorableBlocks(db, row.id);
-                const original = canonicalJson(rehydrateMessageRawJson(parsedSkeleton, blocks));
-                rawMeta = row.raw_meta ?? rawMetadata(JSON.parse(original) as Json);
-                originalBytes = row.raw_bytes ?? byteLength(original);
-              }
-            } catch {
-              continue;
-            }
-            prepared.push({
-              id: row.id,
-              originalBytes,
-              rawMeta,
-              oldStoredBytes: row.raw.byteLength + byteLength(row.raw_meta ?? ""),
-              entry: [CHUNK_ENTRY_FACTORED, skeletonJson],
-            });
-          } else if (!isChunkedMessageRaw(row.raw)) {
-            let original: string;
-            let parsed: Json;
-            try {
-              original = decodeMessageRaw(row.raw);
-              parsed = JSON.parse(original) as Json;
-            } catch {
-              continue;
-            }
-            const blocks = loadFactorableBlocks(db, row.id);
-            const rawMeta = row.raw_meta ?? rawMetadata(parsed);
-            const origBytes = row.raw_bytes ?? byteLength(original);
-            let entry: ChunkEntry = [CHUNK_ENTRY_RAW, original];
-            if (blocks.length > 0 && origBytes >= MIN_FACTOR_RAW_BYTES) {
-              const { skeleton, refsReplaced } = factorMessageRawJson(parsed, blocks);
-              if (refsReplaced > 0) {
-                const skeletonJson = canonicalJson(skeleton);
-                if (
-                  byteLength(skeletonJson) < origBytes &&
-                  canonicalJson(rehydrateMessageRawJson(skeleton, blocks)) === original
-                ) {
-                  entry = [CHUNK_ENTRY_FACTORED, skeletonJson];
-                }
-              }
-            }
-            prepared.push({
-              id: row.id,
-              originalBytes: origBytes,
-              rawMeta,
-              oldStoredBytes: row.raw.byteLength + byteLength(row.raw_meta ?? ""),
-              entry,
-            });
-          }
-        }
+              currentGroup = [];
+              currentBytes = 0;
+            };
 
-        if (prepared.length < CHUNK_MIN_SESSION_MESSAGES) {
-          afterSession = sessionId;
-          options?.onCursor?.(afterSession);
-          continue;
-        }
-
-        const groups: PreparedChunkMsg[][] = [];
-        let currentGroup: PreparedChunkMsg[] = [];
-        let currentBytes = 0;
-        for (const item of prepared) {
-          const itemBytes = byteLength(item.entry[1]) + 8;
-          if (
-            currentGroup.length > 0 &&
-            (currentGroup.length >= CHUNK_MAX_MESSAGES ||
-              currentBytes + itemBytes > CHUNK_MAX_UNCOMPRESSED_BYTES)
-          ) {
-            groups.push(currentGroup);
-            currentGroup = [];
-            currentBytes = 0;
-          }
-          currentGroup.push(item);
-          currentBytes += itemBytes;
-        }
-        if (currentGroup.length > 0) groups.push(currentGroup);
-
-        let sessionScanned = 0;
-        let sessionCompressed = 0;
-        let sessionSaved = 0;
-        withImmediateTransaction(db, () => {
-          let nextChunkId =
-            (nextChunkIdStmt.get(sessionId) as { max_chunk_id: number }).max_chunk_id + 1;
-          for (const group of groups) {
-            sessionScanned += group.length;
-            if (group.length < CHUNK_MIN_SESSION_MESSAGES) continue;
-            const entries: ChunkEntry[] = group.map((item) => item.entry);
-            const payload = zstdCompressSync(JSON.stringify(entries), { level: 3 });
-            const oldStored = group.reduce((acc, item) => acc + item.oldStoredBytes, 0);
-            const newStored =
-              payload.byteLength +
-              group.length * CHUNKED_RAW_REF_BYTES +
-              group.reduce((acc, item) => acc + byteLength(item.rawMeta), 0);
-            if (oldStored - newStored < MIN_CHUNK_SAVINGS_BYTES) continue;
-
-            const verifiedEntries = decodeChunkEntries(payload);
-            if (verifiedEntries.length !== group.length) {
-              throw new Error(`session ${sessionId} chunk verification count mismatch`);
-            }
-            for (let idx = 0; idx < group.length; idx += 1) {
-              const item = group[idx];
-              const verified = verifiedEntries[idx];
-              if (
-                item == null ||
-                verified == null ||
-                verified[0] !== item.entry[0] ||
-                verified[1] !== item.entry[1]
-              ) {
-                throw new Error(`message ${item?.id ?? idx} failed lossless chunk verification`);
-              }
-            }
-
-            const chunkId = nextChunkId++;
-            insertChunk.run(sessionId, chunkId, payload);
-            for (let idx = 0; idx < group.length; idx += 1) {
-              const item = group[idx];
+            for (const { id } of page) {
+              const row = readMsg.get(id, sessionId) as RawChunkCandidateRow | null;
+              if (row == null || isChunkedMessageRaw(row.raw)) continue;
+              const item = prepareChunkMessage(db, row);
               if (item == null) continue;
-              updateMsg.run(
-                encodeChunkedMessageRawRef(chunkId, idx),
-                item.rawMeta,
-                item.originalBytes,
-                item.id,
-              );
+              const itemBytes = byteLength(item.entry[1]) + 8;
+              if (itemBytes > CHUNK_MAX_UNCOMPRESSED_BYTES) continue;
+              if (
+                currentGroup.length > 0 &&
+                currentBytes + itemBytes > CHUNK_MAX_UNCOMPRESSED_BYTES
+              ) {
+                flushGroup();
+              }
+              currentGroup.push(item);
+              currentBytes += itemBytes;
             }
-            sessionCompressed += group.length;
-            sessionSaved += oldStored - newStored;
+            flushGroup();
+            if (isFinalPage) {
+              options?.onCursor?.(sessionId);
+              cursorRecorded = true;
+            }
+          });
+          result.scanned += pageScanned;
+          result.compressed += pageCompressed;
+          result.saved_bytes += pageSaved;
+          if (pageScanned > 0 || pageCompressed > 0) {
+            onProgress?.({ ...result });
           }
-          options?.onCursor?.(sessionId);
-        });
-        result.scanned += sessionScanned;
-        result.compressed += sessionCompressed;
-        result.saved_bytes += sessionSaved;
-        afterSession = sessionId;
-        onProgress?.({ ...result });
+          if (isFinalPage) break;
+        }
+
+        if (sessionCompleted) {
+          if (!cursorRecorded) {
+            options?.onCursor?.(sessionId);
+          }
+          afterSession = sessionId;
+        }
       }
     }
   } finally {
     listSessions.finalize();
-    listMessages.finalize();
+    listMessageIds.finalize();
+    readMsg.finalize();
     nextChunkIdStmt.finalize();
     insertChunk.finalize();
     updateMsg.finalize();

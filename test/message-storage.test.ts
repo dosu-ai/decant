@@ -1588,6 +1588,180 @@ describe("block tool_result storage", () => {
       closeDb(db);
     }
   });
+
+  test("chunk packing reads inside BEGIN IMMEDIATE so a concurrent writer edit is never overwritten", () => {
+    const dbPath = join(workDir, "chunk-concurrent-write.db");
+    const compactor = openDb(dbPath);
+    const writer = openDb(dbPath);
+    try {
+      compactor.exec(
+        "INSERT INTO session(id, tool, source_session_id) VALUES (1, 'claude_code', 'concurrent-1')",
+      );
+      for (let m = 0; m < 6; m += 1) {
+        const text = `Original turn ${m} ${"shared context line ".repeat(12)}`;
+        const raw = canonicalJson({
+          type: "assistant",
+          uuid: `conc-${m}`,
+          sessionId: "concurrent-1",
+          cwd: "/workspace/concurrent-test",
+          message: {
+            id: `msg_${m}`,
+            role: "assistant",
+            content: [{ type: "text", text }],
+          },
+        });
+        const msgId = Number(
+          compactor
+            .query(
+              "INSERT INTO message(session_id, seq, role, raw) VALUES (1, ?1, 'assistant', ?2)",
+            )
+            .run(m, raw).lastInsertRowid,
+        );
+        compactor
+          .query(
+            "INSERT INTO block(message_id, session_id, ordinal, type, text) VALUES (?1, 1, 0, 'text', ?2)",
+          )
+          .run(msgId, text);
+      }
+
+      const updatedText = `CONCURRENT_EDIT_WINNER ${"fresh concurrent payload ".repeat(12)}`;
+      const updatedRaw = canonicalJson({
+        type: "assistant",
+        uuid: "conc-2",
+        sessionId: "concurrent-1",
+        cwd: "/workspace/concurrent-test",
+        message: {
+          id: "msg_2",
+          role: "assistant",
+          content: [{ type: "text", text: updatedText }],
+        },
+      });
+
+      const originalExec = compactor.exec.bind(compactor);
+      let injected = false;
+      const execSpy = spyOn(compactor, "exec").mockImplementation((sql: string) => {
+        if (!injected && sql.trim().toUpperCase().startsWith("BEGIN IMMEDIATE")) {
+          injected = true;
+          // Commit a concurrent update from a second connection right after IDs were scanned
+          // and immediately before the compactor acquires its write transaction.
+          writer.exec("BEGIN IMMEDIATE");
+          writer
+            .query("UPDATE message SET raw = ?1, raw_meta = NULL, raw_bytes = NULL WHERE seq = 2")
+            .run(updatedRaw);
+          writer
+            .query(
+              "UPDATE block SET text = ?1 WHERE message_id = (SELECT id FROM message WHERE seq = 2)",
+            )
+            .run(updatedText);
+          writer.exec("COMMIT");
+        }
+        return originalExec(sql);
+      });
+      try {
+        const packed = compactSessionRawChunks(compactor);
+        expect(packed.compressed).toBe(6);
+      } finally {
+        execSpy.mockRestore();
+      }
+      expect(injected).toBe(true);
+
+      const editedRow = compactor.query("SELECT id, raw FROM message WHERE seq = 2").get() as {
+        id: number;
+        raw: string | Uint8Array;
+      };
+      expect(isChunkedMessageRaw(editedRow.raw)).toBe(true);
+      expect(decodeStoredMessageRaw(compactor, editedRow.id, editedRow.raw)).toBe(updatedRaw);
+    } finally {
+      closeDb(writer);
+      closeDb(compactor);
+    }
+  });
+
+  test("pages large sessions in bounded chunks, resumes mid-session on cancel, and leaves giant outliers inline", () => {
+    const db = openDb(join(workDir, "chunk-large-paged.db"));
+    try {
+      db.exec("INSERT INTO session(id, tool, source_session_id) VALUES (1, 'claude_code', 'big')");
+      const expected = new Map<number, string>();
+      const outlierPayload = "X".repeat(300_000);
+      for (let m = 0; m < 135; m += 1) {
+        const raw = canonicalJson({
+          type: "assistant",
+          uuid: `big-${m}`,
+          sessionId: "big",
+          cwd: "/workspace/large-session",
+          gitBranch: "main",
+          message: {
+            id: `msg_${m}`,
+            role: "assistant",
+            content: [
+              {
+                type: "text",
+                text: m === 70 ? outlierPayload : `Paged message ${m} ${"repeated ".repeat(15)}`,
+              },
+            ],
+          },
+        });
+        const id = Number(
+          db
+            .query(
+              "INSERT INTO message(session_id, seq, role, raw) VALUES (1, ?1, 'assistant', ?2)",
+            )
+            .run(m, raw).lastInsertRowid,
+        );
+        expected.set(id, raw);
+      }
+
+      const cancel = { aborted: false };
+      let cursor = 0;
+      const first = compactSessionRawChunks(
+        db,
+        () => {
+          cancel.aborted = true;
+        },
+        {
+          cancel,
+          onCursor: (id) => {
+            cursor = id;
+          },
+        },
+      );
+      expect(first.compressed).toBe(64);
+      expect(cursor).toBe(0);
+      expect(
+        (db.query("SELECT COUNT(*) AS n FROM message_raw_chunk").get() as { n: number }).n,
+      ).toBe(1);
+
+      const second = compactSessionRawChunks(db, undefined, {
+        startAfterId: cursor,
+        onCursor: (id) => {
+          cursor = id;
+        },
+      });
+      // 135 total - 64 already chunked - 1 oversized outlier (> 256 KiB) = 70 newly chunked.
+      expect(second.compressed).toBe(70);
+      expect(cursor).toBe(1);
+      expect(
+        (db.query("SELECT COUNT(*) AS n FROM message_raw_chunk").get() as { n: number }).n,
+      ).toBe(3);
+
+      const rows = db.query("SELECT id, seq, raw FROM message ORDER BY seq").all() as {
+        id: number;
+        seq: number;
+        raw: string | Uint8Array;
+      }[];
+      expect(rows).toHaveLength(135);
+      for (const row of rows) {
+        if (row.seq === 70) {
+          expect(isChunkedMessageRaw(row.raw)).toBe(false);
+        } else {
+          expect(isChunkedMessageRaw(row.raw)).toBe(true);
+        }
+        expect(decodeStoredMessageRaw(db, row.id, row.raw)).toBe(expected.get(row.id) ?? "");
+      }
+    } finally {
+      closeDb(db);
+    }
+  });
 });
 
 describe("SQL readers of message source records", () => {

@@ -1,4 +1,4 @@
--- decant:schema_version=50
+-- decant:schema_version=51
 CREATE TABLE schema_migrations(
             version INTEGER PRIMARY KEY,
             applied_at TEXT NOT NULL
@@ -278,8 +278,7 @@ CREATE INDEX idx_billed_request_session ON billed_request(session_id);
 CREATE INDEX idx_unbilled_request_request ON unbilled_request(request_id);
 CREATE VIRTUAL TABLE block_fts USING fts5(
   text, tool_name, tool_input,
-  content='block', content_rowid='id',
-  prefix='2 3'
+  content='block', content_rowid='id'
 );
 CREATE TRIGGER block_ai AFTER INSERT ON block BEGIN
   INSERT INTO block_fts(rowid, text, tool_name, tool_input)

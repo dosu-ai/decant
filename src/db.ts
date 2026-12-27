@@ -33,7 +33,7 @@ import {
   writeSyncStateInteger,
 } from "./sync-state.ts";
 
-export const LATEST_SCHEMA_VERSION = 50;
+export const LATEST_SCHEMA_VERSION = 51;
 
 const logger = getDecantLogger("db");
 let expectedSchemaManifest: SchemaManifest | null = null;
@@ -1298,6 +1298,56 @@ function migrate(db: Database, current: number): void {
       }
       db.query(
         "INSERT INTO schema_migrations (version, applied_at) VALUES (50, datetime('now'))",
+      ).run();
+    }
+    if (current < 51) {
+      if (hasTable(db, "block_fts") && hasTable(db, "block")) {
+        const ftsSql = (
+          db
+            .query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'block_fts'")
+            .get() as { sql: string | null } | null
+        )?.sql;
+        if (ftsSql != null && /\bprefix\s*=/i.test(ftsSql)) {
+          const blockCount = (db.query("SELECT COUNT(*) AS n FROM block").get() as { n: number }).n;
+          logger.info("Rebuilding the full-text index without redundant prefix tables.", {
+            "event.name": "decant.schema.fts_rebuild",
+            "schema.version": 51,
+            "block.count": blockCount,
+          });
+          db.exec(`
+            CREATE VIRTUAL TABLE block_fts_new USING fts5(
+              text, tool_name, tool_input,
+              content='block', content_rowid='id'
+            );
+            DROP TRIGGER IF EXISTS block_ai;
+            DROP TRIGGER IF EXISTS block_ad;
+            DROP TRIGGER IF EXISTS block_au;
+            DROP TABLE block_fts;
+            ALTER TABLE block_fts_new RENAME TO block_fts;
+            CREATE TRIGGER block_ai AFTER INSERT ON block BEGIN
+              INSERT INTO block_fts(rowid, text, tool_name, tool_input)
+              VALUES (new.id, new.text, new.tool_name, new.tool_input);
+            END;
+            CREATE TRIGGER block_ad AFTER DELETE ON block BEGIN
+              INSERT INTO block_fts(block_fts, rowid, text, tool_name, tool_input)
+              VALUES ('delete', old.id, old.text, old.tool_name, old.tool_input);
+            END;
+            CREATE TRIGGER block_au AFTER UPDATE ON block
+            WHEN old.text IS NOT new.text
+              OR old.tool_name IS NOT new.tool_name
+              OR old.tool_input IS NOT new.tool_input
+            BEGIN
+              INSERT INTO block_fts(block_fts, rowid, text, tool_name, tool_input)
+              VALUES ('delete', old.id, old.text, old.tool_name, old.tool_input);
+              INSERT INTO block_fts(rowid, text, tool_name, tool_input)
+              VALUES (new.id, new.text, new.tool_name, new.tool_input);
+            END;
+            INSERT INTO block_fts(block_fts) VALUES('rebuild');
+          `);
+        }
+      }
+      db.query(
+        "INSERT INTO schema_migrations (version, applied_at) VALUES (51, datetime('now'))",
       ).run();
     }
     assertSchemaMatchesBaseline(db);

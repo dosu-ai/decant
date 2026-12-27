@@ -219,7 +219,7 @@ describe("openDb", () => {
         .query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'block_fts'")
         .get() as { sql: string }
     ).sql;
-    expect(ftsSql).toContain("prefix='2 3'");
+    expect(ftsSql).not.toContain("prefix=");
     db.close();
   });
 
@@ -1480,7 +1480,7 @@ describe("openDb", () => {
         .query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'block_fts'")
         .get() as { sql: string }
     ).sql;
-    expect(ftsSql).toContain("prefix='2 3'");
+    expect(ftsSql).not.toContain("prefix=");
     expect(
       db
         .query("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_block_tool_use'")
@@ -2286,6 +2286,97 @@ describe("planner statistics helpers", () => {
       expect(ftsSegmentRangePlan(db)).toBe(ROWID_RANGE_SEARCH);
     } finally {
       closeDb(db);
+    }
+  });
+
+  test("v51 rebuilds block_fts without redundant prefix indexes while keeping search and tool_result update guard intact", () => {
+    const path = freshPath();
+    const legacy = openDb(path);
+    legacy.exec(`
+      INSERT INTO session(id, tool, source_session_id) VALUES (1, 'claude_code', 'v50-fts');
+      INSERT INTO message(id, session_id, seq, role, raw) VALUES (1, 1, 0, 'user', '{}');
+    `);
+    const insertBlock = legacy.prepare(
+      "INSERT INTO block(message_id, session_id, ordinal, type, text, tool_result) VALUES (1, 1, ?1, 'text', ?2, 'initial')",
+    );
+    for (let i = 0; i < 60; i += 1) {
+      insertBlock.run(i, `portable schema migration block_${i} identifier_${i} alpha_beta_${i} db`);
+    }
+    insertBlock.finalize();
+    legacy.exec(`
+      DROP TRIGGER IF EXISTS block_ai;
+      DROP TRIGGER IF EXISTS block_ad;
+      DROP TRIGGER IF EXISTS block_au;
+      DROP TABLE block_fts;
+      CREATE VIRTUAL TABLE block_fts USING fts5(
+        text, tool_name, tool_input,
+        content='block', content_rowid='id',
+        prefix='2 3'
+      );
+      CREATE TRIGGER block_ai AFTER INSERT ON block BEGIN
+        INSERT INTO block_fts(rowid, text, tool_name, tool_input)
+        VALUES (new.id, new.text, new.tool_name, new.tool_input);
+      END;
+      CREATE TRIGGER block_ad AFTER DELETE ON block BEGIN
+        INSERT INTO block_fts(block_fts, rowid, text, tool_name, tool_input)
+        VALUES ('delete', old.id, old.text, old.tool_name, old.tool_input);
+      END;
+      CREATE TRIGGER block_au AFTER UPDATE ON block
+      WHEN old.text IS NOT new.text
+        OR old.tool_name IS NOT new.tool_name
+        OR old.tool_input IS NOT new.tool_input
+      BEGIN
+        INSERT INTO block_fts(block_fts, rowid, text, tool_name, tool_input)
+        VALUES ('delete', old.id, old.text, old.tool_name, old.tool_input);
+        INSERT INTO block_fts(rowid, text, tool_name, tool_input)
+        VALUES (new.id, new.text, new.tool_name, new.tool_input);
+      END;
+      INSERT INTO block_fts(block_fts) VALUES('rebuild');
+      DELETE FROM schema_migrations WHERE version > 50;
+    `);
+    const beforeBytes = (
+      legacy
+        .query("SELECT SUM(pgsize) AS bytes FROM dbstat WHERE name = 'block_fts_data'")
+        .get() as { bytes: number }
+    ).bytes;
+    closeDb(legacy);
+
+    const migrated = openDb(path);
+    try {
+      const ftsSql = (
+        migrated
+          .query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'block_fts'")
+          .get() as { sql: string }
+      ).sql;
+      expect(ftsSql).not.toContain("prefix=");
+      const afterBytes = (
+        migrated
+          .query("SELECT SUM(pgsize) AS bytes FROM dbstat WHERE name = 'block_fts_data'")
+          .get() as { bytes: number }
+      ).bytes;
+      expect(afterBytes).toBeLessThan(beforeBytes);
+      expect(
+        (
+          migrated
+            .query("SELECT COUNT(*) AS n FROM block_fts WHERE block_fts MATCH '\"por\"*'")
+            .get() as { n: number }
+        ).n,
+      ).toBe(60);
+      expect(
+        (
+          migrated
+            .query(
+              'SELECT COUNT(*) AS n FROM block_fts WHERE block_fts MATCH \'"portable" "schema"\'',
+            )
+            .get() as { n: number }
+        ).n,
+      ).toBe(60);
+      migrated.exec("UPDATE block SET tool_result = 'updated-without-fts-churn' WHERE id = 1");
+      expect(() =>
+        migrated.run("INSERT INTO block_fts(block_fts, rank) VALUES ('integrity-check', 1)"),
+      ).not.toThrow();
+    } finally {
+      closeDb(migrated);
     }
   });
 });

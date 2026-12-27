@@ -46,18 +46,21 @@ const parsers = [
 
 const searchDb = new Database(":memory:");
 searchDb.exec(`
-  CREATE VIRTUAL TABLE search_property_fts USING fts5(text, prefix='2 3');
-  INSERT INTO search_property_fts(text) VALUES ('auth token flow'), ('quoted words');
+  CREATE VIRTUAL TABLE search_property_fts USING fts5(text);
+  INSERT INTO search_property_fts(text) VALUES ('auth token flow'), ('quoted words'), ('go db id');
 `);
 afterAll(() => searchDb.close());
 
 describe("buildFtsQuery", () => {
-  test("quotes words, preserves phrases, escapes quotes, and prefixes only the final token", () => {
+  test("quotes words, preserves phrases, escapes quotes, and prefixes only final tokens of 3+ chars", () => {
     expect(buildFtsQuery("auth token")).toBe('"auth" "token"*');
     expect(buildFtsQuery('auth "token flow"')).toBe('"auth" "token flow"*');
     expect(buildFtsQuery('"say \\"hello\\"" next')).toBe('"say ""hello""" "next"*');
     expect(buildFtsQuery('"unfinished phrase')).toBe('"unfinished phrase"*');
     expect(buildFtsQuery('auth"token')).toBe('"auth""token"*');
+    expect(buildFtsQuery("go")).toBe('"go"');
+    expect(buildFtsQuery("sqlite db")).toBe('"sqlite" "db"');
+    expect(buildFtsQuery("com")).toBe('"com"*');
   });
 
   test("always produces an FTS5-safe query for arbitrary user input", async () => {

@@ -1762,6 +1762,64 @@ describe("block tool_result storage", () => {
       closeDb(db);
     }
   });
+
+  test("excludes block payloads with unpaired UTF-16 surrogates from factoring so persisted message.raw stays byte-exact", () => {
+    const db = openDb(join(workDir, "surrogate-factoring.db"));
+    try {
+      const loneHighText = `${"a".repeat(400)}\ud800`;
+      const loneLowResult = `${"b".repeat(1_500)}\udc00`;
+      const jsonl = [
+        JSON.stringify({
+          type: "assistant",
+          uuid: "surr-1",
+          sessionId: "surr-sess",
+          cwd: "/workspace/surrogate",
+          timestamp: "2026-11-02T10:00:00.000Z",
+          message: {
+            id: "msg_surr_1",
+            role: "assistant",
+            model: "claude-sonnet-4-6",
+            content: [
+              { type: "text", text: loneHighText },
+              { type: "tool_use", id: "tu_surr", name: "Bash", input: { command: "echo ok" } },
+            ],
+          },
+        }),
+        JSON.stringify({
+          type: "user",
+          uuid: "surr-2",
+          sessionId: "surr-sess",
+          cwd: "/workspace/surrogate",
+          timestamp: "2026-11-02T10:00:01.000Z",
+          message: {
+            role: "user",
+            content: [{ type: "tool_result", tool_use_id: "tu_surr", content: loneLowResult }],
+          },
+        }),
+      ].join("\n");
+
+      const parsed = parseClaudeSession("surr-sess", jsonl);
+      upsertSession(db, parsed, "/tmp/surr-sess.jsonl", 1, Buffer.byteLength(jsonl), "h1");
+
+      const rows = db.query("SELECT id, seq, raw FROM message ORDER BY seq").all() as {
+        id: number;
+        seq: number;
+        raw: string | Uint8Array;
+      }[];
+      expect(rows).toHaveLength(2);
+      for (let i = 0; i < rows.length; i += 1) {
+        const row = rows[i];
+        const expectedMsg = parsed.session.messages[i];
+        expect(row).toBeDefined();
+        expect(expectedMsg).toBeDefined();
+        if (row == null || expectedMsg == null) continue;
+        expect(isFactoredMessageRaw(row.raw)).toBe(false);
+        expect(decodeStoredMessageRaw(db, row.id, row.raw)).toBe(canonicalJson(expectedMsg.raw));
+      }
+    } finally {
+      closeDb(db);
+    }
+  });
 });
 
 describe("SQL readers of message source records", () => {

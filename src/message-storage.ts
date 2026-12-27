@@ -237,12 +237,15 @@ function factorMessageRawJson(
   const stringRefs = new Map<string, [number, FactorRefField]>();
   const objectRefs = new Map<string, [number, FactorRefField]>();
   for (const block of blocks) {
-    if (block.toolResult != null && byteLength(block.toolResult) >= MIN_FACTOR_FIELD_BYTES) {
+    if (
+      block.toolResult?.isWellFormed() &&
+      byteLength(block.toolResult) >= MIN_FACTOR_FIELD_BYTES
+    ) {
       if (!stringRefs.has(block.toolResult)) {
         stringRefs.set(block.toolResult, [block.ordinal, "tr"]);
       }
     }
-    if (block.text != null && byteLength(block.text) >= MIN_FACTOR_FIELD_BYTES) {
+    if (block.text?.isWellFormed() && byteLength(block.text) >= MIN_FACTOR_FIELD_BYTES) {
       if (!stringRefs.has(block.text)) {
         stringRefs.set(block.text, [block.ordinal, "tx"]);
       }
@@ -250,7 +253,7 @@ function factorMessageRawJson(
         objectRefs.set(block.text, [block.ordinal, "txo"]);
       }
     }
-    if (block.toolInput != null && byteLength(block.toolInput) >= MIN_FACTOR_FIELD_BYTES) {
+    if (block.toolInput?.isWellFormed() && byteLength(block.toolInput) >= MIN_FACTOR_FIELD_BYTES) {
       if (!objectRefs.has(block.toolInput)) {
         objectRefs.set(block.toolInput, [block.ordinal, "ti"]);
       }

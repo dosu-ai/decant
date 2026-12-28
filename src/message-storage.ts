@@ -24,6 +24,7 @@ const MIN_RAW_SAVINGS_BYTES = 64;
 const MIN_FACTOR_UPGRADE_SAVINGS_BYTES = 32;
 const MIN_TOOL_RESULT_SAVINGS_BYTES = 32;
 const COMPACT_BATCH_SIZE = 128;
+const COMPACT_BATCH_MAX_BYTES = 4 * 1024 * 1024;
 const COMPACT_SCAN_WINDOW = 4_096;
 const CHUNK_MAX_MESSAGES = 64;
 const CHUNK_MAX_UNCOMPRESSED_BYTES = 256 * 1024;
@@ -574,6 +575,12 @@ export function decodeMessageRaw(
 
 export type MessageRawChunkCache = Map<number, ChunkEntry[]>;
 
+/**
+ * Decodes an already-fetched `message.raw` value. Callers must fetch `raw` and
+ * invoke this helper within the same SQLite transaction snapshot so concurrent
+ * writes cannot modify referenced blocks or chunks in between; use
+ * `readStoredMessageRaw` when starting from a `messageId`.
+ */
 export function decodeStoredMessageRaw(
   db: Database,
   messageId: number,
@@ -607,6 +614,35 @@ export function decodeStoredMessageRaw(
     return decodeMessageRaw(raw, getBlocks());
   }
   return decodeMessageRaw(raw);
+}
+
+/**
+ * Reads and decodes a stored message source record within one SQLite read
+ * snapshot so factored block lookups and chunk reads stay consistent under
+ * concurrent writes.
+ */
+export function readStoredMessageRaw(db: Database, messageId: number): string | null {
+  const readOnce = (): string | null => {
+    const row = db.query("SELECT raw FROM message WHERE id = ?1").get(messageId) as {
+      raw: string | Uint8Array;
+    } | null;
+    if (row == null) return null;
+    return decodeStoredMessageRaw(db, messageId, row.raw);
+  };
+  if (db.inTransaction) return readOnce();
+  db.exec("BEGIN DEFERRED;");
+  try {
+    const decoded = readOnce();
+    db.exec("COMMIT;");
+    return decoded;
+  } catch (error) {
+    try {
+      db.exec("ROLLBACK;");
+    } catch {
+      // Preserve the original read error if SQLite already rolled back.
+    }
+    throw error;
+  }
 }
 
 /**
@@ -795,12 +831,16 @@ export function compactMessageStorage(
           break;
         }
         const batchLastId = batch[batch.length - 1]?.id ?? windowEnd;
-        const nextAfter = batch.length < COMPACT_BATCH_SIZE ? windowEnd : batchLastId;
+        let nextAfter = batch.length < COMPACT_BATCH_SIZE ? windowEnd : batchLastId;
         let batchScanned = 0;
         let batchCompressed = 0;
         let batchSaved = 0;
         withImmediateTransaction(db, () => {
-          for (const { id } of batch) {
+          let batchBytes = 0;
+          for (let i = 0; i < batch.length; i += 1) {
+            const entry = batch[i];
+            if (entry == null) continue;
+            const { id } = entry;
             const row = read.get(id) as {
               raw: string | Uint8Array;
               raw_meta: string | null;
@@ -809,43 +849,60 @@ export function compactMessageStorage(
             if (row == null) continue;
             if (typeof row.raw === "string") {
               batchScanned += 1;
-              if (!bytesEqual(Buffer.from(row.raw, "utf8"), row.raw_blob)) continue;
-              const blocks = loadFactorableBlocks(db, id);
-              const encoded = encodeMessageRaw(row.raw, undefined, blocks);
-              if (typeof encoded.raw === "string") continue;
-              const decoded = decodeMessageRaw(encoded.raw, blocks);
-              if (!bytesEqual(Buffer.from(decoded, "utf8"), row.raw_blob) || decoded !== row.raw) {
-                throw new Error(`message ${id} failed lossless compression verification`);
+              batchBytes += row.raw_blob.byteLength;
+              if (bytesEqual(Buffer.from(row.raw, "utf8"), row.raw_blob)) {
+                const blocks = loadFactorableBlocks(db, id);
+                const encoded = encodeMessageRaw(row.raw, undefined, blocks);
+                if (typeof encoded.raw !== "string") {
+                  const decoded = decodeMessageRaw(encoded.raw, blocks);
+                  if (
+                    !bytesEqual(Buffer.from(decoded, "utf8"), row.raw_blob) ||
+                    decoded !== row.raw
+                  ) {
+                    throw new Error(`message ${id} failed lossless compression verification`);
+                  }
+                  update.run(encoded.raw, encoded.rawMeta, encoded.rawBytes, id);
+                  batchCompressed += 1;
+                  batchSaved +=
+                    row.raw_blob.byteLength -
+                    encoded.raw.byteLength -
+                    byteLength(encoded.rawMeta ?? "");
+                }
               }
-              update.run(encoded.raw, encoded.rawMeta, encoded.rawBytes, id);
-              batchCompressed += 1;
-              batchSaved +=
-                row.raw_blob.byteLength -
-                encoded.raw.byteLength -
-                byteLength(encoded.rawMeta ?? "");
             } else if (!isFactoredMessageRaw(row.raw) && !isChunkedMessageRaw(row.raw)) {
               batchScanned += 1;
-              let original: string;
-              let blocks: FactorableBlock[];
+              let original: string | null = null;
+              let blocks: FactorableBlock[] = [];
               try {
                 original = decodeMessageRaw(row.raw);
                 blocks = loadFactorableBlocks(db, id);
               } catch {
-                continue;
+                original = null;
               }
-              if (blocks.length === 0) continue;
-              const encoded = encodeMessageRaw(original, undefined, blocks);
-              if (!isFactoredMessageRaw(encoded.raw) || typeof encoded.raw === "string") continue;
-              const oldStoredBytes = row.raw.byteLength + byteLength(row.raw_meta ?? "");
-              const newStoredBytes = encoded.raw.byteLength + byteLength(encoded.rawMeta ?? "");
-              if (oldStoredBytes - newStoredBytes < MIN_FACTOR_UPGRADE_SAVINGS_BYTES) continue;
-              const decoded = decodeMessageRaw(encoded.raw, blocks);
-              if (decoded !== original) {
-                throw new Error(`message ${id} failed lossless factoring verification`);
+              if (original != null) {
+                batchBytes += byteLength(original);
+                if (blocks.length > 0) {
+                  const encoded = encodeMessageRaw(original, undefined, blocks);
+                  if (isFactoredMessageRaw(encoded.raw) && typeof encoded.raw !== "string") {
+                    const oldStoredBytes = row.raw.byteLength + byteLength(row.raw_meta ?? "");
+                    const newStoredBytes =
+                      encoded.raw.byteLength + byteLength(encoded.rawMeta ?? "");
+                    if (oldStoredBytes - newStoredBytes >= MIN_FACTOR_UPGRADE_SAVINGS_BYTES) {
+                      const decoded = decodeMessageRaw(encoded.raw, blocks);
+                      if (decoded !== original) {
+                        throw new Error(`message ${id} failed lossless factoring verification`);
+                      }
+                      update.run(encoded.raw, encoded.rawMeta, encoded.rawBytes, id);
+                      batchCompressed += 1;
+                      batchSaved += oldStoredBytes - newStoredBytes;
+                    }
+                  }
+                }
               }
-              update.run(encoded.raw, encoded.rawMeta, encoded.rawBytes, id);
-              batchCompressed += 1;
-              batchSaved += oldStoredBytes - newStoredBytes;
+            }
+            if (batchBytes >= COMPACT_BATCH_MAX_BYTES && i + 1 < batch.length) {
+              nextAfter = id;
+              break;
             }
           }
           options?.onCursor?.(nextAfter);
@@ -910,12 +967,16 @@ export function compactBlockToolResultStorage(
           break;
         }
         const batchLastId = batch[batch.length - 1]?.id ?? windowEnd;
-        const nextAfter = batch.length < COMPACT_BATCH_SIZE ? windowEnd : batchLastId;
+        let nextAfter = batch.length < COMPACT_BATCH_SIZE ? windowEnd : batchLastId;
         let batchScanned = 0;
         let batchCompressed = 0;
         let batchSaved = 0;
         withImmediateTransaction(db, () => {
-          for (const { id } of batch) {
+          let batchBytes = 0;
+          for (let i = 0; i < batch.length; i += 1) {
+            const entry = batch[i];
+            if (entry == null) continue;
+            const { id } = entry;
             const row = read.get(id) as {
               tool_result: string | Uint8Array | null;
               raw_blob: Uint8Array | null;
@@ -924,19 +985,26 @@ export function compactBlockToolResultStorage(
               continue;
             }
             batchScanned += 1;
-            if (!bytesEqual(Buffer.from(row.tool_result, "utf8"), row.raw_blob)) continue;
-            const encoded = encodeBlockToolResult(row.tool_result);
-            if (encoded.toolResult == null || typeof encoded.toolResult === "string") continue;
-            const decompressed = zstdDecompressSync(encoded.toolResult);
-            if (
-              !bytesEqual(decompressed, row.raw_blob) ||
-              STRICT_UTF8_DECODER.decode(decompressed) !== row.tool_result
-            ) {
-              throw new Error(`block ${id} failed lossless compression verification`);
+            batchBytes += row.raw_blob.byteLength;
+            if (bytesEqual(Buffer.from(row.tool_result, "utf8"), row.raw_blob)) {
+              const encoded = encodeBlockToolResult(row.tool_result);
+              if (encoded.toolResult != null && typeof encoded.toolResult !== "string") {
+                const decompressed = zstdDecompressSync(encoded.toolResult);
+                if (
+                  !bytesEqual(decompressed, row.raw_blob) ||
+                  STRICT_UTF8_DECODER.decode(decompressed) !== row.tool_result
+                ) {
+                  throw new Error(`block ${id} failed lossless compression verification`);
+                }
+                update.run(encoded.toolResult, encoded.toolResultBytes, id);
+                batchCompressed += 1;
+                batchSaved += row.raw_blob.byteLength - encoded.toolResult.byteLength;
+              }
             }
-            update.run(encoded.toolResult, encoded.toolResultBytes, id);
-            batchCompressed += 1;
-            batchSaved += row.raw_blob.byteLength - encoded.toolResult.byteLength;
+            if (batchBytes >= COMPACT_BATCH_MAX_BYTES && i + 1 < batch.length) {
+              nextAfter = id;
+              break;
+            }
           }
           options?.onCursor?.(nextAfter);
         });

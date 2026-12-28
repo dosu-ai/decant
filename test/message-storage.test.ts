@@ -23,6 +23,7 @@ import {
   type FactorableBlock,
   isChunkedMessageRaw,
   isFactoredMessageRaw,
+  readStoredMessageRaw,
   storageCompactionPending,
 } from "../src/message-storage.ts";
 import { deriveModelUsage } from "../src/model-usage.ts";
@@ -1919,6 +1920,92 @@ describe("block tool_result storage", () => {
     expect(isFactoredMessageRaw(encoded.raw)).toBe(true);
     expect(decodeMessageRaw(encoded.raw, blocks)).toBe(raw);
     expect(elapsedMs).toBeLessThan(200);
+  });
+
+  test("readStoredMessageRaw decodes inline, factored, and chunked rows inside one snapshot and respects active transactions", () => {
+    const db = openDb(join(workDir, "read-stored-snapshot.db"));
+    try {
+      db.exec("INSERT INTO session(id, tool, source_session_id) VALUES (1, 'claude_code', 'snap')");
+      const expected: string[] = [];
+      for (let i = 0; i < 6; i += 1) {
+        const text = `Snapshot test message ${i} ${"shared phrasing ".repeat(15)}`;
+        const raw = canonicalJson({
+          type: "assistant",
+          uuid: `snap-${i}`,
+          sessionId: "snap",
+          message: { role: "assistant", content: [{ type: "text", text }] },
+        });
+        expected.push(raw);
+        const blocks: FactorableBlock[] = [
+          { ordinal: 0, type: "text", text, toolInput: null, toolResult: null },
+        ];
+        const encoded = encodeMessageRaw(raw, undefined, blocks);
+        const msgId = Number(
+          db
+            .query(
+              "INSERT INTO message(session_id, seq, role, raw, raw_meta, raw_bytes) VALUES (1, ?1, 'assistant', ?2, ?3, ?4)",
+            )
+            .run(i, encoded.raw, encoded.rawMeta, encoded.rawBytes).lastInsertRowid,
+        );
+        db.query(
+          "INSERT INTO block(message_id, session_id, ordinal, type, text) VALUES (?1, 1, 0, 'text', ?2)",
+        ).run(msgId, text);
+      }
+
+      // Factored rows outside and inside an explicit transaction.
+      expect(readStoredMessageRaw(db, 1)).toBe(expected[0] ?? "");
+      expect(readStoredMessageRaw(db, 9999)).toBeNull();
+      db.exec("BEGIN DEFERRED;");
+      try {
+        expect(readStoredMessageRaw(db, 2)).toBe(expected[1] ?? "");
+        expect(db.inTransaction).toBe(true);
+      } finally {
+        db.exec("COMMIT;");
+      }
+
+      // Chunked rows after packing.
+      expect(compactSessionRawChunks(db).compressed).toBe(6);
+      for (let i = 0; i < expected.length; i += 1) {
+        expect(readStoredMessageRaw(db, i + 1)).toBe(expected[i] ?? "");
+      }
+    } finally {
+      closeDb(db);
+    }
+  });
+
+  test("splits large tool_result compaction batches by byte budget with atomic cursor updates", () => {
+    const db = openDb(join(workDir, "byte-budget-compact.db"));
+    try {
+      db.exec("INSERT INTO session(id, tool, source_session_id) VALUES (1, 'claude_code', 'bb')");
+      db.exec("INSERT INTO message(id, session_id, seq, role, raw) VALUES (1, 1, 0, 'tool', '{}')");
+      const twoMiB = "A".repeat(2 * 1024 * 1024);
+      const ins = db.prepare(
+        "INSERT INTO block(id, message_id, session_id, ordinal, type, tool_result) VALUES (?1, 1, 1, ?1, 'tool_result', ?2)",
+      );
+      for (let i = 1; i <= 6; i += 1) {
+        ins.run(i, `${twoMiB}-${i}`);
+      }
+      ins.finalize();
+
+      const cursors: number[] = [];
+      const res = compactBlockToolResultStorage(db, undefined, {
+        onCursor: (id) => cursors.push(id),
+      });
+      expect(res.compressed).toBe(6);
+      // 6 * 2 MiB = 12 MiB under a 4 MiB per-tx budget must split into multiple committed batches.
+      expect(cursors.length).toBeGreaterThanOrEqual(3);
+      expect(cursors.at(-1)).toBe(6);
+      for (let i = 1; i <= 6; i += 1) {
+        const row = db
+          .query("SELECT tool_result, tool_result_bytes FROM block WHERE id = ?1")
+          .get(i) as { tool_result: Uint8Array; tool_result_bytes: number };
+        expect(decodeBlockToolResult(row.tool_result, row.tool_result_bytes)).toBe(
+          `${twoMiB}-${i}`,
+        );
+      }
+    } finally {
+      closeDb(db);
+    }
   });
 });
 

@@ -564,11 +564,14 @@ index untouched.
 For compressed, factored, or chunked source records, `message.raw_meta` holds
 the small JSON projection that transcript and accounting queries need, and
 `message.raw_bytes` records the original UTF-8 byte count. These queries read
-the projection without inflating or rehydrating the full source record. Code
-reading complete source records or tool results directly from SQLite should use
-`decodeStoredMessageRaw` and `decodeBlockToolResult` from
+the projection without inflating or rehydrating the full source record. Code reading complete source records or tool results directly from SQLite
+should use `readStoredMessageRaw` and `decodeBlockToolResult` from
 `src/message-storage.ts` for TEXT, Zstandard BLOB, factored BLOB, and chunked
-BLOB rows.
+BLOB rows. `readStoredMessageRaw` reads the message row and any referenced
+blocks or session chunk inside a single SQLite read snapshot; callers using
+`decodeStoredMessageRaw` on an already-fetched `raw` value must fetch `raw` and
+decode it inside the same SQLite transaction so concurrent syncs cannot modify
+dependent blocks or chunks in between.
 
 ### Secret redaction
 
@@ -652,12 +655,17 @@ records and normalized transcript text.
 
 New and changed sessions use lossless compression for `message.raw` and
 `block.tool_result` when they are ingested, factoring large verbatim block
-payloads out of `message.raw` so they are not stored twice. Opening an archive
-upgraded from an older release adds the storage columns and tables without
-blocking startup. `decant serve` then compresses remaining legacy records and
-packs multi-message sessions into session-level Zstd chunks in
-`message_raw_chunk` automatically in the background in bounded, resumable
-batches, and `decant sync` runs the same one-time pass when it finishes
+payloads out of `message.raw` so they are not stored twice. The first writable
+open of an archive from an older schema version runs its schema migration
+synchronously before serving requests, including rebuilding `block_fts` without
+prefix indexes and creating `message_raw_chunk`; if interrupted, reopening the
+archive retries the migration. On a large archive, run
+`decant --no-sync db migrate` before restarting `decant serve` if you want the
+index rebuild to finish before accepting requests. After the migration commits,
+`decant serve` compresses remaining legacy records and packs multi-message
+sessions into session-level Zstd chunks in `message_raw_chunk` automatically in
+the background in bounded, resumable batches (capped by both row count and byte
+budget), and `decant sync` runs the same one-time pass when it finishes
 syncing. Freed pages are reused by later writes; run
 `decant --no-sync db vacuum` to shrink the file on disk.
 

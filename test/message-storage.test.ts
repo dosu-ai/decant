@@ -1820,6 +1820,106 @@ describe("block tool_result storage", () => {
       closeDb(db);
     }
   });
+
+  test("falls back cleanly when escaping nested $de keys would exceed MAX_JSON_DEPTH", () => {
+    const db = openDb(join(workDir, "deep-de-escape.db"));
+    try {
+      let nested: Record<string, unknown> = { leaf: "ok" };
+      for (let i = 0; i < 300; i += 1) {
+        nested = { $de: nested };
+      }
+      const bigText = "Deep nested escape fallback test payload. ".repeat(20);
+      const record = {
+        type: "assistant",
+        uuid: "deep-de-1",
+        sessionId: "deep-de-sess",
+        cwd: "/workspace/deep",
+        timestamp: "2026-11-02T10:00:00.000Z",
+        extra: nested,
+        message: {
+          id: "msg_deep_de",
+          role: "assistant",
+          model: "claude-sonnet-4-6",
+          content: [{ type: "text", text: bigText }],
+        },
+      };
+      const jsonl = JSON.stringify(record);
+      const parsed = parseClaudeSession("deep-de-sess", jsonl);
+      upsertSession(db, parsed, "/tmp/deep-de.jsonl", 1, Buffer.byteLength(jsonl), "h1");
+
+      const first = db.query("SELECT id, raw FROM message").get() as {
+        id: number;
+        raw: string | Uint8Array;
+      };
+      const expectedRaw = canonicalJson(parsed.session.messages[0]?.raw as never);
+      expect(isFactoredMessageRaw(first.raw)).toBe(false);
+      expect(decodeStoredMessageRaw(db, first.id, first.raw)).toBe(expectedRaw);
+
+      // Legacy plaintext + multi-message session chunking must also succeed without throwing JsonDepthError.
+      db.query("UPDATE message SET raw = ?1, raw_meta = NULL, raw_bytes = NULL WHERE id = ?2").run(
+        expectedRaw,
+        first.id,
+      );
+      for (let seq = 1; seq < 5; seq += 1) {
+        const msgId = Number(
+          db
+            .query(
+              "INSERT INTO message(session_id, seq, role, raw) VALUES (1, ?1, 'assistant', ?2)",
+            )
+            .run(seq, expectedRaw).lastInsertRowid,
+        );
+        db.query(
+          "INSERT INTO block(message_id, session_id, ordinal, type, text) VALUES (?1, 1, 0, 'text', ?2)",
+        ).run(msgId, bigText);
+      }
+      db.query("DELETE FROM sync_state WHERE key = ?1").run(SYNC_STATE_STORAGE_COMPACT_VERSION);
+
+      const compacted = compactPendingStorage(db);
+      expect(compacted.completed).toBe(true);
+      expect(storageCompactionPending(db)).toBe(false);
+      for (const row of db.query("SELECT id, raw FROM message ORDER BY seq").all() as {
+        id: number;
+        raw: string | Uint8Array;
+      }[]) {
+        expect(decodeStoredMessageRaw(db, row.id, row.raw)).toBe(expectedRaw);
+      }
+    } finally {
+      closeDb(db);
+    }
+  });
+
+  test("avoids quadratic subtree serialization when factoring deeply nested objects alongside a tool input", () => {
+    let deep: Record<string, unknown> = { payload: "x".repeat(400_000) };
+    for (let i = 0; i < 256; i += 1) {
+      deep = { level: i, child: deep };
+    }
+    const toolInput = { command: "echo hello world with enough bytes to exceed sixty four bytes" };
+    const record = {
+      type: "assistant",
+      uuid: "deep-perf-1",
+      extra: deep,
+      message: {
+        role: "assistant",
+        content: [{ type: "tool_use", id: "tu_perf", name: "Bash", input: toolInput }],
+      },
+    };
+    const raw = canonicalJson(record as never);
+    const blocks: FactorableBlock[] = [
+      {
+        ordinal: 0,
+        type: "tool_use",
+        text: null,
+        toolInput: canonicalJson(toolInput),
+        toolResult: null,
+      },
+    ];
+    const t0 = performance.now();
+    const encoded = encodeMessageRaw(raw, record as never, blocks);
+    const elapsedMs = performance.now() - t0;
+    expect(isFactoredMessageRaw(encoded.raw)).toBe(true);
+    expect(decodeMessageRaw(encoded.raw, blocks)).toBe(raw);
+    expect(elapsedMs).toBeLessThan(200);
+  });
 });
 
 describe("SQL readers of message source records", () => {

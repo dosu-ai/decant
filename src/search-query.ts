@@ -7,6 +7,13 @@ export function bracketSearchMatches(snippet: string): string {
 
 const MIN_PREFIX_QUERY_CHARS = 3;
 
+function finalFtsTermLength(token: string): number {
+  const terms = token.match(/[\p{L}\p{M}\p{N}]+/gu);
+  const last = terms?.at(-1);
+  if (last == null) return 0;
+  return [...last.replace(/\p{M}+/gu, "")].length;
+}
+
 export function buildFtsQuery(input: string): string {
   const tokens = searchTokens(input.toWellFormed().replaceAll("\u0000", " "));
   if (tokens.length === 0) {
@@ -15,7 +22,7 @@ export function buildFtsQuery(input: string): string {
   return tokens
     .map((token, index) => {
       const quoted = `"${token.replaceAll('"', '""')}"`;
-      return index === tokens.length - 1 && [...token].length >= MIN_PREFIX_QUERY_CHARS
+      return index === tokens.length - 1 && finalFtsTermLength(token) >= MIN_PREFIX_QUERY_CHARS
         ? `${quoted}*`
         : quoted;
     })

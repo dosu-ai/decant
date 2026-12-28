@@ -1,8 +1,9 @@
 import type { Database } from "bun:sqlite";
 import { zstdCompressSync, zstdDecompressSync } from "bun";
 import { withImmediateTransaction } from "./db.ts";
-import { byteLength, canonicalJson, get } from "./json.ts";
+import { byteLength, canonicalJson, get, JsonDepthError } from "./json.ts";
 import type { Json, NormalizedBlock } from "./model.ts";
+import { compareCodePoints } from "./order.ts";
 import {
   CURRENT_STORAGE_COMPACT_VERSION,
   deleteSyncStateKeys,
@@ -230,12 +231,56 @@ function loadFactorableBlocks(db: Database, messageId: number): FactorableBlock[
   return factorableBlocksFromRows(rows);
 }
 
+function jsonNodeCount(value: unknown): number {
+  let count = 0;
+  const stack: unknown[] = [value];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    count += 1;
+    if (current == null || typeof current !== "object") continue;
+    if (Array.isArray(current)) {
+      for (const item of current) stack.push(item);
+    } else {
+      for (const val of Object.values(current)) stack.push(val);
+    }
+  }
+  return count;
+}
+
+function sortedKeySignature(obj: Record<string, unknown>): string {
+  const keys = Object.keys(obj);
+  if (keys.length <= 1) return keys[0] ?? "";
+  return keys.sort(compareCodePoints).join("\0");
+}
+
 function factorMessageRawJson(
   value: Json,
   blocks: readonly FactorableBlock[],
 ): { skeleton: Json; refsReplaced: number } {
   const stringRefs = new Map<string, [number, FactorRefField]>();
   const objectRefs = new Map<string, [number, FactorRefField]>();
+  const objectRefKeysByCount = new Map<number, Set<string>>();
+
+  const registerObjectRef = (rawJson: string, ref: [number, FactorRefField]): void => {
+    if (objectRefs.has(rawJson)) return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawJson);
+    } catch {
+      return;
+    }
+    if (parsed == null || typeof parsed !== "object" || Array.isArray(parsed)) return;
+    objectRefs.set(rawJson, ref);
+    const count = jsonNodeCount(parsed);
+    const sig = sortedKeySignature(parsed as Record<string, unknown>);
+    let sigs = objectRefKeysByCount.get(count);
+    if (sigs == null) {
+      sigs = new Set();
+      objectRefKeysByCount.set(count, sigs);
+    }
+    sigs.add(sig);
+  };
+
   for (const block of blocks) {
     if (
       block.toolResult?.isWellFormed() &&
@@ -249,14 +294,12 @@ function factorMessageRawJson(
       if (!stringRefs.has(block.text)) {
         stringRefs.set(block.text, [block.ordinal, "tx"]);
       }
-      if (block.type === "other" && !objectRefs.has(block.text)) {
-        objectRefs.set(block.text, [block.ordinal, "txo"]);
+      if (block.type === "other") {
+        registerObjectRef(block.text, [block.ordinal, "txo"]);
       }
     }
     if (block.toolInput?.isWellFormed() && byteLength(block.toolInput) >= MIN_FACTOR_FIELD_BYTES) {
-      if (!objectRefs.has(block.toolInput)) {
-        objectRefs.set(block.toolInput, [block.ordinal, "ti"]);
-      }
+      registerObjectRef(block.toolInput, [block.ordinal, "ti"]);
       if (!stringRefs.has(block.toolInput)) {
         stringRefs.set(block.toolInput, [block.ordinal, "tis"]);
       }
@@ -266,50 +309,78 @@ function factorMessageRawJson(
     return { skeleton: value, refsReplaced: 0 };
   }
 
-  let refsReplaced = 0;
-  const walk = (node: Json): Json => {
+  const walk = (node: Json): { out: Json; count: number; refs: number } => {
     if (typeof node === "string") {
       const hit = stringRefs.get(node);
       if (hit != null) {
-        refsReplaced += 1;
         const ref = Object.create(null) as Record<string, Json>;
         ref[FACTOR_REF_KEY] = hit;
-        return ref;
+        return { out: ref, count: 1, refs: 1 };
       }
-      return node;
+      return { out: node, count: 1, refs: 0 };
     }
     if (Array.isArray(node)) {
-      return node.map(walk);
+      let count = 1;
+      let refs = 0;
+      const out = new Array<Json>(node.length);
+      for (let i = 0; i < node.length; i += 1) {
+        const child = walk(node[i] as Json);
+        out[i] = child.out;
+        count += child.count;
+        refs += child.refs;
+      }
+      return { out, count, refs };
     }
     if (node != null && typeof node === "object") {
-      if (objectRefs.size > 0) {
-        const hit = objectRefs.get(canonicalJson(node));
-        if (hit != null) {
-          refsReplaced += 1;
-          const ref = Object.create(null) as Record<string, Json>;
-          ref[FACTOR_REF_KEY] = hit;
-          return ref;
-        }
-      }
+      let count = 1;
+      let refs = 0;
       const out = Object.create(null) as Record<string, Json>;
       let escaped: Record<string, Json> | null = null;
       for (const key of Object.keys(node)) {
         const child = walk(node[key] as Json);
+        count += child.count;
+        refs += child.refs;
         if (key === FACTOR_REF_KEY || key === FACTOR_ESC_KEY) {
           escaped ??= Object.create(null) as Record<string, Json>;
-          escaped[key] = child;
+          escaped[key] = child.out;
         } else {
-          out[key] = child;
+          out[key] = child.out;
+        }
+      }
+      if (objectRefKeysByCount.size > 0) {
+        const sigs = objectRefKeysByCount.get(count);
+        if (sigs?.has(sortedKeySignature(node))) {
+          const hit = objectRefs.get(canonicalJson(node));
+          if (hit != null) {
+            const ref = Object.create(null) as Record<string, Json>;
+            ref[FACTOR_REF_KEY] = hit;
+            return { out: ref, count, refs: 1 };
+          }
         }
       }
       if (escaped != null) {
         out[FACTOR_ESC_KEY] = escaped;
       }
-      return out;
+      return { out, count, refs };
     }
-    return node;
+    return { out: node, count: 1, refs: 0 };
   };
-  return { skeleton: walk(value), refsReplaced };
+  const walked = walk(value);
+  return { skeleton: walked.out, refsReplaced: walked.refs };
+}
+
+function tryFactorSkeletonJson(
+  value: Json,
+  blocks: readonly FactorableBlock[],
+): { skeleton: Json; skeletonJson: string } | null {
+  const { skeleton, refsReplaced } = factorMessageRawJson(value, blocks);
+  if (refsReplaced === 0) return null;
+  try {
+    return { skeleton, skeletonJson: canonicalJson(skeleton) };
+  } catch (error) {
+    if (error instanceof JsonDepthError) return null;
+    throw error;
+  }
 }
 
 function rehydrateMessageRawJson(skeleton: Json, blocks: readonly FactorableBlock[]): Json {
@@ -455,15 +526,14 @@ export function encodeMessageRaw(
   }
 
   if (canFactor && blocks != null) {
-    const { skeleton, refsReplaced } = factorMessageRawJson(value, blocks);
-    if (refsReplaced > 0) {
-      const skeletonJson = canonicalJson(skeleton);
-      const factoredBlob = encodeFactoredEnvelope(skeletonJson);
+    const factored = tryFactorSkeletonJson(value, blocks);
+    if (factored != null) {
+      const factoredBlob = encodeFactoredEnvelope(factored.skeletonJson);
       const factoredTotal = factoredBlob.byteLength + metaBytes;
       const beatsPlain = factoredTotal + MIN_RAW_SAVINGS_BYTES < bytes;
       const beatsV1 = bestBlob == null || factoredBlob.byteLength < bestBlob.byteLength;
       if (beatsPlain && beatsV1) {
-        const restored = canonicalJson(rehydrateMessageRawJson(skeleton, blocks));
+        const restored = canonicalJson(rehydrateMessageRawJson(factored.skeleton, blocks));
         if (restored === raw) {
           bestBlob = factoredBlob;
         }
@@ -916,15 +986,13 @@ function prepareChunkMessage(db: Database, row: RawChunkCandidateRow): PreparedC
     const rawMeta = rawMetadata(parsed);
     let entry: ChunkEntry = [CHUNK_ENTRY_RAW, row.raw];
     if (blocks.length > 0 && row.raw_blob.byteLength >= MIN_FACTOR_RAW_BYTES) {
-      const { skeleton, refsReplaced } = factorMessageRawJson(parsed, blocks);
-      if (refsReplaced > 0) {
-        const skeletonJson = canonicalJson(skeleton);
-        if (
-          byteLength(skeletonJson) < row.raw_blob.byteLength &&
-          canonicalJson(rehydrateMessageRawJson(skeleton, blocks)) === row.raw
-        ) {
-          entry = [CHUNK_ENTRY_FACTORED, skeletonJson];
-        }
+      const factored = tryFactorSkeletonJson(parsed, blocks);
+      if (
+        factored != null &&
+        byteLength(factored.skeletonJson) < row.raw_blob.byteLength &&
+        canonicalJson(rehydrateMessageRawJson(factored.skeleton, blocks)) === row.raw
+      ) {
+        entry = [CHUNK_ENTRY_FACTORED, factored.skeletonJson];
       }
     }
     return {
@@ -979,15 +1047,13 @@ function prepareChunkMessage(db: Database, row: RawChunkCandidateRow): PreparedC
     const origBytes = row.raw_bytes ?? byteLength(original);
     let entry: ChunkEntry = [CHUNK_ENTRY_RAW, original];
     if (blocks.length > 0 && origBytes >= MIN_FACTOR_RAW_BYTES) {
-      const { skeleton, refsReplaced } = factorMessageRawJson(parsed, blocks);
-      if (refsReplaced > 0) {
-        const skeletonJson = canonicalJson(skeleton);
-        if (
-          byteLength(skeletonJson) < origBytes &&
-          canonicalJson(rehydrateMessageRawJson(skeleton, blocks)) === original
-        ) {
-          entry = [CHUNK_ENTRY_FACTORED, skeletonJson];
-        }
+      const factored = tryFactorSkeletonJson(parsed, blocks);
+      if (
+        factored != null &&
+        byteLength(factored.skeletonJson) < origBytes &&
+        canonicalJson(rehydrateMessageRawJson(factored.skeleton, blocks)) === original
+      ) {
+        entry = [CHUNK_ENTRY_FACTORED, factored.skeletonJson];
       }
     }
     return {

@@ -882,6 +882,7 @@ describe("Copilot ingest", () => {
         id: number;
         raw: string | Uint8Array;
       };
+      const beforeDecoded = decodeStoredMessageRaw(db, before.id, before.raw);
       expect(typeof before.raw === "string").toBe(!compressed);
       db.exec(
         "UPDATE message SET raw_meta = CASE WHEN typeof(raw) = 'blob' THEN '{\"type\":\"session.compaction_complete\"}' ELSE NULL END; UPDATE session SET peak_context_tokens = 0",
@@ -899,9 +900,7 @@ describe("Copilot ingest", () => {
         id: number;
         raw: string | Uint8Array;
       };
-      expect(decodeStoredMessageRaw(db, after.id, after.raw)).toBe(
-        decodeStoredMessageRaw(db, before.id, before.raw),
-      );
+      expect(decodeStoredMessageRaw(db, after.id, after.raw)).toBe(beforeDecoded);
       expect(db.query("SELECT state FROM session_user_state").get()).toEqual({ state: "archived" });
       const writes = db.query("SELECT total_changes() AS n").get() as { n: number };
       sync(db, config);

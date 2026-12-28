@@ -59,6 +59,12 @@ describe("buildFtsQuery", () => {
     expect(buildFtsQuery('"unfinished phrase')).toBe('"unfinished phrase"*');
     expect(buildFtsQuery('auth"token')).toBe('"auth""token"*');
     expect(buildFtsQuery("go")).toBe('"go"');
+    expect(buildFtsQuery("go-")).toBe('"go-"');
+    expect(buildFtsQuery("foo_ab")).toBe('"foo_ab"');
+    expect(buildFtsQuery('"auth to"')).toBe('"auth to"');
+    expect(buildFtsQuery('"auth tok"')).toBe('"auth tok"*');
+    expect(buildFtsQuery("foo-bar")).toBe('"foo-bar"*');
+    expect(buildFtsQuery("---")).toBe('"---"');
     expect(buildFtsQuery("sqlite db")).toBe('"sqlite" "db"');
     expect(buildFtsQuery("com")).toBe('"com"*');
   });

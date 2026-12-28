@@ -65,8 +65,61 @@ describe("buildFtsQuery", () => {
     expect(buildFtsQuery('"auth tok"')).toBe('"auth tok"*');
     expect(buildFtsQuery("foo-bar")).toBe('"foo-bar"*');
     expect(buildFtsQuery("---")).toBe('"---"');
+    expect(buildFtsQuery("abc\u093eab")).toBe('"abc\u093eab"');
+    expect(buildFtsQuery("abc\u094dab")).toBe('"abc\u094dab"');
+    expect(buildFtsQuery("abc\u19b0ab")).toBe('"abc\u19b0ab"');
+    expect(buildFtsQuery("e\u0301a")).toBe('"e\u0301a"');
+    expect(buildFtsQuery("cafe\u0301")).toBe('"cafe\u0301"*');
     expect(buildFtsQuery("sqlite db")).toBe('"sqlite" "db"');
     expect(buildFtsQuery("com")).toBe('"com"*');
+  });
+
+  test("never emits a prefix wildcard when SQLite unicode61 produces a final term shorter than 3 chars", () => {
+    const vocabDb = new Database(":memory:");
+    try {
+      vocabDb.exec(
+        "CREATE VIRTUAL TABLE t USING fts5(text); CREATE VIRTUAL TABLE v USING fts5vocab(t, instance);",
+      );
+      const del = vocabDb.prepare("DELETE FROM t");
+      const ins = vocabDb.prepare("INSERT INTO t(text) VALUES (?1)");
+      const lastTerm = vocabDb.prepare("SELECT term FROM v ORDER BY offset DESC LIMIT 1");
+      const edgeChars = fc.constantFrom(
+        "a",
+        "b",
+        "c",
+        "1",
+        "-",
+        "_",
+        " ",
+        '"',
+        "\u0301",
+        "\u093e",
+        "\u094d",
+        "\u19b0",
+        "\u20dd",
+        "\ue000",
+      );
+      fc.assert(
+        fc.property(
+          fc.oneof(
+            fc.array(edgeChars, { minLength: 1, maxLength: 16 }).map((chars) => chars.join("")),
+            fc.string({ unit: "binary", maxLength: 40 }),
+          ),
+          (input) => {
+            const query = buildFtsQuery(input);
+            if (!query.endsWith("*")) return;
+            del.run();
+            ins.run(input.toWellFormed().replaceAll("\u0000", " "));
+            const row = lastTerm.get() as { term: string } | null;
+            expect(row).not.toBeNull();
+            expect([...(row?.term ?? "")].length).toBeGreaterThanOrEqual(3);
+          },
+        ),
+        { numRuns: 300 },
+      );
+    } finally {
+      vocabDb.close();
+    }
   });
 
   test("always produces an FTS5-safe query for arbitrary user input", async () => {

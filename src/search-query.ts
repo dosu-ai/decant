@@ -6,12 +6,19 @@ export function bracketSearchMatches(snippet: string): string {
 }
 
 const MIN_PREFIX_QUERY_CHARS = 3;
+// Match SQLite FTS5's default unicode61 tokenizer (remove_diacritics=1):
+// only its 25 stripped Latin combining diacritics attach inside a term, and
+// the 21 Unicode 8+ Lo code points that Unicode 6.1 classified as Mc split terms.
+const SQLITE_UNICODE61_DIACRITIC_RE =
+  /[\u0300-\u0304\u0306-\u030c\u030f\u0311\u031b\u0323-\u0328\u032d-\u032e\u0330-\u0331]/gu;
+const SQLITE_UNICODE61_TERM_RE =
+  /(?:(?![\u19b0-\u19c0\u19c8\u19c9\u1cf2\u1cf3])[\p{L}\p{N}])(?:(?![\u19b0-\u19c0\u19c8\u19c9\u1cf2\u1cf3])[\p{L}\p{N}]|[\u0300-\u0304\u0306-\u030c\u030f\u0311\u031b\u0323-\u0328\u032d-\u032e\u0330-\u0331])*/gu;
 
 function finalFtsTermLength(token: string): number {
-  const terms = token.match(/[\p{L}\p{M}\p{N}]+/gu);
+  const terms = token.match(SQLITE_UNICODE61_TERM_RE);
   const last = terms?.at(-1);
   if (last == null) return 0;
-  return [...last.replace(/\p{M}+/gu, "")].length;
+  return [...last.replace(SQLITE_UNICODE61_DIACRITIC_RE, "")].length;
 }
 
 export function buildFtsQuery(input: string): string {

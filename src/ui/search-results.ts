@@ -1,4 +1,4 @@
-import { SEARCH_MATCH_END, SEARCH_MATCH_START } from "../search-query.ts";
+import { SEARCH_MATCH_END, SEARCH_MATCH_START } from "../search-markers.ts";
 
 export interface SearchSessionHit {
   session_id: number;

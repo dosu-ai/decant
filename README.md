@@ -284,6 +284,9 @@ integer names the Decant id first. When one source id belongs to sessions from
 two tools, the command exits 2 and lists each match with its id, tool, and
 start time.
 
+`decant search` matches the last token as a prefix only if it has at least
+three characters. All other tokens match exactly.
+
 `decant ls` and `decant search` take the same scope flags:
 
 - `--project <path>` matches one project directory. Decant resolves `.`, a

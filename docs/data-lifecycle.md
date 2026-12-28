@@ -531,7 +531,7 @@ that duplicate retained messages or contain only stream metadata.
 
 | What it holds | Columns |
 | --- | --- |
-| The full source record for every retained transcript message, canonicalized as JSON and optionally compressed losslessly | `message.raw` |
+| The full source record for every retained transcript message, canonicalized as JSON and optionally compressed losslessly | `message.raw`, `message_raw_chunk.payload` |
 | Prompt, response, and reasoning text | `block.text` |
 | A display title, normally the first 120 characters of the opening prompt or a provider title | `session.title` |
 | Tool arguments, including shell commands, file paths, and patch bodies | `block.tool_input`, `tool_call.input` |
@@ -545,25 +545,33 @@ Only `block.text`, `block.tool_name`, and `block.tool_input` are full-text
 indexed. `block.tool_result` and `message.raw` are stored but not searchable,
 which makes them harder to find, not absent.
 
-Large source records use standard Zstandard BLOBs in `message.raw` when the
-compressed record and its metadata take less space than the original JSON.
-Large tool outputs in `block.tool_result` use standard Zstandard BLOBs under
-the same threshold when compression saves space, with `block.tool_result_bytes`
-recording the original UTF-8 byte count so economics and size queries avoid
-decompression. Small records and tool results stay as text. Compression
-preserves the complete canonical JSON and complete tool output, after
-[secret redaction](#secret-redaction), without truncating them. Searchable transcript blocks (`block.text`,
-`block.tool_name`, and `block.tool_input`) stay unchanged, so search returns the
-same results. Rewriting only a block's tool result, as compression does, leaves
-the full-text index untouched.
+Large source records in `message.raw` are stored losslessly as compact BLOBs
+when doing so saves space over plain JSON: payloads already stored verbatim on
+the message's `block` rows (`block.text`, `block.tool_input`, and
+`block.tool_result`) are replaced with lossless block references verified
+byte-for-byte before writing, and records without smaller factored forms use
+standard Zstandard compression. Large tool outputs in `block.tool_result` use
+standard Zstandard BLOBs under the same threshold when compression saves space,
+with `block.tool_result_bytes` recording the original UTF-8 byte count so
+economics and size queries avoid decompression. Small records and tool results
+stay as text. Compression and factoring preserve the complete canonical JSON and
+complete tool output, after [secret redaction](#secret-redaction), without
+truncating them. Searchable transcript blocks (`block.text`, `block.tool_name`,
+and `block.tool_input`) stay unchanged, so search returns the same results.
+Rewriting only a block's tool result, as compression does, leaves the full-text
+index untouched.
 
-For compressed source records, `message.raw_meta` holds the small JSON
-projection that transcript and accounting queries need, and `message.raw_bytes`
-records the original UTF-8 byte count. These queries read the projection without
-inflating the full source record. Code reading complete source records or tool
-results directly from SQLite should use `decodeMessageRaw` and
-`decodeBlockToolResult` from `src/message-storage.ts` for both TEXT and BLOB
-rows.
+For compressed, factored, or chunked source records, `message.raw_meta` holds
+the small JSON projection that transcript and accounting queries need, and
+`message.raw_bytes` records the original UTF-8 byte count. These queries read
+the projection without inflating or rehydrating the full source record. Code reading complete source records or tool results directly from SQLite
+should use `readStoredMessageRaw` and `decodeBlockToolResult` from
+`src/message-storage.ts` for TEXT, Zstandard BLOB, factored BLOB, and chunked
+BLOB rows. `readStoredMessageRaw` reads the message row and any referenced
+blocks or session chunk inside a single SQLite read snapshot; callers using
+`decodeStoredMessageRaw` on an already-fetched `raw` value must fetch `raw` and
+decode it inside the same SQLite transaction so concurrent syncs cannot modify
+dependent blocks or chunks in between.
 
 ### Secret redaction
 
@@ -639,15 +647,30 @@ decant db info --full   # adds fts_rows and text_bytes: a full scan, slow on a l
 `--full` also reports `compressed_messages`, `raw_stored_bytes`,
 `compressed_tool_results`, and `tool_result_stored_bytes`. The stored-byte
 totals count compressed and uncompressed payload bytes on disk (including
-`message.raw_meta` for messages), while `text_bytes` still counts the original
-uncompressed source records and normalized transcript text.
+`message.raw_meta` and packed session chunks in `message_raw_chunk` for
+messages), while `text_bytes` still counts the original uncompressed source
+records and normalized transcript text.
 
 ### Compressing an existing archive
 
 New and changed sessions use lossless compression for `message.raw` and
-`block.tool_result` when they are ingested. Opening an existing archive adds
-the storage columns without rewriting its retained records. Compress those
-records explicitly with
+`block.tool_result` when they are ingested, factoring large verbatim block
+payloads out of `message.raw` so they are not stored twice. The first writable
+open of an archive from an older schema version runs its schema migration
+synchronously before serving requests, including rebuilding `block_fts` without
+prefix indexes and creating `message_raw_chunk`; if interrupted, reopening the
+archive retries the migration. On a large archive, run
+`decant --no-sync db migrate` before restarting `decant serve` if you want the
+index rebuild to finish before accepting requests. After the migration commits,
+`decant serve` compresses remaining legacy records and packs multi-message
+sessions into session-level Zstd chunks in `message_raw_chunk` automatically in
+the background in bounded, resumable batches (capped by both row count and byte
+budget), and `decant sync` runs the same one-time pass when it finishes
+syncing. Freed pages are reused by later writes; run
+`decant --no-sync db vacuum` to shrink the file on disk.
+
+You can also compress all eligible records and reclaim freed space in one
+explicit step with
 
 ```sh
 decant --no-sync db compact
@@ -656,8 +679,11 @@ decant --no-sync db compact
 Stop any running Decant server before upgrading and compacting the archive,
 then restart it with the new build. A process running an older build cannot
 read compressed source records or tool results. Keep a consistent backup before
-maintaining a large archive. SQLite's final `VACUUM` can need up to twice the
-archive's size in additional free disk space for its temporary copy and journal.
+maintaining a large archive. Both `db compact` and `db vacuum` temporarily
+switch SQLite's `temp_store` to `FILE` for `VACUUM` so multi-gigabyte rebuilds
+stay on disk instead of staging a full copy in RAM; `VACUUM` can still need up
+to twice the archive's size in free disk space for its temporary copy and
+journal.
 
 `db compact` never syncs source directories. It verifies that every compressed
 source record and tool result decodes to exactly the stored text before saving

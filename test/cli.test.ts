@@ -1141,6 +1141,67 @@ describe("db info discloses what the archive stores", () => {
     }
     expect(valueColumns.size).toBe(1);
   });
+
+  test("sync automatically compacts legacy uncompressed rows once while keeping --json clean", async () => {
+    const dbPath = join(workDir, "sync-auto-compact.db");
+    const emptyDir = join(workDir, "sync-auto-compact-empty");
+    mkdirSync(emptyDir, { recursive: true });
+    const raw = JSON.stringify({ legacy: "sync auto compact 🙂\n".repeat(2000) });
+    const toolResult = "sync auto compact tool result 🙂\n".repeat(2000);
+    const db = openDb(dbPath);
+    db.exec("INSERT INTO session(id, tool, source_session_id) VALUES (1, 'claude_code', 'legacy')");
+    const messageId = Number(
+      db.query("INSERT INTO message(session_id, seq, role, raw) VALUES (1, 0, 'user', ?1)").run(raw)
+        .lastInsertRowid,
+    );
+    db.query(
+      "INSERT INTO block(message_id, session_id, ordinal, type, tool_result) VALUES (?1, 1, 0, 'tool_result', ?2)",
+    ).run(messageId, toolResult);
+    db.exec("DELETE FROM sync_state WHERE key = 'storage_compact_version'");
+    closeDb(db);
+
+    const syncArgs = [
+      "--db",
+      dbPath,
+      "--json",
+      "sync",
+      "--claude-dir",
+      emptyDir,
+      "--codex-dir",
+      emptyDir,
+      "--gemini-dir",
+      emptyDir,
+      "--opencode-dir",
+      emptyDir,
+      "--cursor-dir",
+      emptyDir,
+      "--copilot-dir",
+      emptyDir,
+      "--vscode-copilot-dir",
+      emptyDir,
+      "--atif-dir",
+      emptyDir,
+      "--hermes-dir",
+      emptyDir,
+      "--pi-dir",
+      emptyDir,
+    ];
+    const first = await runCli(syncArgs);
+    expect(first.code).toBe(0);
+    expect(JSON.parse(first.stdout)).toMatchObject({ scanned: 0, failed: 0 });
+    expect(first.stderr).toContain("compacted legacy archive");
+
+    const info = await runCli(["--db", dbPath, "--json", "--no-sync", "db", "info", "--full"]);
+    expect(info.code).toBe(0);
+    expect(JSON.parse(info.stdout)).toMatchObject({
+      compressed_messages: 1,
+      compressed_tool_results: 1,
+    });
+
+    const second = await runCli(syncArgs);
+    expect(second.code).toBe(0);
+    expect(second.stderr).not.toContain("compacted legacy archive");
+  });
 });
 
 describe("session rm", () => {

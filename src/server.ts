@@ -4,6 +4,7 @@ import type { Config } from "./config.ts";
 import { ARCHIVE_DIR_MODE, closeDb, openDb, optimizeLongLivedConnection } from "./db.ts";
 import { EconomicsCache, type EconomicsCacheOptions } from "./economics-cache.ts";
 import { exceptionAttributes, logHttpRequest, type StructuredLogger } from "./logging.ts";
+import { storageCompactionPending } from "./message-storage.ts";
 import { UI_ROUTE_PATHS } from "./route-paths.ts";
 import { searchPurgePending } from "./search-purge.ts";
 import { DEFAULT_SERVE_HOST, DEFAULT_SERVE_PORT } from "./serve-defaults.ts";
@@ -19,6 +20,7 @@ import {
 import { handleRequest } from "./server/router.ts";
 import { SearchPurger, warnSearchPurgeFailed } from "./server/search-purge.ts";
 import { publishServerEvent } from "./server/sse.ts";
+import { StorageCompactor, warnStorageCompactFailed } from "./server/storage-compact.ts";
 import {
   applyWatchEvent,
   createSyncCoordinator,
@@ -100,6 +102,9 @@ export function serve(options: ServeOptions): ReturnType<typeof Bun.serve> {
 
   const searchPurger = new SearchPurger(options.config, {
     onError: (error) => warnSearchPurgeFailed(options.logger, error),
+  });
+  const storageCompactor = new StorageCompactor(options.config, {
+    onError: (error) => warnStorageCompactFailed(options.logger, error),
   });
 
   const ui = createUiFiles(uiBundle);
@@ -218,6 +223,9 @@ export function serve(options: ServeOptions): ReturnType<typeof Bun.serve> {
     if (searchPurgePending(db)) {
       searchPurger.request();
     }
+    if (storageCompactionPending(db)) {
+      void searchPurger.settled().then(() => storageCompactor.request());
+    }
     if (options.watch != null) {
       const onEvent = options.watch.onEvent;
       watchHandle = startWatch({
@@ -248,6 +256,7 @@ export function serve(options: ServeOptions): ReturnType<typeof Bun.serve> {
       watchHandle?.stop() ?? Promise.resolve(),
       syncCoordinator.close(),
       searchPurger.close(),
+      storageCompactor.close(),
       economics?.settled() ?? Promise.resolve(),
       readPool?.close() ?? Promise.resolve(),
     ])
@@ -273,6 +282,7 @@ export function serve(options: ServeOptions): ReturnType<typeof Bun.serve> {
         watchHandle?.stop() ?? Promise.resolve(),
         syncCoordinator.close(),
         searchPurger.close(),
+        storageCompactor.close(),
         economics?.settled() ?? Promise.resolve(),
       ]);
     } finally {

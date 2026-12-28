@@ -9,9 +9,43 @@ export const SYNC_STATE_RECOMMENDATIONS_REFRESH_SEQ = "recommendations_refresh_s
 export const SYNC_STATE_SEARCH_PURGE_PENDING = "search_purge_pending";
 export const SYNC_STATE_SEARCH_PURGE_CLEARED = "search_purge_cleared";
 export const SYNC_STATE_ECONOMICS_SEQ = "economics_seq";
+export const SYNC_STATE_STORAGE_COMPACT_VERSION = "storage_compact_version";
+export const SYNC_STATE_STORAGE_COMPACT_CURSOR_VERSION = "storage_compact_cursor_version";
+export const SYNC_STATE_STORAGE_COMPACT_MESSAGE_CURSOR = "storage_compact_message_cursor";
+export const SYNC_STATE_STORAGE_COMPACT_BLOCK_CURSOR = "storage_compact_block_cursor";
+export const SYNC_STATE_STORAGE_COMPACT_CHUNK_CURSOR = "storage_compact_chunk_cursor";
+export const CURRENT_STORAGE_COMPACT_VERSION = 2;
 
 const committedEconomicsWritesByDb = new WeakMap<Database, number>();
 const pendingTxEconomicsWritesByDb = new WeakMap<Database, number>();
+
+export function readSyncStateInteger(db: Database, key: string): number {
+  const row = queryRow<{ value: string }>(
+    db,
+    "SELECT value FROM sync_state WHERE key = ?1 LIMIT 1",
+    [key],
+  );
+  if (row == null) {
+    return 0;
+  }
+  const parsed = Number(row.value);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0;
+}
+
+export function writeSyncStateInteger(db: Database, key: string, value: number): void {
+  runStatement(
+    db,
+    `INSERT INTO sync_state(key, value) VALUES (?1, ?2)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    [key, String(Math.max(0, Math.trunc(value)))],
+  );
+}
+
+export function deleteSyncStateKeys(db: Database, keys: readonly string[]): void {
+  for (const key of keys) {
+    runStatement(db, "DELETE FROM sync_state WHERE key = ?1", [key]);
+  }
+}
 
 export function readSyncStateGeneration(db: Database, key: string): number {
   const row = queryRow<{ value: string }>(

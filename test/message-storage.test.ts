@@ -1,10 +1,11 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { zstdCompressSync, zstdDecompressSync } from "bun";
+import * as fc from "fast-check";
 import { contextWindowForSession } from "../src/context-window.ts";
-import { closeDb, openDb } from "../src/db.ts";
+import { closeDb, openDb, runDiskBackedVacuum } from "../src/db.ts";
 import { exportTrajectory, toMarkdown } from "../src/export.ts";
 import { exportAtif } from "../src/export-atif.ts";
 import { sync, upsertSession } from "../src/ingest.ts";
@@ -12,18 +13,34 @@ import { canonicalJson } from "../src/json.ts";
 import {
   compactBlockToolResultStorage,
   compactMessageStorage,
+  compactPendingStorage,
+  compactSessionRawChunks,
   decodeBlockToolResult,
   decodeMessageRaw,
+  decodeStoredMessageRaw,
   encodeBlockToolResult,
   encodeMessageRaw,
+  type FactorableBlock,
+  isChunkedMessageRaw,
+  isFactoredMessageRaw,
+  readStoredMessageRaw,
+  storageCompactionPending,
 } from "../src/message-storage.ts";
 import { deriveModelUsage } from "../src/model-usage.ts";
 import { getSession, listSessions } from "../src/query.ts";
+import { serve } from "../src/server.ts";
 import { setSessionUserState } from "../src/session-user-state.ts";
 import { parseClaudeSession } from "../src/sources/claude.ts";
 import { parseCodexSession } from "../src/sources/codex.ts";
+import {
+  readSyncStateInteger,
+  SYNC_STATE_STORAGE_COMPACT_BLOCK_CURSOR,
+  SYNC_STATE_STORAGE_COMPACT_MESSAGE_CURSOR,
+  SYNC_STATE_STORAGE_COMPACT_VERSION,
+} from "../src/sync-state.ts";
 import { tokenEconomicsForSession } from "../src/token-economics.ts";
 import { decodeGoldenRows } from "./golden-rows.ts";
+import { columnsHolding } from "./helpers/archive-scan.ts";
 import { isolatedConfig, runDifferentialScenario, SOURCE_ROOTS } from "./helpers/ingest-oracle.ts";
 
 const workDir = mkdtempSync(join(tmpdir(), "decant-message-storage-"));
@@ -827,15 +844,19 @@ describe("block tool_result storage", () => {
         )
         .get(session.id) as { id: number; tool_result: Uint8Array; tool_result_bytes: number };
       const storedMsg = db
-        .query("SELECT id, raw FROM message WHERE session_id = ?1 ORDER BY seq DESC LIMIT 1")
-        .get(session.id) as { id: number; raw: Uint8Array };
+        .query(
+          "SELECT id, raw, raw_bytes FROM message WHERE session_id = ?1 ORDER BY seq DESC LIMIT 1",
+        )
+        .get(session.id) as { id: number; raw: Uint8Array; raw_bytes: number };
+      expect(isFactoredMessageRaw(storedMsg.raw)).toBe(true);
+      const originalRawJson = decodeStoredMessageRaw(db, storedMsg.id, storedMsg.raw);
       const corruptBlkBlob = replaceUtf8Fffd(storedBlk.tool_result);
-      const corruptMsgBlob = replaceUtf8Fffd(storedMsg.raw);
+      const corruptV1MsgBlob = replaceUtf8Fffd(zstdCompressSync(originalRawJson, { level: 3 }));
       db.query("UPDATE block SET tool_result = ?1 WHERE id = ?2").run(corruptBlkBlob, storedBlk.id);
-      db.query("UPDATE message SET raw = ?1 WHERE id = ?2").run(corruptMsgBlob, storedMsg.id);
+      db.query("UPDATE message SET raw = ?1 WHERE id = ?2").run(corruptV1MsgBlob, storedMsg.id);
 
       expect(() => decodeBlockToolResult(corruptBlkBlob, storedBlk.tool_result_bytes)).toThrow();
-      expect(() => decodeMessageRaw(corruptMsgBlob)).toThrow();
+      expect(() => decodeMessageRaw(corruptV1MsgBlob)).toThrow();
       expect(() => getSession(db, session.id)).toThrow();
 
       writeFileSync(filePath, makeJsonl("run 5", replacementPayload));
@@ -848,14 +869,26 @@ describe("block tool_result storage", () => {
         raw: Uint8Array;
       };
       expect(Buffer.compare(repairedBlk.tool_result, corruptBlkBlob)).not.toBe(0);
-      expect(Buffer.compare(repairedMsg.raw, corruptMsgBlob)).not.toBe(0);
+      expect(Buffer.compare(repairedMsg.raw, corruptV1MsgBlob)).not.toBe(0);
       expect(decodeBlockToolResult(repairedBlk.tool_result, repairedBlk.tool_result_bytes)).toBe(
         replacementPayload,
       );
-      expect(decodeMessageRaw(repairedMsg.raw)).toContain("\uFFFD");
+      expect(decodeStoredMessageRaw(db, storedMsg.id, repairedMsg.raw)).toContain("\uFFFD");
       expect(getSession(db, session.id)?.messages.at(-1)?.blocks[0]?.tool_result).toBe(
         replacementPayload,
       );
+
+      // Also verify corrupt factored (DCF1) message blobs with matching raw_bytes are repaired.
+      const corruptFactoredBlob = Buffer.from([0x44, 0x43, 0x46, 0x31, 0x01, 0x00, 0x01, 0x02]);
+      db.query("UPDATE message SET raw = ?1 WHERE id = ?2").run(corruptFactoredBlob, storedMsg.id);
+      expect(() => decodeStoredMessageRaw(db, storedMsg.id, corruptFactoredBlob)).toThrow();
+      writeFileSync(filePath, makeJsonl("run 6", replacementPayload));
+      utimesSync(filePath, 1_780_000_050, 1_780_000_050);
+      expect(sync(db, config).failed).toBe(0);
+      const repairedFactored = db
+        .query("SELECT raw FROM message WHERE id = ?1")
+        .get(storedMsg.id) as { raw: Uint8Array };
+      expect(decodeStoredMessageRaw(db, storedMsg.id, repairedFactored.raw)).toBe(originalRawJson);
     } finally {
       closeDb(db);
     }
@@ -1046,6 +1079,930 @@ describe("block tool_result storage", () => {
       expect(afterBlk.kind).toBe("text");
       expect(afterBlk.tool_result_bytes).toBeNull();
       expect(Buffer.compare(afterBlk.raw_blob, beforeBlk.raw_blob)).toBe(0);
+    } finally {
+      closeDb(db);
+    }
+  });
+
+  test("automatic legacy compaction resumes across cancellation, spans sparse IDs, and marks done once", () => {
+    const db = openDb(join(workDir, "auto-compact-resume.db"));
+    const raw = canonicalJson({ future: "auto legacy raw 🙂\n".repeat(400) });
+    const toolResult = "auto legacy tool output 🙂\n".repeat(400);
+    try {
+      expect(storageCompactionPending(db)).toBe(false);
+      db.exec("INSERT INTO session(id, tool, source_session_id) VALUES (1, 'claude_code', 'auto')");
+      const insertMsg = db.prepare(
+        "INSERT INTO message(id, session_id, seq, role, raw) VALUES (?1, 1, ?1, 'user', ?2)",
+      );
+      const insertBlk = db.prepare(
+        "INSERT INTO block(id, message_id, session_id, ordinal, type, tool_result) VALUES (?1, 1, 1, ?1, 'tool_result', ?2)",
+      );
+      for (let i = 1; i <= 140; i += 1) {
+        const id = i === 140 ? 50_000 : i;
+        insertMsg.run(id, raw);
+        insertBlk.run(id, toolResult);
+      }
+      insertMsg.finalize();
+      insertBlk.finalize();
+      db.query("DELETE FROM sync_state WHERE key = ?1").run(SYNC_STATE_STORAGE_COMPACT_VERSION);
+      expect(storageCompactionPending(db)).toBe(true);
+
+      let progressEvents = 0;
+      const cancel = { aborted: false };
+      const first = compactPendingStorage(db, cancel, () => {
+        progressEvents += 1;
+        if (progressEvents === 1) {
+          cancel.aborted = true;
+        }
+      });
+      expect(first.completed).toBe(false);
+      expect(first.messages.compressed).toBe(128);
+      expect(first.toolResults.compressed).toBe(0);
+      expect(storageCompactionPending(db)).toBe(true);
+      expect(readSyncStateInteger(db, SYNC_STATE_STORAGE_COMPACT_MESSAGE_CURSOR)).toBe(128);
+
+      const second = compactPendingStorage(db);
+      expect(second.completed).toBe(true);
+      expect(second.messages.compressed).toBe(12);
+      expect(second.toolResults.compressed).toBe(140);
+      expect(second.chunks.compressed).toBe(140);
+      expect(storageCompactionPending(db)).toBe(false);
+      expect(readSyncStateInteger(db, SYNC_STATE_STORAGE_COMPACT_MESSAGE_CURSOR)).toBe(0);
+      expect(readSyncStateInteger(db, SYNC_STATE_STORAGE_COMPACT_BLOCK_CURSOR)).toBe(0);
+
+      expect(compactPendingStorage(db)).toEqual({
+        completed: true,
+        messages: { scanned: 0, compressed: 0, saved_bytes: 0 },
+        toolResults: { scanned: 0, compressed: 0, saved_bytes: 0 },
+        chunks: { scanned: 0, compressed: 0, saved_bytes: 0 },
+      });
+
+      const lastMsg = db.query("SELECT raw, raw_bytes FROM message WHERE id = 50000").get() as {
+        raw: Uint8Array;
+        raw_bytes: number;
+      };
+      const lastBlk = db
+        .query("SELECT tool_result, tool_result_bytes FROM block WHERE id = 50000")
+        .get() as { tool_result: Uint8Array; tool_result_bytes: number };
+      expect(isChunkedMessageRaw(lastMsg.raw)).toBe(true);
+      expect(decodeStoredMessageRaw(db, 50_000, lastMsg.raw)).toBe(raw);
+      expect(lastMsg.raw_bytes).toBe(Buffer.byteLength(raw));
+      expect(decodeBlockToolResult(lastBlk.tool_result, lastBlk.tool_result_bytes)).toBe(
+        toolResult,
+      );
+    } finally {
+      closeDb(db);
+    }
+  });
+
+  test("runDiskBackedVacuum uses temp_store=FILE during VACUUM and restores MEMORY", () => {
+    const db = openDb(join(workDir, "disk-vacuum.db"));
+    try {
+      expect((db.query("PRAGMA temp_store").get() as { temp_store: number }).temp_store).toBe(2);
+      const originalExec = db.exec.bind(db);
+      const tempStoreDuringVacuum: number[] = [];
+      const execSpy = spyOn(db, "exec").mockImplementation((sql: string) => {
+        if (sql.trim().toUpperCase() === "VACUUM;") {
+          tempStoreDuringVacuum.push(
+            (db.query("PRAGMA temp_store").get() as { temp_store: number }).temp_store,
+          );
+        }
+        return originalExec(sql);
+      });
+      try {
+        runDiskBackedVacuum(db);
+      } finally {
+        execSpy.mockRestore();
+      }
+      expect(tempStoreDuringVacuum).toEqual([1]);
+      expect((db.query("PRAGMA temp_store").get() as { temp_store: number }).temp_store).toBe(2);
+    } finally {
+      closeDb(db);
+    }
+  });
+
+  test("serve compacts legacy uncompressed records in the background without blocking startup", async () => {
+    const rootDir = mkdtempSync(join(workDir, "serve-auto-compact-"));
+    const config = isolatedConfig(rootDir);
+    const raw = canonicalJson({ legacy: "serve background compact 🙂\n".repeat(400) });
+    const toolResult = "serve background tool result 🙂\n".repeat(400);
+    mkdirSync(dirname(config.dbPath), { recursive: true });
+    const seedDb = openDb(config.dbPath);
+    try {
+      seedDb.exec(
+        "INSERT INTO session(id, tool, source_session_id) VALUES (1, 'claude_code', 'serve-legacy')",
+      );
+      seedDb
+        .query("INSERT INTO message(id, session_id, seq, role, raw) VALUES (1, 1, 0, 'user', ?1)")
+        .run(raw);
+      seedDb
+        .query(
+          "INSERT INTO block(id, message_id, session_id, ordinal, type, tool_result) VALUES (1, 1, 1, 0, 'tool_result', ?1)",
+        )
+        .run(toolResult);
+      seedDb.query("DELETE FROM sync_state WHERE key = ?1").run(SYNC_STATE_STORAGE_COMPACT_VERSION);
+    } finally {
+      closeDb(seedDb);
+    }
+
+    const server = serve({ config, port: 0 });
+    try {
+      const deadline = Date.now() + 10_000;
+      let done = false;
+      while (Date.now() < deadline) {
+        const check = openDb(config.dbPath);
+        try {
+          if (!storageCompactionPending(check)) {
+            const msg = check
+              .query("SELECT typeof(raw) AS kind, raw FROM message WHERE id = 1")
+              .get() as { kind: string; raw: Uint8Array };
+            const blk = check
+              .query(
+                "SELECT typeof(tool_result) AS kind, tool_result, tool_result_bytes FROM block WHERE id = 1",
+              )
+              .get() as { kind: string; tool_result: Uint8Array; tool_result_bytes: number };
+            expect(msg.kind).toBe("blob");
+            expect(decodeMessageRaw(msg.raw)).toBe(raw);
+            expect(blk.kind).toBe("blob");
+            expect(decodeBlockToolResult(blk.tool_result, blk.tool_result_bytes)).toBe(toolResult);
+            done = true;
+            break;
+          }
+        } finally {
+          closeDb(check);
+        }
+        await Bun.sleep(50);
+      }
+      expect(done).toBe(true);
+    } finally {
+      await server.stop(true);
+    }
+  });
+
+  test("structural factoring is a byte-for-byte bijection even with adversarial $dr, $de, and __proto__ keys", () => {
+    const bigToolOutput = "function run() { return 'héllo 🙂 \\u0000'; }\n".repeat(120);
+    const bigText = "Investigating schema factoring bijection with special keys.\n".repeat(40);
+    const bigInputObj = {
+      file_path: "/repo/src/index.ts",
+      old_string: "const a = 1;\n".repeat(25),
+      new_string: "const a = 2;\n".repeat(25),
+    };
+    const blocks: FactorableBlock[] = [
+      { ordinal: 0, type: "text", text: bigText, toolInput: null, toolResult: null },
+      {
+        ordinal: 1,
+        type: "tool_use",
+        text: null,
+        toolInput: canonicalJson(bigInputObj),
+        toolResult: null,
+      },
+      { ordinal: 2, type: "tool_result", text: null, toolInput: null, toolResult: bigToolOutput },
+    ];
+
+    const adversarialKey = fc.oneof(
+      fc.constant("$dr"),
+      fc.constant("$de"),
+      fc.constant("__proto__"),
+      fc.constant("content"),
+      fc.string({ maxLength: 12 }),
+    );
+    const adversarialValue: fc.Arbitrary<unknown> = fc.letrec((tie) => ({
+      val: fc.oneof(
+        { depthSize: "small" },
+        fc.constant(bigToolOutput),
+        fc.constant(bigText),
+        fc.constant(bigInputObj),
+        fc.constant(canonicalJson(bigInputObj)),
+        fc.constant([0, "tr"]),
+        fc.string({ maxLength: 32 }),
+        fc.integer(),
+        fc.boolean(),
+        fc.constant(null),
+        fc.array(tie("val"), { maxLength: 4 }),
+        fc.array(fc.tuple(adversarialKey, tie("val")), { maxLength: 5 }).map((entries) => {
+          const obj = Object.create(null) as Record<string, unknown>;
+          for (const [k, v] of entries) obj[k] = v;
+          return obj;
+        }),
+      ),
+    })).val;
+
+    fc.assert(
+      fc.property(adversarialValue, (extra) => {
+        const record = Object.create(null) as Record<string, unknown>;
+        record.type = "user";
+        record.payload = extra;
+        record.tool_output = bigToolOutput;
+        record.text = bigText;
+        record.tool_input = bigInputObj;
+        const raw = canonicalJson(record as never);
+        const encoded = encodeMessageRaw(raw, record as never, blocks);
+        expect(isFactoredMessageRaw(encoded.raw)).toBe(true);
+        expect(encoded.rawBytes).toBe(Buffer.byteLength(raw));
+        expect(() => decodeMessageRaw(encoded.raw)).toThrow(/requires its blocks/);
+        expect(decodeMessageRaw(encoded.raw, blocks)).toBe(raw);
+      }),
+      { numRuns: 100 },
+    );
+  });
+
+  test("upgrades legacy v1 Zstd message.raw BLOBs to factored DCF1 BLOBs during v2 compaction", () => {
+    const db = openDb(join(workDir, "v1-to-v2-factor-upgrade.db"));
+    const payload = Array.from(
+      { length: 200 },
+      (_, i) => `line ${i}: const value_${i} = ${i * 31}; // non-trivial code content`,
+    ).join("\n");
+    const rawObj = {
+      type: "user",
+      uuid: "u-v1-upgrade",
+      sessionId: "s-v1-upgrade",
+      message: {
+        role: "user",
+        content: [{ type: "tool_result", tool_use_id: "tu_v1", content: payload }],
+      },
+    };
+    const rawJson = canonicalJson(rawObj);
+    try {
+      db.exec("INSERT INTO session(id, tool, source_session_id) VALUES (1, 'claude_code', 'v1')");
+      const v1 = encodeMessageRaw(rawJson, rawObj);
+      expect(v1.raw).toBeInstanceOf(Uint8Array);
+      expect(isFactoredMessageRaw(v1.raw)).toBe(false);
+      const v1Bytes = (v1.raw as Uint8Array).byteLength;
+      const tr = encodeBlockToolResult(payload);
+      db.query(
+        "INSERT INTO message(id, session_id, seq, role, raw, raw_meta, raw_bytes) VALUES (1, 1, 0, 'tool', ?1, ?2, ?3)",
+      ).run(v1.raw, v1.rawMeta, v1.rawBytes);
+      db.query(
+        "INSERT INTO block(id, message_id, session_id, ordinal, type, tool_use_id, tool_result, tool_result_bytes) VALUES (1, 1, 1, 0, 'tool_result', 'tu_v1', ?1, ?2)",
+      ).run(tr.toolResult, tr.toolResultBytes);
+      db.query("INSERT OR REPLACE INTO sync_state(key, value) VALUES (?1, '1')").run(
+        SYNC_STATE_STORAGE_COMPACT_VERSION,
+      );
+      // Simulate an interrupted v1 cursor past row 1: v2 must reset cursors instead of skipping row 1.
+      db.query(
+        "INSERT OR REPLACE INTO sync_state(key, value) VALUES ('storage_compact_cursor_version', '1'), ('storage_compact_message_cursor', '99')",
+      ).run();
+      expect(storageCompactionPending(db)).toBe(true);
+
+      const upgraded = compactPendingStorage(db);
+      expect(upgraded.completed).toBe(true);
+      expect(upgraded.messages.compressed).toBe(1);
+      expect(upgraded.messages.saved_bytes).toBeGreaterThan(v1Bytes / 2);
+      expect(storageCompactionPending(db)).toBe(false);
+
+      const row = db.query("SELECT raw, raw_bytes FROM message WHERE id = 1").get() as {
+        raw: Uint8Array;
+        raw_bytes: number;
+      };
+      expect(isFactoredMessageRaw(row.raw)).toBe(true);
+      expect(row.raw.byteLength).toBeLessThan(v1Bytes / 4);
+      expect(row.raw_bytes).toBe(Buffer.byteLength(rawJson));
+      expect(decodeStoredMessageRaw(db, 1, row.raw)).toBe(rawJson);
+
+      expect(compactMessageStorage(db)).toEqual({ scanned: 0, compressed: 0, saved_bytes: 0 });
+    } finally {
+      closeDb(db);
+    }
+  });
+
+  test("packs multi-message sessions into message_raw_chunk losslessly, unpacks on partial edit/delete, and cascades on rm", () => {
+    const root = join(workDir, "session-raw-chunks");
+    const config = isolatedConfig(root);
+    const projectDir = join(config.claudeDir, "chunked-project");
+    mkdirSync(projectDir, { recursive: true });
+    const file = join(projectDir, "chunked-session.jsonl");
+
+    const buildLines = (count: number, editedTurn2: boolean) => {
+      const lines: string[] = [];
+      for (let i = 0; i < count; i += 1) {
+        const ts = `2026-11-02T10:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}.000Z`;
+        const marker =
+          i === 2
+            ? editedTurn2
+              ? "CHUNK_EDITED_NEW_SENTINEL"
+              : "CHUNK_EDITED_OLD_SENTINEL"
+            : i >= count - 2 && !editedTurn2
+              ? "CHUNK_DELETED_MSG_SENTINEL"
+              : `turn_${i}_steady`;
+        const longText = `${marker}: ${"Detailed assistant reasoning and structured context. ".repeat(12)} [step ${i}]`;
+        lines.push(
+          JSON.stringify({
+            type: i % 2 === 0 ? "user" : "assistant",
+            uuid: `chunk-msg-${i}`,
+            parentUuid: i === 0 ? null : `chunk-msg-${i - 1}`,
+            sessionId: "chunked-session-1",
+            cwd: "/workspace/chunked-demo-project",
+            gitBranch: "feature/chunked-raw",
+            version: "2.1.76",
+            timestamp: ts,
+            message: {
+              id: i % 2 === 1 ? `api_msg_${i}` : undefined,
+              role: i % 2 === 0 ? "user" : "assistant",
+              model: i % 2 === 1 ? "claude-sonnet-4-6" : undefined,
+              content: [{ type: "text", text: longText }],
+              usage:
+                i % 2 === 1
+                  ? { input_tokens: 100 + i, output_tokens: 40 + i, cache_read_input_tokens: 500 }
+                  : undefined,
+            },
+          }),
+        );
+      }
+      return `${lines.join("\n")}\n`;
+    };
+
+    writeFileSync(file, buildLines(12, false));
+    mkdirSync(dirname(config.dbPath), { recursive: true });
+    const db = openDb(config.dbPath);
+    try {
+      sync(db, config);
+      const beforeRows = db
+        .query("SELECT id, seq, raw, raw_meta, raw_bytes FROM message ORDER BY seq")
+        .all() as {
+        id: number;
+        seq: number;
+        raw: string | Uint8Array;
+        raw_meta: string | null;
+        raw_bytes: number | null;
+      }[];
+      expect(beforeRows).toHaveLength(12);
+      const beforeDecoded = beforeRows.map((row) => decodeStoredMessageRaw(db, row.id, row.raw));
+      const beforeStoredBytes = beforeRows.reduce(
+        (sum, row) =>
+          sum +
+          (typeof row.raw === "string" ? Buffer.byteLength(row.raw) : row.raw.byteLength) +
+          Buffer.byteLength(row.raw_meta ?? ""),
+        0,
+      );
+
+      const packed = compactSessionRawChunks(db);
+      expect(packed.compressed).toBe(12);
+      expect(packed.saved_bytes).toBeGreaterThan(0);
+      expect(compactSessionRawChunks(db)).toEqual({ scanned: 0, compressed: 0, saved_bytes: 0 });
+
+      const chunkCount = (
+        db.query("SELECT COUNT(*) AS n FROM message_raw_chunk").get() as { n: number }
+      ).n;
+      expect(chunkCount).toBe(1);
+
+      const afterRows = db
+        .query("SELECT id, seq, raw, raw_meta, raw_bytes FROM message ORDER BY seq")
+        .all() as {
+        id: number;
+        seq: number;
+        raw: string | Uint8Array;
+        raw_meta: string | null;
+        raw_bytes: number | null;
+      }[];
+      const chunkPayloadBytes = (
+        db
+          .query("SELECT COALESCE(SUM(OCTET_LENGTH(payload)), 0) AS n FROM message_raw_chunk")
+          .get() as {
+          n: number;
+        }
+      ).n;
+      const afterStoredBytes =
+        chunkPayloadBytes +
+        afterRows.reduce(
+          (sum, row) =>
+            sum +
+            (typeof row.raw === "string" ? Buffer.byteLength(row.raw) : row.raw.byteLength) +
+            Buffer.byteLength(row.raw_meta ?? ""),
+          0,
+        );
+      expect(afterStoredBytes).toBeLessThan(beforeStoredBytes);
+
+      for (let i = 0; i < afterRows.length; i += 1) {
+        const row = afterRows[i];
+        expect(row).toBeDefined();
+        if (row == null) continue;
+        expect(isChunkedMessageRaw(row.raw)).toBe(true);
+        expect(() => decodeMessageRaw(row.raw)).toThrow(/requires database lookup/);
+        expect(decodeStoredMessageRaw(db, row.id, row.raw)).toBe(beforeDecoded[i] ?? "");
+      }
+
+      // Rewrite the source file: edit turn 2 and drop the final 2 messages.
+      writeFileSync(file, buildLines(10, true));
+      const future = new Date(Date.now() + 5_000);
+      utimesSync(file, future, future);
+      sync(db, config);
+
+      const editedRows = db.query("SELECT id, seq, raw FROM message ORDER BY seq").all() as {
+        id: number;
+        seq: number;
+        raw: string | Uint8Array;
+      }[];
+      expect(editedRows).toHaveLength(10);
+      expect(
+        (db.query("SELECT COUNT(*) AS n FROM message_raw_chunk").get() as { n: number }).n,
+      ).toBe(0);
+      expect(columnsHolding(db, "CHUNK_EDITED_OLD_SENTINEL")).toEqual([]);
+      expect(columnsHolding(db, "CHUNK_DELETED_MSG_SENTINEL")).toEqual([]);
+      expect(columnsHolding(db, "CHUNK_EDITED_NEW_SENTINEL").length).toBeGreaterThan(0);
+
+      const reparsed = parseClaudeSession("chunked-session-1", readFileSync(file, "utf8"));
+      for (let i = 0; i < editedRows.length; i += 1) {
+        const row = editedRows[i];
+        const expectedMsg = reparsed.session.messages[i];
+        expect(row).toBeDefined();
+        expect(expectedMsg).toBeDefined();
+        if (row == null || expectedMsg == null) continue;
+        expect(decodeStoredMessageRaw(db, row.id, row.raw)).toBe(canonicalJson(expectedMsg.raw));
+      }
+
+      // Re-pack and confirm session deletion cascades cleanly to message_raw_chunk.
+      const repacked = compactSessionRawChunks(db);
+      expect(repacked.compressed).toBe(10);
+      expect(
+        (db.query("SELECT COUNT(*) AS n FROM message_raw_chunk").get() as { n: number }).n,
+      ).toBe(1);
+      const sessionId = (db.query("SELECT id FROM session LIMIT 1").get() as { id: number }).id;
+      setSessionUserState(db, sessionId, "deleted");
+      expect(
+        (db.query("SELECT COUNT(*) AS n FROM message_raw_chunk").get() as { n: number }).n,
+      ).toBe(0);
+      expect(columnsHolding(db, "CHUNK_EDITED_NEW_SENTINEL")).toEqual([]);
+    } finally {
+      closeDb(db);
+    }
+  });
+
+  test("resumes session chunk packing across cancellation", () => {
+    const db = openDb(join(workDir, "chunk-resume.db"));
+    try {
+      for (let s = 1; s <= 3; s += 1) {
+        db.query(
+          "INSERT INTO session(id, tool, source_session_id) VALUES (?1, 'claude_code', ?2)",
+        ).run(s, `chunk-resume-${s}`);
+        for (let m = 0; m < 6; m += 1) {
+          const raw = canonicalJson({
+            type: "assistant",
+            uuid: `s${s}-m${m}`,
+            sessionId: `chunk-resume-${s}`,
+            cwd: "/workspace/resume-test-project",
+            gitBranch: "main",
+            version: "2.1.76",
+            message: {
+              id: `msg_${s}_${m}`,
+              role: "assistant",
+              model: "claude-sonnet-4-6",
+              content: [
+                { type: "text", text: `Session ${s} message ${m} ${"repeated ".repeat(15)}` },
+              ],
+            },
+          });
+          db.query(
+            "INSERT INTO message(session_id, seq, role, raw) VALUES (?1, ?2, 'assistant', ?3)",
+          ).run(s, m, raw);
+        }
+      }
+
+      const cancel = { aborted: false };
+      let cursor = 0;
+      const first = compactSessionRawChunks(
+        db,
+        () => {
+          cancel.aborted = true;
+        },
+        {
+          cancel,
+          onCursor: (id) => {
+            cursor = id;
+          },
+        },
+      );
+      expect(first.compressed).toBe(6);
+      expect(cursor).toBe(1);
+
+      const second = compactSessionRawChunks(db, undefined, {
+        startAfterId: cursor,
+        onCursor: (id) => {
+          cursor = id;
+        },
+      });
+      expect(second.compressed).toBe(12);
+      expect(cursor).toBe(3);
+      expect(
+        (db.query("SELECT COUNT(*) AS n FROM message_raw_chunk").get() as { n: number }).n,
+      ).toBe(3);
+    } finally {
+      closeDb(db);
+    }
+  });
+
+  test("chunk packing reads inside BEGIN IMMEDIATE so a concurrent writer edit is never overwritten", () => {
+    const dbPath = join(workDir, "chunk-concurrent-write.db");
+    const compactor = openDb(dbPath);
+    const writer = openDb(dbPath);
+    try {
+      compactor.exec(
+        "INSERT INTO session(id, tool, source_session_id) VALUES (1, 'claude_code', 'concurrent-1')",
+      );
+      for (let m = 0; m < 6; m += 1) {
+        const text = `Original turn ${m} ${"shared context line ".repeat(12)}`;
+        const raw = canonicalJson({
+          type: "assistant",
+          uuid: `conc-${m}`,
+          sessionId: "concurrent-1",
+          cwd: "/workspace/concurrent-test",
+          message: {
+            id: `msg_${m}`,
+            role: "assistant",
+            content: [{ type: "text", text }],
+          },
+        });
+        const msgId = Number(
+          compactor
+            .query(
+              "INSERT INTO message(session_id, seq, role, raw) VALUES (1, ?1, 'assistant', ?2)",
+            )
+            .run(m, raw).lastInsertRowid,
+        );
+        compactor
+          .query(
+            "INSERT INTO block(message_id, session_id, ordinal, type, text) VALUES (?1, 1, 0, 'text', ?2)",
+          )
+          .run(msgId, text);
+      }
+
+      const updatedText = `CONCURRENT_EDIT_WINNER ${"fresh concurrent payload ".repeat(12)}`;
+      const updatedRaw = canonicalJson({
+        type: "assistant",
+        uuid: "conc-2",
+        sessionId: "concurrent-1",
+        cwd: "/workspace/concurrent-test",
+        message: {
+          id: "msg_2",
+          role: "assistant",
+          content: [{ type: "text", text: updatedText }],
+        },
+      });
+
+      const originalExec = compactor.exec.bind(compactor);
+      let injected = false;
+      const execSpy = spyOn(compactor, "exec").mockImplementation((sql: string) => {
+        if (!injected && sql.trim().toUpperCase().startsWith("BEGIN IMMEDIATE")) {
+          injected = true;
+          // Commit a concurrent update from a second connection right after IDs were scanned
+          // and immediately before the compactor acquires its write transaction.
+          writer.exec("BEGIN IMMEDIATE");
+          writer
+            .query("UPDATE message SET raw = ?1, raw_meta = NULL, raw_bytes = NULL WHERE seq = 2")
+            .run(updatedRaw);
+          writer
+            .query(
+              "UPDATE block SET text = ?1 WHERE message_id = (SELECT id FROM message WHERE seq = 2)",
+            )
+            .run(updatedText);
+          writer.exec("COMMIT");
+        }
+        return originalExec(sql);
+      });
+      try {
+        const packed = compactSessionRawChunks(compactor);
+        expect(packed.compressed).toBe(6);
+      } finally {
+        execSpy.mockRestore();
+      }
+      expect(injected).toBe(true);
+
+      const editedRow = compactor.query("SELECT id, raw FROM message WHERE seq = 2").get() as {
+        id: number;
+        raw: string | Uint8Array;
+      };
+      expect(isChunkedMessageRaw(editedRow.raw)).toBe(true);
+      expect(decodeStoredMessageRaw(compactor, editedRow.id, editedRow.raw)).toBe(updatedRaw);
+    } finally {
+      closeDb(writer);
+      closeDb(compactor);
+    }
+  });
+
+  test("pages large sessions in bounded chunks, resumes mid-session on cancel, and leaves giant outliers inline", () => {
+    const db = openDb(join(workDir, "chunk-large-paged.db"));
+    try {
+      db.exec("INSERT INTO session(id, tool, source_session_id) VALUES (1, 'claude_code', 'big')");
+      const expected = new Map<number, string>();
+      const outlierPayload = "X".repeat(300_000);
+      for (let m = 0; m < 135; m += 1) {
+        const raw = canonicalJson({
+          type: "assistant",
+          uuid: `big-${m}`,
+          sessionId: "big",
+          cwd: "/workspace/large-session",
+          gitBranch: "main",
+          message: {
+            id: `msg_${m}`,
+            role: "assistant",
+            content: [
+              {
+                type: "text",
+                text: m === 70 ? outlierPayload : `Paged message ${m} ${"repeated ".repeat(15)}`,
+              },
+            ],
+          },
+        });
+        const id = Number(
+          db
+            .query(
+              "INSERT INTO message(session_id, seq, role, raw) VALUES (1, ?1, 'assistant', ?2)",
+            )
+            .run(m, raw).lastInsertRowid,
+        );
+        expected.set(id, raw);
+      }
+
+      const cancel = { aborted: false };
+      let cursor = 0;
+      const first = compactSessionRawChunks(
+        db,
+        () => {
+          cancel.aborted = true;
+        },
+        {
+          cancel,
+          onCursor: (id) => {
+            cursor = id;
+          },
+        },
+      );
+      expect(first.compressed).toBe(64);
+      expect(cursor).toBe(0);
+      expect(
+        (db.query("SELECT COUNT(*) AS n FROM message_raw_chunk").get() as { n: number }).n,
+      ).toBe(1);
+
+      const second = compactSessionRawChunks(db, undefined, {
+        startAfterId: cursor,
+        onCursor: (id) => {
+          cursor = id;
+        },
+      });
+      // 135 total - 64 already chunked - 1 oversized outlier (> 256 KiB) = 70 newly chunked.
+      expect(second.compressed).toBe(70);
+      expect(cursor).toBe(1);
+      expect(
+        (db.query("SELECT COUNT(*) AS n FROM message_raw_chunk").get() as { n: number }).n,
+      ).toBe(3);
+
+      const rows = db.query("SELECT id, seq, raw FROM message ORDER BY seq").all() as {
+        id: number;
+        seq: number;
+        raw: string | Uint8Array;
+      }[];
+      expect(rows).toHaveLength(135);
+      for (const row of rows) {
+        if (row.seq === 70) {
+          expect(isChunkedMessageRaw(row.raw)).toBe(false);
+        } else {
+          expect(isChunkedMessageRaw(row.raw)).toBe(true);
+        }
+        expect(decodeStoredMessageRaw(db, row.id, row.raw)).toBe(expected.get(row.id) ?? "");
+      }
+    } finally {
+      closeDb(db);
+    }
+  });
+
+  test("excludes block payloads with unpaired UTF-16 surrogates from factoring so persisted message.raw stays byte-exact", () => {
+    const db = openDb(join(workDir, "surrogate-factoring.db"));
+    try {
+      const loneHighText = `${"a".repeat(400)}\ud800`;
+      const loneLowResult = `${"b".repeat(1_500)}\udc00`;
+      const jsonl = [
+        JSON.stringify({
+          type: "assistant",
+          uuid: "surr-1",
+          sessionId: "surr-sess",
+          cwd: "/workspace/surrogate",
+          timestamp: "2026-11-02T10:00:00.000Z",
+          message: {
+            id: "msg_surr_1",
+            role: "assistant",
+            model: "claude-sonnet-4-6",
+            content: [
+              { type: "text", text: loneHighText },
+              { type: "tool_use", id: "tu_surr", name: "Bash", input: { command: "echo ok" } },
+            ],
+          },
+        }),
+        JSON.stringify({
+          type: "user",
+          uuid: "surr-2",
+          sessionId: "surr-sess",
+          cwd: "/workspace/surrogate",
+          timestamp: "2026-11-02T10:00:01.000Z",
+          message: {
+            role: "user",
+            content: [{ type: "tool_result", tool_use_id: "tu_surr", content: loneLowResult }],
+          },
+        }),
+      ].join("\n");
+
+      const parsed = parseClaudeSession("surr-sess", jsonl);
+      upsertSession(db, parsed, "/tmp/surr-sess.jsonl", 1, Buffer.byteLength(jsonl), "h1");
+
+      const rows = db.query("SELECT id, seq, raw FROM message ORDER BY seq").all() as {
+        id: number;
+        seq: number;
+        raw: string | Uint8Array;
+      }[];
+      expect(rows).toHaveLength(2);
+      for (let i = 0; i < rows.length; i += 1) {
+        const row = rows[i];
+        const expectedMsg = parsed.session.messages[i];
+        expect(row).toBeDefined();
+        expect(expectedMsg).toBeDefined();
+        if (row == null || expectedMsg == null) continue;
+        expect(isFactoredMessageRaw(row.raw)).toBe(false);
+        expect(decodeStoredMessageRaw(db, row.id, row.raw)).toBe(canonicalJson(expectedMsg.raw));
+      }
+    } finally {
+      closeDb(db);
+    }
+  });
+
+  test("falls back cleanly when escaping nested $de keys would exceed MAX_JSON_DEPTH", () => {
+    const db = openDb(join(workDir, "deep-de-escape.db"));
+    try {
+      let nested: Record<string, unknown> = { leaf: "ok" };
+      for (let i = 0; i < 300; i += 1) {
+        nested = { $de: nested };
+      }
+      const bigText = "Deep nested escape fallback test payload. ".repeat(20);
+      const record = {
+        type: "assistant",
+        uuid: "deep-de-1",
+        sessionId: "deep-de-sess",
+        cwd: "/workspace/deep",
+        timestamp: "2026-11-02T10:00:00.000Z",
+        extra: nested,
+        message: {
+          id: "msg_deep_de",
+          role: "assistant",
+          model: "claude-sonnet-4-6",
+          content: [{ type: "text", text: bigText }],
+        },
+      };
+      const jsonl = JSON.stringify(record);
+      const parsed = parseClaudeSession("deep-de-sess", jsonl);
+      upsertSession(db, parsed, "/tmp/deep-de.jsonl", 1, Buffer.byteLength(jsonl), "h1");
+
+      const first = db.query("SELECT id, raw FROM message").get() as {
+        id: number;
+        raw: string | Uint8Array;
+      };
+      const expectedRaw = canonicalJson(parsed.session.messages[0]?.raw as never);
+      expect(isFactoredMessageRaw(first.raw)).toBe(false);
+      expect(decodeStoredMessageRaw(db, first.id, first.raw)).toBe(expectedRaw);
+
+      // Legacy plaintext + multi-message session chunking must also succeed without throwing JsonDepthError.
+      db.query("UPDATE message SET raw = ?1, raw_meta = NULL, raw_bytes = NULL WHERE id = ?2").run(
+        expectedRaw,
+        first.id,
+      );
+      for (let seq = 1; seq < 5; seq += 1) {
+        const msgId = Number(
+          db
+            .query(
+              "INSERT INTO message(session_id, seq, role, raw) VALUES (1, ?1, 'assistant', ?2)",
+            )
+            .run(seq, expectedRaw).lastInsertRowid,
+        );
+        db.query(
+          "INSERT INTO block(message_id, session_id, ordinal, type, text) VALUES (?1, 1, 0, 'text', ?2)",
+        ).run(msgId, bigText);
+      }
+      db.query("DELETE FROM sync_state WHERE key = ?1").run(SYNC_STATE_STORAGE_COMPACT_VERSION);
+
+      const compacted = compactPendingStorage(db);
+      expect(compacted.completed).toBe(true);
+      expect(storageCompactionPending(db)).toBe(false);
+      for (const row of db.query("SELECT id, raw FROM message ORDER BY seq").all() as {
+        id: number;
+        raw: string | Uint8Array;
+      }[]) {
+        expect(decodeStoredMessageRaw(db, row.id, row.raw)).toBe(expectedRaw);
+      }
+    } finally {
+      closeDb(db);
+    }
+  });
+
+  test("avoids quadratic subtree serialization when factoring deeply nested objects alongside a tool input", () => {
+    let deep: Record<string, unknown> = { payload: "x".repeat(400_000) };
+    for (let i = 0; i < 256; i += 1) {
+      deep = { level: i, child: deep };
+    }
+    const toolInput = { command: "echo hello world with enough bytes to exceed sixty four bytes" };
+    const record = {
+      type: "assistant",
+      uuid: "deep-perf-1",
+      extra: deep,
+      message: {
+        role: "assistant",
+        content: [{ type: "tool_use", id: "tu_perf", name: "Bash", input: toolInput }],
+      },
+    };
+    const raw = canonicalJson(record as never);
+    const blocks: FactorableBlock[] = [
+      {
+        ordinal: 0,
+        type: "tool_use",
+        text: null,
+        toolInput: canonicalJson(toolInput),
+        toolResult: null,
+      },
+    ];
+    const t0 = performance.now();
+    const encoded = encodeMessageRaw(raw, record as never, blocks);
+    const elapsedMs = performance.now() - t0;
+    expect(isFactoredMessageRaw(encoded.raw)).toBe(true);
+    expect(decodeMessageRaw(encoded.raw, blocks)).toBe(raw);
+    expect(elapsedMs).toBeLessThan(200);
+  });
+
+  test("readStoredMessageRaw decodes inline, factored, and chunked rows inside one snapshot and respects active transactions", () => {
+    const db = openDb(join(workDir, "read-stored-snapshot.db"));
+    try {
+      db.exec("INSERT INTO session(id, tool, source_session_id) VALUES (1, 'claude_code', 'snap')");
+      const expected: string[] = [];
+      for (let i = 0; i < 6; i += 1) {
+        const text = `Snapshot test message ${i} ${"shared phrasing ".repeat(15)}`;
+        const raw = canonicalJson({
+          type: "assistant",
+          uuid: `snap-${i}`,
+          sessionId: "snap",
+          message: { role: "assistant", content: [{ type: "text", text }] },
+        });
+        expected.push(raw);
+        const blocks: FactorableBlock[] = [
+          { ordinal: 0, type: "text", text, toolInput: null, toolResult: null },
+        ];
+        const encoded = encodeMessageRaw(raw, undefined, blocks);
+        const msgId = Number(
+          db
+            .query(
+              "INSERT INTO message(session_id, seq, role, raw, raw_meta, raw_bytes) VALUES (1, ?1, 'assistant', ?2, ?3, ?4)",
+            )
+            .run(i, encoded.raw, encoded.rawMeta, encoded.rawBytes).lastInsertRowid,
+        );
+        db.query(
+          "INSERT INTO block(message_id, session_id, ordinal, type, text) VALUES (?1, 1, 0, 'text', ?2)",
+        ).run(msgId, text);
+      }
+
+      // Factored rows outside and inside an explicit transaction.
+      expect(readStoredMessageRaw(db, 1)).toBe(expected[0] ?? "");
+      expect(readStoredMessageRaw(db, 9999)).toBeNull();
+      db.exec("BEGIN DEFERRED;");
+      try {
+        expect(readStoredMessageRaw(db, 2)).toBe(expected[1] ?? "");
+        expect(db.inTransaction).toBe(true);
+      } finally {
+        db.exec("COMMIT;");
+      }
+
+      // Chunked rows after packing.
+      expect(compactSessionRawChunks(db).compressed).toBe(6);
+      for (let i = 0; i < expected.length; i += 1) {
+        expect(readStoredMessageRaw(db, i + 1)).toBe(expected[i] ?? "");
+      }
+    } finally {
+      closeDb(db);
+    }
+  });
+
+  test("splits large tool_result compaction batches by byte budget with atomic cursor updates", () => {
+    const db = openDb(join(workDir, "byte-budget-compact.db"));
+    try {
+      db.exec("INSERT INTO session(id, tool, source_session_id) VALUES (1, 'claude_code', 'bb')");
+      db.exec("INSERT INTO message(id, session_id, seq, role, raw) VALUES (1, 1, 0, 'tool', '{}')");
+      const twoMiB = "A".repeat(2 * 1024 * 1024);
+      const ins = db.prepare(
+        "INSERT INTO block(id, message_id, session_id, ordinal, type, tool_result) VALUES (?1, 1, 1, ?1, 'tool_result', ?2)",
+      );
+      for (let i = 1; i <= 6; i += 1) {
+        ins.run(i, `${twoMiB}-${i}`);
+      }
+      ins.finalize();
+
+      const cursors: number[] = [];
+      const res = compactBlockToolResultStorage(db, undefined, {
+        onCursor: (id) => cursors.push(id),
+      });
+      expect(res.compressed).toBe(6);
+      // 6 * 2 MiB = 12 MiB under a 4 MiB per-tx budget must split into multiple committed batches.
+      expect(cursors.length).toBeGreaterThanOrEqual(3);
+      expect(cursors.at(-1)).toBe(6);
+      for (let i = 1; i <= 6; i += 1) {
+        const row = db
+          .query("SELECT tool_result, tool_result_bytes FROM block WHERE id = ?1")
+          .get(i) as { tool_result: Uint8Array; tool_result_bytes: number };
+        expect(decodeBlockToolResult(row.tool_result, row.tool_result_bytes)).toBe(
+          `${twoMiB}-${i}`,
+        );
+      }
     } finally {
       closeDb(db);
     }

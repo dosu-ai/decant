@@ -19,7 +19,7 @@ import { dirname, join } from "node:path";
 import type { Config } from "../../src/config.ts";
 import { closeDb, openDb } from "../../src/db.ts";
 import { type SyncReport, sync } from "../../src/ingest.ts";
-import { decodeBlockToolResult, decodeMessageRaw } from "../../src/message-storage.ts";
+import { decodeBlockToolResult, decodeStoredMessageRaw } from "../../src/message-storage.ts";
 import { searchPage } from "../../src/query.ts";
 import { buildFtsQuery } from "../../src/search-query.ts";
 import { sessionUserStatePredicateForDatabase } from "../../src/session-user-state.ts";
@@ -187,7 +187,11 @@ function messageRows(db: Database): Row[] {
          JOIN session s ON s.id = m.session_id
          LEFT JOIN message pm ON pm.id = m.parent_id`,
     ).map((row) => {
-      const decodedRaw = decodeMessageRaw(row.raw as string | Uint8Array);
+      const decodedRaw = decodeStoredMessageRaw(
+        db,
+        row.id as number,
+        row.raw as string | Uint8Array,
+      );
       return { ...omit(row, ["id", "session_id", "parent_id", "raw"]), decoded_raw: decodedRaw };
     }),
     (row) => [row.session_key, row.seq],

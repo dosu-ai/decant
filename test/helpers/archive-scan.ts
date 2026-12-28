@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { decodeFactoredSkeleton, isFactoredMessageRaw } from "../../src/message-storage.ts";
 
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
 
@@ -41,6 +42,9 @@ export function columnsHolding(db: Database, needle: string): string[] {
 function readable(value: unknown): string {
   if (!(value instanceof Uint8Array)) {
     return String(value);
+  }
+  if (isFactoredMessageRaw(value)) {
+    return decodeFactoredSkeleton(value);
   }
   const bytes = Buffer.from(value);
   return bytes.subarray(0, 4).equals(ZSTD_MAGIC)

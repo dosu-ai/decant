@@ -46,18 +46,86 @@ const parsers = [
 
 const searchDb = new Database(":memory:");
 searchDb.exec(`
-  CREATE VIRTUAL TABLE search_property_fts USING fts5(text, prefix='2 3');
-  INSERT INTO search_property_fts(text) VALUES ('auth token flow'), ('quoted words');
+  CREATE VIRTUAL TABLE search_property_fts USING fts5(text);
+  INSERT INTO search_property_fts(text) VALUES ('auth token flow'), ('quoted words'), ('go db id');
 `);
 afterAll(() => searchDb.close());
 
 describe("buildFtsQuery", () => {
-  test("quotes words, preserves phrases, escapes quotes, and prefixes only the final token", () => {
+  test("quotes words, preserves phrases, escapes quotes, and prefixes only final tokens of 3+ chars", () => {
     expect(buildFtsQuery("auth token")).toBe('"auth" "token"*');
     expect(buildFtsQuery('auth "token flow"')).toBe('"auth" "token flow"*');
     expect(buildFtsQuery('"say \\"hello\\"" next')).toBe('"say ""hello""" "next"*');
     expect(buildFtsQuery('"unfinished phrase')).toBe('"unfinished phrase"*');
     expect(buildFtsQuery('auth"token')).toBe('"auth""token"*');
+    expect(buildFtsQuery("go")).toBe('"go"');
+    expect(buildFtsQuery("go-")).toBe('"go-"');
+    expect(buildFtsQuery("foo_ab")).toBe('"foo_ab"');
+    expect(buildFtsQuery('"auth to"')).toBe('"auth to"');
+    expect(buildFtsQuery('"auth tok"')).toBe('"auth tok"*');
+    expect(buildFtsQuery("foo-bar")).toBe('"foo-bar"*');
+    expect(buildFtsQuery("---")).toBe('"---"');
+    expect(buildFtsQuery("abc\u093eab")).toBe('"abc\u093eab"');
+    expect(buildFtsQuery("abc\u094dab")).toBe('"abc\u094dab"');
+    expect(buildFtsQuery("abc\u19b0ab")).toBe('"abc\u19b0ab"');
+    expect(buildFtsQuery("a\u{1fae0}b")).toBe('"a\u{1fae0}b"*');
+    expect(buildFtsQuery("e\u0301a")).toBe('"e\u0301a"');
+    expect(buildFtsQuery("cafe\u0301")).toBe('"cafe\u0301"*');
+    expect(buildFtsQuery("sqlite db")).toBe('"sqlite" "db"');
+    expect(buildFtsQuery("com")).toBe('"com"*');
+  });
+
+  test("prefix wildcard agrees with SQLite unicode61 final term length across edge cases", () => {
+    const vocabDb = new Database(":memory:");
+    try {
+      vocabDb.exec(
+        "CREATE VIRTUAL TABLE t USING fts5(text); CREATE VIRTUAL TABLE v USING fts5vocab(t, instance);",
+      );
+      const del = vocabDb.prepare("DELETE FROM t");
+      const ins = vocabDb.prepare("INSERT INTO t(text) VALUES (?1)");
+      const lastTerm = vocabDb.prepare("SELECT term FROM v ORDER BY offset DESC LIMIT 1");
+      const edgeChars = fc.constantFrom(
+        "a",
+        "b",
+        "c",
+        "1",
+        "-",
+        "_",
+        " ",
+        '"',
+        "\u0301",
+        "\u093e",
+        "\u094d",
+        "\u19b0",
+        "\u20dd",
+        "\ue000",
+        "\u{1fae0}",
+      );
+      fc.assert(
+        fc.property(
+          fc.oneof(
+            fc.array(edgeChars, { minLength: 1, maxLength: 16 }).map((chars) => chars.join("")),
+            fc.string({ unit: "binary", maxLength: 40 }),
+          ),
+          (input) => {
+            const query = buildFtsQuery(input);
+            del.run();
+            ins.run(input.toWellFormed().replaceAll("\u0000", " "));
+            const row = lastTerm.get() as { term: string } | null;
+            const sqlLen = row == null ? 0 : [...row.term].length;
+            if (query.endsWith("*")) {
+              expect(sqlLen).toBeGreaterThanOrEqual(3);
+            }
+            if (!/[\s"]/u.test(input)) {
+              expect(query.endsWith("*")).toBe(sqlLen >= 3);
+            }
+          },
+        ),
+        { numRuns: 300 },
+      );
+    } finally {
+      vocabDb.close();
+    }
   });
 
   test("always produces an FTS5-safe query for arbitrary user input", async () => {

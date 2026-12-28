@@ -13,7 +13,10 @@ import {
   sync,
   upsertSession,
 } from "../src/ingest.ts";
-import { backfillCopilotCompactionMetadata, decodeMessageRaw } from "../src/message-storage.ts";
+import {
+  backfillCopilotCompactionMetadata,
+  decodeStoredMessageRaw,
+} from "../src/message-storage.ts";
 import { emptyUsage } from "../src/model.ts";
 import { sessionCostParts } from "../src/model-usage.ts";
 import { getSession } from "../src/query.ts";
@@ -875,7 +878,11 @@ describe("Copilot ingest", () => {
         peak_tokens: preTokens ?? 0,
         compactions: [{ pre_tokens: preTokens ?? null }],
       });
-      const before = db.query("SELECT raw FROM message").get() as { raw: string | Uint8Array };
+      const before = db.query("SELECT id, raw FROM message").get() as {
+        id: number;
+        raw: string | Uint8Array;
+      };
+      const beforeDecoded = decodeStoredMessageRaw(db, before.id, before.raw);
       expect(typeof before.raw === "string").toBe(!compressed);
       db.exec(
         "UPDATE message SET raw_meta = CASE WHEN typeof(raw) = 'blob' THEN '{\"type\":\"session.compaction_complete\"}' ELSE NULL END; UPDATE session SET peak_context_tokens = 0",
@@ -889,8 +896,11 @@ describe("Copilot ingest", () => {
       expect(getSession(db, id)?.messages[0]).toMatchObject({
         compact_pre_tokens: preTokens ?? null,
       });
-      const after = db.query("SELECT raw FROM message").get() as { raw: string | Uint8Array };
-      expect(decodeMessageRaw(after.raw)).toBe(decodeMessageRaw(before.raw));
+      const after = db.query("SELECT id, raw FROM message").get() as {
+        id: number;
+        raw: string | Uint8Array;
+      };
+      expect(decodeStoredMessageRaw(db, after.id, after.raw)).toBe(beforeDecoded);
       expect(db.query("SELECT state FROM session_user_state").get()).toEqual({ state: "archived" });
       const writes = db.query("SELECT total_changes() AS n").get() as { n: number };
       sync(db, config);

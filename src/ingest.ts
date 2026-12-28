@@ -60,11 +60,19 @@ import { getDecantLogger } from "./logging.ts";
 import {
   backfillCopilotCompactionMetadata,
   decodeBlockToolResult,
-  decodeMessageRaw,
+  decodeStoredMessageRaw,
   encodeBlockToolResult,
   encodeMessageRaw,
+  type FactorableBlock,
+  factorableBlocksFromNormalized,
+  factorableBlocksFromRows,
+  isChunkedMessageRaw,
+  isFactoredMessageRaw,
   MESSAGE_METADATA_SQL,
+  type MessageRawChunkCache,
+  parseChunkedMessageRawRef,
   rawMetadata,
+  unpackMessageRawChunks,
 } from "./message-storage.ts";
 import {
   type IngestIssueCode,
@@ -3646,9 +3654,13 @@ function rawBytesEqual(a: string | Uint8Array | null, b: string | Uint8Array | n
 }
 
 function matchesStoredMessageRaw(
+  db: Database,
+  messageId: number,
   stored: string | Uint8Array,
   storedBytes: number | null,
   expected: string,
+  oldBlocks?: () => readonly FactorableBlock[],
+  chunkCache?: MessageRawChunkCache,
 ): boolean {
   if (typeof stored === "string") {
     return stored === expected;
@@ -3657,7 +3669,7 @@ function matchesStoredMessageRaw(
     return false;
   }
   try {
-    return decodeMessageRaw(stored) === expected;
+    return decodeStoredMessageRaw(db, messageId, stored, oldBlocks, chunkCache) === expected;
   } catch {
     return false;
   }
@@ -4074,6 +4086,8 @@ function writeSession(
   let existingRefsByMsg: Map<number | null, ExistingFileRefRow[]> | null = null;
   const blocksToDelete: number[] = [];
   const messagesToDelete: number[] = [];
+  const dirtyChunkIds = new Set<number>();
+  const chunkCache: MessageRawChunkCache = new Map();
 
   if (useDiff) {
     existingMsgIdBySeq = new Map();
@@ -4170,10 +4184,35 @@ function writeSession(
           ? (selectExistingMsg.get(existingMsgId) ?? undefined)
           : undefined;
       let messageId: number;
+      let oldBlocksForMsg: Map<number, ExistingBlockRow> | undefined;
+      let oldBlockRows: ExistingBlockRow[] | undefined;
+      let pendingMessageUpdate: {
+        oldMsg: ExistingMsgRow;
+        rawUnchanged: boolean;
+        metaChanged: boolean;
+        rawMeta: string | null;
+      } | null = null;
       if (oldMsg != null && existingMsgIdBySeq != null) {
         existingMsgIdBySeq.delete(message.seq);
         messageId = oldMsg.id;
-        const rawUnchanged = matchesStoredMessageRaw(oldMsg.raw, oldMsg.raw_bytes, rawJson);
+        if (selectExistingBlocks != null) {
+          oldBlockRows = selectExistingBlocks.all(messageId);
+          if (oldBlockRows.length > 0) {
+            oldBlocksForMsg = new Map();
+            for (const row of oldBlockRows) {
+              oldBlocksForMsg.set(row.ordinal, row);
+            }
+          }
+        }
+        const rawUnchanged = matchesStoredMessageRaw(
+          db,
+          messageId,
+          oldMsg.raw,
+          oldMsg.raw_bytes,
+          rawJson,
+          () => factorableBlocksFromRows(oldBlockRows ?? []),
+          chunkCache,
+        );
         const metaChanged =
           oldMsg.source_uuid !== message.sourceUuid ||
           oldMsg.parent_source_uuid !== message.parentSourceUuid ||
@@ -4187,36 +4226,13 @@ function writeSession(
           oldMsg.cache_creation_tokens !== cacheCreateTok;
         const rawMeta =
           rawUnchanged && oldMsg.raw_meta != null ? rawMetadata(message.raw) : oldMsg.raw_meta;
-        if (metaChanged || !rawUnchanged || rawMeta !== oldMsg.raw_meta) {
-          const storedRaw = rawUnchanged
-            ? { raw: oldMsg.raw, rawMeta, rawBytes: oldMsg.raw_bytes }
-            : encodeMessageRaw(rawJson, message.raw);
-          const changed =
-            metaChanged ||
-            oldMsg.raw_meta !== storedRaw.rawMeta ||
-            oldMsg.raw_bytes !== storedRaw.rawBytes ||
-            !rawBytesEqual(oldMsg.raw, storedRaw.raw);
-          if (changed && updateMessage != null) {
-            updateMessage.run(
-              messageId,
-              message.sourceUuid,
-              message.parentSourceUuid,
-              message.role,
-              message.model,
-              message.stopReason,
-              message.timestamp,
-              inTok,
-              outTok,
-              cacheReadTok,
-              cacheCreateTok,
-              storedRaw.raw,
-              storedRaw.rawMeta,
-              storedRaw.rawBytes,
-            );
-          }
-        }
+        pendingMessageUpdate = { oldMsg, rawUnchanged, metaChanged, rawMeta };
       } else {
-        const storedRaw = encodeMessageRaw(rawJson, message.raw);
+        const storedRaw = encodeMessageRaw(
+          rawJson,
+          message.raw,
+          factorableBlocksFromNormalized(message.blocks),
+        );
         messageId = Number(
           insertMessage.run(
             sessionId,
@@ -4239,17 +4255,7 @@ function writeSession(
       }
       messageIds.push(messageId);
 
-      let oldBlocksForMsg: Map<number, ExistingBlockRow> | undefined;
-      if (oldMsg != null && selectExistingBlocks != null) {
-        const rows = selectExistingBlocks.all(messageId);
-        if (rows.length > 0) {
-          oldBlocksForMsg = new Map();
-          for (const row of rows) {
-            oldBlocksForMsg.set(row.ordinal, row);
-          }
-        }
-      }
-
+      let anyBlockChanged = false;
       for (const block of message.blocks) {
         const order = blockOrder++;
         const toolInputStr = block.toolInput === undefined ? null : canonicalJson(block.toolInput);
@@ -4281,6 +4287,7 @@ function writeSession(
               oldBlk.tool_result_bytes !== storedToolResult.toolResultBytes ||
               !rawBytesEqual(oldBlk.tool_result, storedToolResult.toolResult);
             if (changed && updateBlock != null) {
+              anyBlockChanged = true;
               updateBlock.run(
                 blockId,
                 block.blockType,
@@ -4294,6 +4301,7 @@ function writeSession(
             }
           }
         } else {
+          anyBlockChanged = true;
           const storedToolResult = encodeBlockToolResult(block.toolResult);
           blockId = Number(
             insertBlock.run(
@@ -4339,7 +4347,45 @@ function writeSession(
 
       if (oldBlocksForMsg != null) {
         for (const leftover of oldBlocksForMsg.values()) {
+          anyBlockChanged = true;
           blocksToDelete.push(leftover.id);
+        }
+      }
+      if (pendingMessageUpdate != null) {
+        const { oldMsg: prevMsg, rawUnchanged, metaChanged, rawMeta } = pendingMessageUpdate;
+        const wasChunked = isChunkedMessageRaw(prevMsg.raw);
+        const mustReencodeRaw =
+          !rawUnchanged || (anyBlockChanged && (isFactoredMessageRaw(prevMsg.raw) || wasChunked));
+        if (metaChanged || mustReencodeRaw || rawMeta !== prevMsg.raw_meta) {
+          const storedRaw = mustReencodeRaw
+            ? encodeMessageRaw(rawJson, message.raw, factorableBlocksFromNormalized(message.blocks))
+            : { raw: prevMsg.raw, rawMeta, rawBytes: prevMsg.raw_bytes };
+          const changed =
+            metaChanged ||
+            prevMsg.raw_meta !== storedRaw.rawMeta ||
+            prevMsg.raw_bytes !== storedRaw.rawBytes ||
+            !rawBytesEqual(prevMsg.raw, storedRaw.raw);
+          if (changed && updateMessage != null) {
+            updateMessage.run(
+              messageId,
+              message.sourceUuid,
+              message.parentSourceUuid,
+              message.role,
+              message.model,
+              message.stopReason,
+              message.timestamp,
+              inTok,
+              outTok,
+              cacheReadTok,
+              cacheCreateTok,
+              storedRaw.raw,
+              storedRaw.rawMeta,
+              storedRaw.rawBytes,
+            );
+            if (wasChunked && !isChunkedMessageRaw(storedRaw.raw)) {
+              dirtyChunkIds.add(parseChunkedMessageRawRef(prevMsg.raw as Uint8Array).chunkId);
+            }
+          }
         }
       }
       if (writeBytesSinceGc >= WRITE_DIFF_GC_THRESHOLD_BYTES) {
@@ -4697,14 +4743,23 @@ function writeSession(
     }
   }
   if (messagesToDelete.length > 0) {
+    const readDeletedRaw = db.prepare("SELECT raw FROM message WHERE id = ?1");
     const deleteMessage = db.prepare("DELETE FROM message WHERE id = ?1");
     try {
       for (const id of messagesToDelete) {
+        const row = readDeletedRaw.get(id) as { raw: string | Uint8Array } | null;
+        if (row != null && isChunkedMessageRaw(row.raw)) {
+          dirtyChunkIds.add(parseChunkedMessageRawRef(row.raw as Uint8Array).chunkId);
+        }
         deleteMessage.run(id);
       }
     } finally {
+      readDeletedRaw.finalize();
       deleteMessage.finalize();
     }
+  }
+  if (dirtyChunkIds.size > 0) {
+    unpackMessageRawChunks(db, sessionId, dirtyChunkIds);
   }
 
   const affectedPeers = reconcileBilledRequests(db, sessionId, {

@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { closeDb, openDb } from "../src/db.ts";
 import { INGEST_PIPELINE_REVISION, type IngestConfig, sync, upsertSession } from "../src/ingest.ts";
 import { canonicalJson, get } from "../src/json.ts";
+import { decodeFactoredSkeleton, isFactoredMessageRaw } from "../src/message-storage.ts";
 import { search } from "../src/query.ts";
 import { redactJson, redactSecrets } from "../src/redact.ts";
 import { parseClaudeSession } from "../src/sources/claude.ts";
@@ -49,7 +50,9 @@ function archivedText(dbPath: string): string {
           if (value instanceof Uint8Array) {
             const bytes = Buffer.from(value);
             cells.push(bytes.toString("latin1"));
-            if (bytes.length >= 4 && bytes.readUInt32LE(0) === 0xfd2fb528) {
+            if (isFactoredMessageRaw(value)) {
+              cells.push(decodeFactoredSkeleton(value));
+            } else if (bytes.length >= 4 && bytes.readUInt32LE(0) === 0xfd2fb528) {
               cells.push(Buffer.from(Bun.zstdDecompressSync(bytes)).toString("utf8"));
             }
           } else if (typeof value === "string") {

@@ -68,13 +68,14 @@ describe("buildFtsQuery", () => {
     expect(buildFtsQuery("abc\u093eab")).toBe('"abc\u093eab"');
     expect(buildFtsQuery("abc\u094dab")).toBe('"abc\u094dab"');
     expect(buildFtsQuery("abc\u19b0ab")).toBe('"abc\u19b0ab"');
+    expect(buildFtsQuery("a\u{1fae0}b")).toBe('"a\u{1fae0}b"*');
     expect(buildFtsQuery("e\u0301a")).toBe('"e\u0301a"');
     expect(buildFtsQuery("cafe\u0301")).toBe('"cafe\u0301"*');
     expect(buildFtsQuery("sqlite db")).toBe('"sqlite" "db"');
     expect(buildFtsQuery("com")).toBe('"com"*');
   });
 
-  test("never emits a prefix wildcard when SQLite unicode61 produces a final term shorter than 3 chars", () => {
+  test("prefix wildcard agrees with SQLite unicode61 final term length across edge cases", () => {
     const vocabDb = new Database(":memory:");
     try {
       vocabDb.exec(
@@ -98,6 +99,7 @@ describe("buildFtsQuery", () => {
         "\u19b0",
         "\u20dd",
         "\ue000",
+        "\u{1fae0}",
       );
       fc.assert(
         fc.property(
@@ -107,12 +109,16 @@ describe("buildFtsQuery", () => {
           ),
           (input) => {
             const query = buildFtsQuery(input);
-            if (!query.endsWith("*")) return;
             del.run();
             ins.run(input.toWellFormed().replaceAll("\u0000", " "));
             const row = lastTerm.get() as { term: string } | null;
-            expect(row).not.toBeNull();
-            expect([...(row?.term ?? "")].length).toBeGreaterThanOrEqual(3);
+            const sqlLen = row == null ? 0 : [...row.term].length;
+            if (query.endsWith("*")) {
+              expect(sqlLen).toBeGreaterThanOrEqual(3);
+            }
+            if (!/[\s"]/u.test(input)) {
+              expect(query.endsWith("*")).toBe(sqlLen >= 3);
+            }
           },
         ),
         { numRuns: 300 },

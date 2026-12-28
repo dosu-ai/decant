@@ -1,24 +1,51 @@
-export const SEARCH_MATCH_START = "\uE000";
-export const SEARCH_MATCH_END = "\uE001";
+import { Database } from "bun:sqlite";
 
-export function bracketSearchMatches(snippet: string): string {
-  return snippet.replaceAll(SEARCH_MATCH_START, "[").replaceAll(SEARCH_MATCH_END, "]");
-}
+export {
+  bracketSearchMatches,
+  SEARCH_MATCH_END,
+  SEARCH_MATCH_START,
+} from "./search-markers.ts";
 
 const MIN_PREFIX_QUERY_CHARS = 3;
-// Match SQLite FTS5's default unicode61 tokenizer (remove_diacritics=1):
-// only its 25 stripped Latin combining diacritics attach inside a term, and
-// the 21 Unicode 8+ Lo code points that Unicode 6.1 classified as Mc split terms.
-const SQLITE_UNICODE61_DIACRITIC_RE =
-  /[\u0300-\u0304\u0306-\u030c\u030f\u0311\u031b\u0323-\u0328\u032d-\u032e\u0330-\u0331]/gu;
-const SQLITE_UNICODE61_TERM_RE =
-  /(?:(?![\u19b0-\u19c0\u19c8\u19c9\u1cf2\u1cf3])[\p{L}\p{N}])(?:(?![\u19b0-\u19c0\u19c8\u19c9\u1cf2\u1cf3])[\p{L}\p{N}]|[\u0300-\u0304\u0306-\u030c\u030f\u0311\u031b\u0323-\u0328\u032d-\u032e\u0330-\u0331])*/gu;
+const ASCII_TERM_RE = /[A-Za-z0-9]+/g;
+
+function isAscii(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    if (value.charCodeAt(i) > 0x7f) return false;
+  }
+  return true;
+}
+
+let tokenizerStatements: {
+  del: ReturnType<Database["prepare"]>;
+  ins: ReturnType<Database["prepare"]>;
+  lastTerm: ReturnType<Database["prepare"]>;
+} | null = null;
+
+function getTokenizerStatements() {
+  if (tokenizerStatements != null) return tokenizerStatements;
+  const db = new Database(":memory:");
+  db.exec(
+    "CREATE VIRTUAL TABLE t USING fts5(text); CREATE VIRTUAL TABLE v USING fts5vocab(t, instance);",
+  );
+  tokenizerStatements = {
+    del: db.prepare("DELETE FROM t"),
+    ins: db.prepare("INSERT INTO t(text) VALUES (?1)"),
+    lastTerm: db.prepare("SELECT term FROM v ORDER BY offset DESC LIMIT 1"),
+  };
+  return tokenizerStatements;
+}
 
 function finalFtsTermLength(token: string): number {
-  const terms = token.match(SQLITE_UNICODE61_TERM_RE);
-  const last = terms?.at(-1);
-  if (last == null) return 0;
-  return [...last.replace(SQLITE_UNICODE61_DIACRITIC_RE, "")].length;
+  if (isAscii(token)) {
+    const terms = token.match(ASCII_TERM_RE);
+    return terms?.at(-1)?.length ?? 0;
+  }
+  const { del, ins, lastTerm } = getTokenizerStatements();
+  del.run();
+  ins.run(token);
+  const row = lastTerm.get() as { term: string } | null;
+  return row == null ? 0 : [...row.term].length;
 }
 
 export function buildFtsQuery(input: string): string {

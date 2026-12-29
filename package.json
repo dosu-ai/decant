@@ -39,7 +39,7 @@
     "acorn": "^8.19.2",
     "acorn-walk": "^8.3.5",
     "commander": "^15.1.0",
-    "diff": "^9.0.0",
+    "diff": "^10.0.1",
     "echarts": "^6.1.0",
     "lucide-react": "^1.94.0",
     "react": "^19.3.1",
